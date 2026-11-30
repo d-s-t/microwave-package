@@ -94,6 +94,37 @@ THREE_SWEEPS_PROFILE = profile(
     status("Normal Completion"),
 )
 
+# A sweep whose first attempt ran out of memory, and which HFSS then solved again
+# (the same run_20261125_131828 profile shape): the retry is what counts.
+RETRIED_PROFILE = profile(
+    footnote("Adaptive Passes converged"),
+    basis(1, "20"),
+    basis(3, "10.05", 328.912),
+    footnote("Interpolating sweep did NOT converge"),
+    footnote("HFSS: Distributed Interpolating sweep"),
+    footnote("Sweep Simulation FAILED"),
+    basis(1, "20"),
+    basis(3, "10.05", 328.912),
+    basis(24, "16.890625", 0.673),
+    footnote("Interpolating sweep converged and is passive"),
+    footnote("HFSS: Distributed Interpolating sweep - after automatic HPC reconfiguration"),
+    status("Normal Completion"),
+)
+
+# The same, but the second go failed too.
+RETRIED_AND_FAILED_AGAIN_PROFILE = profile(
+    footnote("Adaptive Passes converged"),
+    basis(3, "10.05", 328.912),
+    footnote("Interpolating sweep did NOT converge"),
+    footnote("HFSS: Distributed Interpolating sweep"),
+    footnote("Sweep Simulation FAILED"),
+    basis(3, "10.05", 328.912),
+    footnote("Interpolating sweep did NOT converge"),
+    footnote("HFSS: Distributed Interpolating sweep - after automatic HPC reconfiguration"),
+    footnote("Sweep Simulation FAILED"),
+    status("Normal Completion"),
+)
+
 ABORTED_PROFILE = profile(
     footnote("Adaptive Passes converged"),
     status("Aborted", level=1),
@@ -208,6 +239,24 @@ class ReadingAProfile(unittest.TestCase):
         self.assertEqual(reading.sweeps, 3)
         self.assertEqual(reading.basis_elements, 3)
         self.assertAlmostEqual(reading.last_s_matrix_error, 7.7)
+
+    def test_a_sweep_that_failed_and_was_solved_again_by_hfss_is_not_failed(self):
+        reading = solver.read_profile(RETRIED_PROFILE)
+        self.assertEqual(reading.verdict, "ok")
+        self.assertNotIn(solver.DID_NOT_CONVERGE, reading.messages)
+        self.assertNotIn(solver.SIMULATION_FAILED, reading.messages)
+        self.assertIn(solver.SWEEP_RETRIED, reading.messages)
+        self.assertAlmostEqual(reading.last_s_matrix_error, 0.673)
+
+    def test_a_retry_that_failed_again_is_still_failed(self):
+        reading = solver.read_profile(RETRIED_AND_FAILED_AGAIN_PROFILE)
+        self.assertEqual(reading.verdict, "failed")
+        self.assertIn(solver.DID_NOT_CONVERGE, reading.messages)
+        self.assertNotIn(solver.SWEEP_RETRIED, reading.messages)
+
+    def test_a_later_fine_window_that_converges_does_not_excuse_an_earlier_failure(self):
+        # THREE_SWEEPS_PROFILE: no retry marker, so the failed sweep stays failed.
+        self.assertEqual(solver.read_profile(THREE_SWEEPS_PROFILE).verdict, "failed")
 
     def test_an_aborted_solve_is_failed(self):
         reading = solver.read_profile(ABORTED_PROFILE)
