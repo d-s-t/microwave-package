@@ -46,7 +46,7 @@ VERDICTS = ("unknown", "ok", "warning", "failed")
 _RANK = {verdict: rank for rank, verdict in enumerate(VERDICTS)}
 
 # Bump when a rule below changes: a result saved under the old rules is read again.
-RULES = 1
+RULES = 2
 
 # |S11|^2 + |S21|^2 (and |S12|^2 + |S22|^2) above this is more power out than in.
 POWER_LIMIT = 1.02
@@ -67,6 +67,7 @@ SECONDARY_NOT_CONVERGED = "Secondary solver criterion is not converged"
 NOT_PASSIVE = "Sweep converged, but a basis solution is not passive"
 ADAPTIVE_CONVERGED = "Adaptive passes converged"
 SWEEP_PASSIVE = "Sweep converged and is passive"
+SWEEP_RETRIED = "A sweep attempt failed, and HFSS ran it again (automatic HPC reconfiguration) and it converged"
 POINTS_BAD = "Some points are above 0 dB, or have more power out than in"
 WARNING_LABELS = frozenset({ADAPTIVE_NOT_CONVERGED, ADAPTIVE_NOT_CONSECUTIVE, SECONDARY_NOT_CONVERGED, NOT_PASSIVE})
 
@@ -77,6 +78,9 @@ _S_MATRIX_ERROR = re.compile(r"S Matrix Error\s*=\s*([\d.]+)%")
 _STATUS = re.compile(r"Status\\?', \\?'([^'\\]+)")
 _NOT_CONSECUTIVE = re.compile(r"adaptive passes converged, but \d+ consecutive")
 _SWEEP_END = re.compile(r"Interpolating sweep (converged|did NOT converge)")
+# HFSS writes this beside the footnote of a sweep it solved again after the first
+# attempt failed (out of memory, say) on the machine's resources.
+_RETRY = "after automatic HPC reconfiguration"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -99,7 +103,7 @@ class _Sweep:
         self.numbers = set()
         self.error: Optional[float] = None
         self.failed = False
-
+        self.failure_notes: List[int] = []  # where this sweep's failure messages are in the notes
     def has_content(self) -> bool:
         return bool(self.numbers) or self.error is not None
 
@@ -140,8 +144,9 @@ def _footnote_notes(line: str) -> Tuple[List[Tuple[str, str]], bool]:
 
 def read_profile(text: str) -> Reading:
     """The verdict and details of one solver profile, from its text."""
-    notes: List[Tuple[str, str]] = []
+    notes: List[Optional[Tuple[str, str]]] = []
     sweeps: List[_Sweep] = []
+    last_failed: Optional[_Sweep] = None
     current = _Sweep()
     completed = False
     for line in text.splitlines():
@@ -158,14 +163,27 @@ def read_profile(text: str) -> Reading:
             end = _SWEEP_END.search(line)
             if end:
                 current.failed = end.group(1) == "did NOT converge"
+                if current.failed:
+                    last_failed = current
                 sweeps.append(current)
                 current = _Sweep()
+            if _RETRY in line and len(sweeps) >= 2 and sweeps[-2].failed and not sweeps[-1].failed:
+                # The sweep just before this line converged on its second go: the failed
+                # attempt before it is history, not the result.
+                for index in sweeps[-2].failure_notes:
+                    notes[index] = None
+                sweeps[-2].failed = False
+                notes.append(("ok", SWEEP_RETRIED))
             found, done = _footnote_notes(line)
-            notes.extend(found)
+            for note in found:
+                if last_failed is not None and note[1] in (DID_NOT_CONVERGE, SIMULATION_FAILED):
+                    last_failed.failure_notes.append(len(notes))
+                notes.append(note)
             completed = completed or done
     if current.has_content():
         sweeps.append(current)
 
+    notes = [note for note in notes if note is not None]
     failing = [sweep for sweep in sweeps if sweep.failed]
     with_content = [sweep for sweep in sweeps if sweep.has_content()]
     if failing:
