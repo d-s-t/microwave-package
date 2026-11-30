@@ -577,7 +577,6 @@
   </select>
   {% endif %}
   <button type="button" id="swap-axes" title="Swap the X and Y axes">&#8646; swap</button>
-  <label title="Draw the interpolation error HFSS found at each frequency it solved directly (S-parameter curves only)"><input type="checkbox" id="sweep-errors"> Sweep error</label>
   {% if has_fine %}
   <label for="data-view" title="This run has fine frequency ranges as well as its broad sweep">Data</label>
   <select id="data-view">
@@ -1142,7 +1141,6 @@ setInterval(poll, 4000);
   var y = document.getElementById("axis-y");
   var colour = document.getElementById("axis-color");
   var dataView = document.getElementById("data-view");
-  var sweepErrors = document.getElementById("sweep-errors");
   var kind = document.getElementById("plot-kind");
   if (!x || !y) { return; }
 
@@ -1191,7 +1189,6 @@ setInterval(poll, 4000);
     });
     if (colour && colour.value) { params.set("color", colour.value); }
     if (dataView) { params.set("data", dataView.value); }
-    if (sweepErrors && sweepErrors.checked) { params.set("errors", "1"); }
     // A Smith chart takes its port instead of the axes, which go grey.
     var smithPort = kind ? kind.value : "";
     x.disabled = y.disabled = !!smithPort;
@@ -1262,7 +1259,7 @@ setInterval(poll, 4000);
     });
   }
 
-  [x, y, colour, dataView, kind, sweepErrors].forEach(function (select) {
+  [x, y, colour, dataView, kind].forEach(function (select) {
     if (select) { select.addEventListener("change", render); }
   });
 
