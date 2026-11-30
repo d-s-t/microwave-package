@@ -51,7 +51,7 @@ from .hfss.driven import windows as fine_windows
 # solver has a view like it.
 from .hfss.eigenmode import fields as eigenmode_fields
 from .workflow import (compare, companion, saved_compares, field_images, manufacturing, plotting, queue_hold, resilient_io,
-                       run_facets, run_manager, smith, solver_status)
+                       run_facets, run_manager, smith, solver_status, sweep_error)
 from .workflow.run_manager import Run
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s", stream=sys.stdout)
@@ -1744,6 +1744,10 @@ def run_plot(run_id):
         plotlyjs_src=url_for("plotly_js"),
         mode_markers=(companion.mode_markers(run, df["combo_id"].unique())
                       if plotting.has_sparameters(df) and "combo_id" in df.columns else None),
+        # the sweep's error at the frequencies HFSS solved, when asked for
+        sweep_errors=(sweep_error.run_errors(run, df["combo_id"].unique())
+                      if request.args.get("errors") == "1" and plotting.has_sparameters(df)
+                      and "combo_id" in df.columns else None),
     )
     return Response(html, mimetype="text/html")
 
@@ -2379,6 +2383,13 @@ def compare_plot():
         symbol=request.args.get("symbol"),
         # every compared run, hidden or not, so each keeps its own colour
         run_colours=plotting.run_colours([entry.name for entry in entries], dark),
+        # the sweep's error at the frequencies HFSS solved, when asked for
+        sweep_errors=([point for entry in entries
+                       for point in sweep_error.run_errors(
+                           entry.run, df.loc[df[plotting.RUN_ID_COLUMN] == entry.run_id, "combo_id"].unique(),
+                           run_name=entry.name)]
+                      if request.args.get("errors") == "1" and plotting.has_sparameters(df)
+                      and "combo_id" in df.columns else None),
         note=(f"Nothing from {', '.join(off_axes)} on these axes -- "
               f"{'it has' if len(off_axes) == 1 else 'they have'} no values for them."
               if off_axes else None),
