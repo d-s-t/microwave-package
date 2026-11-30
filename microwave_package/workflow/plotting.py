@@ -361,6 +361,14 @@ def apply_filters(df: pd.DataFrame, filters: Dict[str, List[str]]) -> pd.DataFra
     return df
 
 
+def _ascending(values: pd.Series) -> list:
+    """The distinct values of a column, smallest first: numbers by size, anything
+    else (names) alphabetically."""
+    distinct = [v for v in pd.unique(values) if pd.notna(v)]
+    numeric = pd.api.types.is_numeric_dtype(values)
+    return sorted(distinct, key=(lambda v: float(v)) if numeric else str)
+
+
 def figure_html(
     df: pd.DataFrame,
     sweep_param_names: List[str],
@@ -475,6 +483,14 @@ def figure_html(
                     extra["line_dash"] = RUN_COLUMN
             elif shape_by in df.columns:
                 extra["line_dash"] = shape_by
+
+    # The traces and the legend go in a fixed order -- ascending for numbers, in the
+    # order of their names for the named choices -- not in the order the rows happen to
+    # reach the plot, which follows the frequency and shuffles the combinations.
+    orders = extra.setdefault("category_orders", {})
+    for column in (color, extra.get("line_dash"), extra.get("symbol")):
+        if column and column in df.columns and column != RUN_COLUMN and column not in orders:
+            orders[column] = _ascending(df[column])
 
     figure = draw(
         df.sort_values(x) if as_curve else df,
