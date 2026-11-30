@@ -303,7 +303,6 @@
   </select>
   {% endif %}
   <button type="button" id="swap-axes" title="Swap the X and Y axes">&#8646; swap</button>
-  <label title="Draw the interpolation error HFSS found at each frequency it solved directly (S-parameter curves only)"><input type="checkbox" id="sweep-errors"> Sweep error</label>
   <button type="button" id="reset-zoom" title="Forget the zoom (double-clicking the figure does the same)">reset zoom</button>
 </div>
 {% endif %}
@@ -373,7 +372,6 @@
   var colour = document.getElementById("axis-color");
   var kind = document.getElementById("plot-kind");
   var symbol = document.getElementById("axis-symbol");
-  var sweepErrors = document.getElementById("sweep-errors");
   var base = "{{ url_for('compare_plot') }}";
 
   var zoom = PlotZoom(frame);
@@ -427,7 +425,6 @@
     // means "whatever the comparison opens on"
     if (colour) { params.set("color", colour.value); }
     if (symbol) { params.set("symbol", symbol.value); }
-    if (sweepErrors && sweepErrors.checked) { params.set("errors", "1"); }
     Object.keys(state).forEach(function (column) { params.set("f_" + column, state[column].join(",")); });
     frame.src = base + "?" + params.toString();
   }
@@ -607,7 +604,6 @@
     if (colour) { options.color = colour.value; }
     if (kind) { options.kind = kind.value; }
     if (symbol) { options.symbol = symbol.value; }
-    if (sweepErrors) { options.errors = sweepErrors.checked; }
     options.filters = filterState();
     return options;
   }
@@ -653,7 +649,6 @@
       }
     }
     set(x, savedOptions.x); set(y, savedOptions.y); set(colour, savedOptions.color); set(kind, savedOptions.kind); if (savedOptions.symbol !== undefined) { set(symbol, savedOptions.symbol); }
-    if (sweepErrors && savedOptions.errors) { sweepErrors.checked = true; }
     var filters = savedOptions.filters || {};
     Object.keys(filters).forEach(function (column) {
       boxes(column).forEach(function (b) { b.checked = filters[column].indexOf(b.value) !== -1; });
@@ -679,7 +674,7 @@
       });
     }
   }
-  [x, y, colour, kind, symbol, sweepErrors].forEach(function (select) {
+  [x, y, colour, kind, symbol].forEach(function (select) {
     if (select) { select.addEventListener("change", function () { renderPlot(filterState()); }); }
   });
   var swap = document.getElementById("swap-axes");

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import html
 import logging
-import math
 import os
 from typing import Dict, List, Optional, Sequence
 
@@ -24,7 +23,6 @@ import plotly.graph_objects as go
 
 from ..design import parameter_meta
 from ..hfss import registry
-from . import sweep_error
 
 logger = logging.getLogger("microwave_package")
 
@@ -377,8 +375,6 @@ def figure_html(
     mode_markers: Optional[List[Dict]] = None,
     other_param_names: Sequence[str] = (),
     symbol: Optional[str] = None,
-    sweep_errors: Optional[List[Dict]] = None,
-    sweep_tolerance_pct: float = sweep_error.DEFAULT_TOLERANCE_PCT,
 ) -> str:
     """Render one scatter of this run's results as HTML.
 
@@ -402,11 +398,6 @@ def figure_html(
     in a strip of their own under an S-parameter curve, one per mode of
     the combinations shown, so a dip can be read against the resonance it
     belongs to.
-
-    `sweep_errors` -- `{combo_id, freq_ghz, error_pct}` per frequency HFSS solved
-    directly, from the solver profile (`sweep_error.py`; plus `run` when runs are
-    compared) -- are drawn as dots on a log scale in a strip of their own under
-    the curve, with a line at `sweep_tolerance_pct`, the sweep's error tolerance.
     """
     options = [o["value"] for o in axis_options(df, sweep_param_names, other_param_names)]
     hover_options = [o["value"] for o in axis_options(df, sweep_param_names)]  # not every held parameter
@@ -542,8 +533,8 @@ def figure_html(
 
     # Last: the run-letter ticks above go on every y axis, and the strip has
     # a y axis of its own that they must not reach.
-    if as_curve and (mode_markers or sweep_errors):
-        _add_strips(figure, df, mode_markers or [], sweep_errors or [], sweep_tolerance_pct, dark)
+    if as_curve and mode_markers:
+        _add_mode_markers(figure, df, mode_markers, dark)
 
     if not plotlyjs_src:
         return figure.to_html(include_plotlyjs=True, full_html=True)
@@ -570,14 +561,21 @@ def figure_html(
 # height, and the gap between it and the plot above.
 MODE_STRIP_HEIGHT = 0.10
 MODE_STRIP_GAP = 0.03
-ERROR_STRIP_HEIGHT = 0.16
 
 
-def _mode_groups(df: pd.DataFrame, markers: List[Dict]):
-    """The eigenmodes to draw, as {terminated: (frequencies, hover texts)}: only the
-    combinations in `df` (so a filter hides their modes with them), only inside the
-    frequency range being drawn, and where combinations share a mode frequency to
-    the kHz, once."""
+def _add_mode_markers(figure, df: pd.DataFrame, markers: List[Dict], dark: bool) -> None:
+    """Eigenmodes as triangles in a strip under the plotted curves.
+
+    Only the combinations in `df` (so a filter hides their modes with
+    them), and only inside the frequency range being drawn. Where
+    combinations share a mode frequency to the kHz it is drawn once.
+
+    The strip is a second row of the same figure, sharing the curves'
+    frequency axis, with its own y axis fixed at 0..1 and `fixedrange`:
+    zooming, panning or autoscaling the S-parameters in y cannot move a
+    triangle out of view. The frequency labels move under the strip.
+    Nothing changes when no mode is drawn, so there is no empty strip.
+    """
     shown = set(df["combo_id"]) if "combo_id" in df.columns else None
     low, high = df["freq_ghz"].min(), df["freq_ghz"].max()
     # The paired run's modes are those of the model as built (triangles); an eigenmode
@@ -599,101 +597,29 @@ def _mode_groups(df: pd.DataFrame, markers: List[Dict]):
         texts.append(("terminated " if terminated else "") + f"eigenmode {f:.4f} GHz"
                      + (f", Q {q:.0f}" if isinstance(q, (int, float)) and q == q else "")
                      + f" ({marker['combo_id']})")
-    return groups
-
-
-def _error_points(df: pd.DataFrame, errors: List[Dict]) -> List[Dict]:
-    """The sweep errors of the combinations in `df` (of the runs in it, when runs are
-    compared), inside the frequency range being drawn."""
-    if not errors:
-        return []
-    if "combo_id" in df.columns and RUN_COLUMN in df.columns:
-        shown = set(zip(df[RUN_COLUMN], df["combo_id"]))
-        keep = lambda e: (e.get("run"), e["combo_id"]) in shown
-    elif "combo_id" in df.columns:
-        shown = set(df["combo_id"])
-        keep = lambda e: e["combo_id"] in shown
-    else:
-        keep = lambda e: True
-    low, high = df["freq_ghz"].min(), df["freq_ghz"].max()
-    return [e for e in errors if keep(e) and low <= e["freq_ghz"] <= high]
-
-
-def _add_strips(figure, df: pd.DataFrame, modes: List[Dict], errors: List[Dict],
-                tolerance_pct: float, dark: bool) -> None:
-    """The strips under the plotted curves: the sweep's error at its solved
-    frequencies (dots, log scale) and the eigenmodes (triangles).
-
-    Each strip is another row of the same figure, sharing the curves' frequency
-    axis, with a y axis of its own: for the modes fixed at 0..1 and `fixedrange`,
-    so zooming, panning or autoscaling the S-parameters in y cannot move a
-    triangle out of view. The frequency labels move under the lowest strip.
-    Nothing changes when nothing is drawn, so there is no empty strip.
-    """
-    groups = _mode_groups(df, modes)
-    points = _error_points(df, errors)
-    have_modes = bool(groups[False][0] or groups[True][0])
-    if not have_modes and not points:
+    if not groups[False][0] and not groups[True][0]:
         return
-    # The lowest strip first: the error strip is the taller one.
-    strips = []
-    if points:
-        strips.append(("errors", ERROR_STRIP_HEIGHT))
-    if have_modes:
-        strips.append(("modes", MODE_STRIP_HEIGHT))
     label = figure.layout.xaxis.title.text
-    domains, bottom = {}, 0.0
-    for name, height in strips:
-        domains[name] = [bottom, bottom + height]
-        bottom += height + MODE_STRIP_GAP
     figure.update_layout(
         xaxis=dict(showticklabels=False, ticks="", title_text=None),
-        yaxis=dict(domain=[bottom, 1]),
+        yaxis=dict(domain=[MODE_STRIP_HEIGHT + MODE_STRIP_GAP, 1]),
+        xaxis2=dict(matches="x", anchor="y2", title_text=label),
+        yaxis2=dict(domain=[0, MODE_STRIP_HEIGHT], anchor="x2", range=[0, 1], fixedrange=True,
+                    showgrid=False, zeroline=False, ticks="", tickvals=[0.5],
+                    ticktext=["eigenmodes"], tickfont=dict(size=10)),
     )
     edge = _SURFACE["dark" if dark else "light"]
-    for n, (name, _height) in enumerate(strips, start=2):
-        x_ref, y_ref = f"x{n}", f"y{n}"
-        labelled = dict(title_text=label) if n == 2 else dict(showticklabels=False, ticks="")
-        figure.update_layout(**{f"xaxis{n}": dict(matches="x", anchor=y_ref, **labelled)})
-        if name == "modes":
-            figure.update_layout(**{f"yaxis{n}": dict(
-                domain=domains[name], anchor=x_ref, range=[0, 1], fixedrange=True, showgrid=False,
-                zeroline=False, ticks="", tickvals=[0.5], ticktext=["eigenmodes"], tickfont=dict(size=10))})
-            for terminated, trace_name, symbol, colour in (
-                (False, "Eigenmodes", "triangle-up", "#e9a100" if dark else "#b47600"),
-                (True, "Eigenmodes (terminated)", "diamond", "#4fb3d9" if dark else "#0b6e99"),
-            ):
-                xs, texts = groups[terminated]
-                if not xs:
-                    continue
-                figure.add_trace(go.Scatter(
-                    x=xs, y=[0.5] * len(xs), xaxis=x_ref, yaxis=y_ref, mode="markers", name=trace_name,
-                    text=texts, hoverinfo="text",
-                    marker=dict(symbol=symbol, size=9, color=colour, line=dict(width=1, color=edge)),
-                ))
+    for terminated, name, symbol, colour, height in (
+        (False, "Eigenmodes", "triangle-up", "#e9a100" if dark else "#b47600", 0.5),
+        (True, "Eigenmodes (terminated)", "diamond", "#4fb3d9" if dark else "#0b6e99", 0.5),
+    ):
+        xs, texts = groups[terminated]
+        if not xs:
             continue
-        values = [p["error_pct"] for p in points if p["error_pct"] > 0] or [tolerance_pct]
-        low = min(values + [tolerance_pct]) / 2
-        high = max(values + [tolerance_pct]) * 2
-        figure.update_layout(**{f"yaxis{n}": dict(
-            domain=domains[name], anchor=x_ref, type="log", range=[math.log10(low), math.log10(high)],
-            fixedrange=True, title_text="sweep error %", title_font=dict(size=10),
-            tickfont=dict(size=10), showgrid=True, zeroline=False)})
-        over = "#e5484d" if dark else "#c62828"
-        under = "#7a8794" if dark else "#5c6b7a"
-        figure.add_shape(type="line", xref="paper", x0=0, x1=1, yref=y_ref, y0=tolerance_pct,
-                         y1=tolerance_pct, line=dict(width=1, dash="dash", color=under))
         figure.add_trace(go.Scatter(
-            x=[p["freq_ghz"] for p in points], y=[p["error_pct"] for p in points],
-            xaxis=x_ref, yaxis=y_ref, mode="markers", name="Sweep error",
-            text=[(f"sweep error {p['error_pct']:g} % at {p['freq_ghz']:.4f} GHz "
-                   f"(tolerance {tolerance_pct:g} %)"
-                   + (f" - {p['run']}" if p.get("run") else "") + f" - {p['combo_id']}")
-                  for p in points],
-            hoverinfo="text",
-            marker=dict(size=7, symbol="circle",
-                        color=[over if p["error_pct"] > tolerance_pct else under for p in points],
-                        line=dict(width=1, color=edge)),
+            x=xs, y=[height] * len(xs), xaxis="x2", yaxis="y2", mode="markers", name=name,
+            text=texts, hoverinfo="text",
+            marker=dict(symbol=symbol, size=9, color=colour, line=dict(width=1, color=edge)),
         ))
 
 
