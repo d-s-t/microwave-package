@@ -382,29 +382,72 @@ def solve_gap_for_z0(
     return gap
 
 
-# The die's line, as HFSS reads it, against the open-top formula above.
+# The die's line: a CPW on a silicon layer with air above (under the lid's relief
+# channel) and air below (over the pedestal), by partial capacitances.
 #
-# The die has no ground under it: it lies on the pedestal over `pedestal_depth`
-# of air, under a lid whose relief channel is `route_clearence` above the
-# metal. Neither is in the open-top formula, and each has been tried as a
-# closed-form correction and checked against a 2-D field solve of the same
-# cross-section (base_parts/cpw_fd_check.py, extended for the air):
+# This is the method of Li et al., "Experimentally verified, fast analytic and
+# numerical design of superconducting resonators in flip-chip architectures"
+# (arXiv:2305.05502): the cross-section is split by magnetic walls at the
+# dielectric-air interfaces and the capacitances add,
 #
-# * the lid cover alone lowers the line by about 2.7 ohm at a 0.3 mm relief
-#   (cover_height in z0_gcpw); HFSS shows the same lid effect to within 0.3 ohm;
-# * the air under the die raises it by about 5.5 ohm in the field solve, but by
-#   only about 3.5 ohm in HFSS, and no closed form for that stack (a layered
-#   substrate over an air gap) reproduced HFSS's gap-to-impedance slope.
+#   C_air  = r(k_top) + r(k_low)
+#   C_tot  = C_air + (eps_r - 1) * r(k_sub)
+#   Z0     = eta0 / (2 sqrt(C_tot * C_air))
 #
-# So the die's gap is the open-top formula scaled by an impedance factor fitted
-# to HFSS's Line impedance check (which_line = chip) on the default die: the
-# mean of the seven gaps 115-169 um on silicon, trace 0.2 mm, 0.5 mm of air
-# under the die, lid 1.2 x 0.3 mm, 2 mm section, 1-20 GHz. HFSS / formula is
-# 1.069-1.092 over that span, sd 0.8 %. It is EMPIRICAL: it absorbs the air and
-# the lid at the default stack, and it does not follow `route_clearence` or
-# `pedestal_depth` -- a run that changes either should be re-checked in HFSS.
-# Validation: PRE_MANUFACTURING.md, rows S2 and S3.
-CHIP_HFSS_IMPEDANCE_FACTOR = 1.079
+# with r(k) = K(k)/K(k'), k_top = tanh ratio at the lid's ceiling (cover_height),
+# k_low = tanh ratio at the box floor (substrate + air_below), and k_sub the SINH
+# ratio at the substrate's own thickness: the layer's extra capacitance is that of
+# a finite slab with air on its other side, whatever lies beyond the air. The
+# open-top formula (`z0_gcpw`) takes the substrate as ground-backed, which a die on
+# a pedestal is not, and needed an empirical factor of 1.079 for the default die
+# that did not hold for other widths (1.04-1.16 over trace 0.1-0.3 mm).
+#
+# Against HFSS's Line impedance check (which_line = chip) this formula reads 1.00-1.05
+# times lower, with no dependence on trace width (0.05-0.3 mm), lid height (0.15-1 mm)
+# or air depth (0.5-4 mm); it rises from 1.024 to 1.049 over die thickness 0.2-0.8 mm.
+# CHIP_HFSS_IMPEDANCE_FACTOR is the mean over those solves (0.381 mm die: 1.02-1.03).
+# The solves are in .handoff/chip_gap_study (2026-11-25, 2026-12-01).
+CHIP_HFSS_IMPEDANCE_FACTOR = 1.025
+
+# The widest die trace the formula has been checked against HFSS for, in die
+# thicknesses (0.3 mm on the 0.381 mm die). A wider one is refused as unreachable.
+MAX_CHIP_TRACE_PER_HEIGHT = 0.8
+
+
+def z0_die(
+    trace_width: float,
+    gap: float,
+    substrate_height: float,
+    eps_r: float,
+    conductor_thickness: float = 0.0,
+    cover_height: Optional[float] = None,
+    air_below: Optional[float] = None,
+) -> float:
+    """Impedance in ohms of the die's CPW by partial capacitances, before the
+    HFSS factor. `cover_height` is the lid's ceiling above the metal and
+    `air_below` the air between the silicon and the box floor, both in mm;
+    None means open above, and air all the way below.
+    """
+    if min(trace_width, gap, substrate_height) <= 0:
+        raise ValueError("trace_width, gap and substrate_height must all be positive")
+    if cover_height is not None and cover_height <= 0:
+        raise ValueError(f"cover_height must be positive, got {cover_height}")
+    if air_below is not None and air_below < 0:
+        raise ValueError(f"air_below cannot be negative, got {air_below}")
+    a = trace_width / 2.0
+    b = a + gap
+
+    def tanh_ratio(height: float) -> float:
+        return min(math.tanh(math.pi * a / (2.0 * height)) / math.tanh(math.pi * b / (2.0 * height)),
+                   1.0 - 1e-15)
+
+    k_top = a / b if cover_height is None else tanh_ratio(cover_height)
+    k_low = a / b if air_below is None else tanh_ratio(substrate_height + air_below)
+    k_sub = math.sinh(math.pi * a / (2.0 * substrate_height)) / math.sinh(math.pi * b / (2.0 * substrate_height))
+
+    c_air = _k_ratio(k_top) + sidewall_ratio(gap, conductor_thickness) + _k_ratio(k_low)
+    c_tot = c_air + (eps_r - 1.0) * _k_ratio(k_sub)
+    return _ETA0_OVER_2PI * math.pi / (math.sqrt(c_tot / c_air) * c_air)
 
 
 def solve_chip_gap_for_z0(
@@ -413,20 +456,37 @@ def solve_chip_gap_for_z0(
     eps_r: float,
     z0: float = TARGET_Z0_OHM,
     conductor_thickness: float = 0.0,
+    *,
+    cover_height: Optional[float] = None,
+    air_below: Optional[float] = None,
 ) -> float:
-    """The gap that makes the die's CPW read `z0` in HFSS's Line impedance
-    check: `solve_gap_for_z0` for `z0 / CHIP_HFSS_IMPEDANCE_FACTOR`, the
-    open-top formula that HFSS's reading is the factor times. The lid and the
-    air under the die are in the factor (see the comment above it), not solved
-    for, so no `cover_height` is taken here.
+    """The gap in mm that makes the die's CPW read `z0` in HFSS's Line impedance
+    check: `z0_die` for `z0 / CHIP_HFSS_IMPEDANCE_FACTOR`, found with brentq.
+
+    Pass the lid's relief depth over the die as `cover_height` and the
+    pedestal's depth as `air_below` (a model without them is open above and has
+    air all the way below). A target that no gap up to `MAX_GAP_PER_HEIGHT`
+    substrate thicknesses reaches raises ValueError.
     """
-    return solve_gap_for_z0(
-        trace_width=trace_width,
-        substrate_height=substrate_height,
-        eps_r=eps_r,
-        z0=z0 / CHIP_HFSS_IMPEDANCE_FACTOR,
-        conductor_thickness=conductor_thickness,
-    )
+    if trace_width > MAX_CHIP_TRACE_PER_HEIGHT * substrate_height:
+        raise ValueError(
+            f"{z0} ohm is unreachable for the die's trace_width={trace_width} mm on h={substrate_height} mm: "
+            f"the die's formula is checked against HFSS only up to a trace of "
+            f"{MAX_CHIP_TRACE_PER_HEIGHT * substrate_height:.3f} mm ({MAX_CHIP_TRACE_PER_HEIGHT:g} die thicknesses). "
+            "Choose a different trace width.")
+    target = z0 / CHIP_HFSS_IMPEDANCE_FACTOR
+    low, high = 1e-4, MAX_GAP_PER_HEIGHT * substrate_height
+
+    def z_of(gap):
+        return z0_die(trace_width, gap, substrate_height, eps_r, conductor_thickness, cover_height, air_below)
+
+    if not z_of(low) <= target <= z_of(high):
+        raise ValueError(
+            f"{z0} ohm is unreachable for the die's trace_width={trace_width} mm on h={substrate_height} mm, "
+            f"eps_r={eps_r}: the gap range {low}..{high} mm spans only "
+            f"{z_of(low) * CHIP_HFSS_IMPEDANCE_FACTOR:.2f}..{z_of(high) * CHIP_HFSS_IMPEDANCE_FACTOR:.2f} ohm. "
+            "Choose a different trace width.")
+    return float(brentq(lambda gap: z_of(gap) - target, low, high, xtol=1e-9))
 
 
 def permittivity_of(material_name: str) -> float:

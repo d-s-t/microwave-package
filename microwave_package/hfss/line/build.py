@@ -57,7 +57,7 @@ def make_section(values: Dict[str, float], settings: Dict[str, Any], combo_dir: 
         else:
             analytic = cpw.solve_chip_gap_for_z0(
                 trace_width=trace, substrate_height=height, eps_r=eps_r,
-                z0=z0, conductor_thickness=metal)
+                z0=z0, conductor_thickness=metal, **constraints.chip_cover(values))
     except ValueError as exc:
         analytic = None
         log(f"The analytic 50 ohm gap could not be solved for this line ({exc}); the check goes on "

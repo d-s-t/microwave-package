@@ -59,14 +59,18 @@ class TestBuildParams(unittest.TestCase):
             values(cpw_trace_width=0.4, route_width=1.0, route_clearence=0.2), mat_pcb=DUROID)
         self.assertAlmostEqual(params["pcb_cpw_gap"], 0.0943, delta=0.0005)
 
-    def test_the_chip_line_is_not_under_the_relief_channel(self):
-        """It sits in the lid's pocket over the die, whose ceiling is not route_clearence."""
+    def test_the_chip_line_follows_the_lid_relief_over_the_die(self):
+        """The die's gap is solved with the lid's ceiling over it: route_chip_clearence, or
+        route_clearence when that is 0. A deeper relief needs a narrower gap; the channel's
+        width plays no part."""
         a = altium_generation.build_params(defaults())["chip_cpw_gap"]
-        b = altium_generation.build_params(dict(defaults(), route_clearence=0.5, route_width=1.6))["chip_cpw_gap"]
-        c = altium_generation.build_params(
-            {k: v for k, v in defaults().items() if not k.startswith("route_")})["chip_cpw_gap"]
-        self.assertEqual(a, b)
-        self.assertEqual(a, c)
+        deeper = altium_generation.build_params(dict(defaults(), route_clearence=0.5))["chip_cpw_gap"]
+        wider = altium_generation.build_params(dict(defaults(), route_width=1.6))["chip_cpw_gap"]
+        own = altium_generation.build_params(
+            dict(defaults(), route_clearence=0.5, route_chip_clearence=0.3))["chip_cpw_gap"]
+        self.assertGreater(a, deeper)
+        self.assertEqual(a, wider)
+        self.assertEqual(a, own)
 
 
 class TestLayoutCheckOfTheLid(unittest.TestCase):

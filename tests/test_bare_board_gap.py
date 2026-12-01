@@ -4,7 +4,7 @@ die can; and a gap that cannot be solved must fail that combination, not end the
 import unittest
 
 from microwave_package import paths
-from microwave_package.design import altium_generation, cpw, equations as eq
+from microwave_package.design import altium_generation, constraints, cpw, equations as eq
 
 DUROID = "Rogers RT/duroid 5880 (tm)"
 
@@ -19,7 +19,8 @@ def values(trace, no_chip, chip_trace=None, **extra):
 
 def silicon_gap(trace, base):
     return cpw.solve_chip_gap_for_z0(trace, base["chip_width"], cpw.permittivity_of("silicon"),
-                                     conductor_thickness=base["chip_metal_thickness"])
+                                     conductor_thickness=base["chip_metal_thickness"],
+                                     **constraints.chip_cover(base))
 
 
 class TestBareBoardGap(unittest.TestCase):
@@ -63,8 +64,9 @@ class TestTheChipBoardRunsOfTheBoxStudy(unittest.TestCase):
         v = values(0.4, False, **self.CANDIDATE)
         params = altium_generation.build_params(v, mat_pcb=DUROID)
         self.assertLess(params["chip_cpw_gap"], 0.5)
-        # 121 um is HFSS's 50 ohm gap for this die (PRE_MANUFACTURING S3); the formula gives 119.
-        self.assertAlmostEqual(params["chip_cpw_gap"], 0.121, delta=0.006)
+        # These values have no air under the die (pedestal_depth 0) and a 0.2 mm relief,
+        # which the die's formula solves for (0.165 mm); not checked in HFSS.
+        self.assertAlmostEqual(params["chip_cpw_gap"], 0.165, delta=0.004)
         self.assertAlmostEqual(params["pcb_cpw_gap"], 0.0943, delta=0.0005)
 
     def test_the_old_behaviour_was_a_29_mm_gap(self):

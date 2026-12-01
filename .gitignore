@@ -41,3 +41,6 @@ base_parts/*.txt.lock
 /playground.py
 /Z_C_L_CPW_calculations.ipynb
 /tex/latex/
+
+# Altium output a test writes into the working directory
+/nowhere/
