@@ -28,7 +28,7 @@ class TestTaperStations(unittest.TestCase):
     def test_stations_run_from_the_pads_inward(self):
         st = constraints.chip_taper_stations(VALUES, gap_for)
         self.assertEqual(len(st), constraints.TAPER_STEPS + 1)
-        self.assertAlmostEqual(st[0][0], 3.15 - constraints.CHIP_COPPER_INSET - 0.6)
+        self.assertAlmostEqual(st[0][0], 3.15 - constraints.CHIP_COPPER_INSET - 0.15)
         self.assertAlmostEqual(st[0][1], 0.15)
         self.assertAlmostEqual(st[-1][1], 0.05)
         self.assertAlmostEqual(st[0][0] - st[-1][0], 1.0)
@@ -66,6 +66,14 @@ class TestTaperBonds(unittest.TestCase):
         edge = 0.15 / 2 + params["chip_pad_gap"]
         nearest = min(abs(b.chip_y) for b in layout if b.kind == bonds.GROUND and abs(b.chip_x) > 2.0)
         self.assertGreater(nearest - 0.15 / 2, edge)
+
+
+    def test_the_signal_pad_is_a_square_at_the_copper_edge(self):
+        params = altium_generation.build_params(VALUES)
+        layout = bonds.layout(VALUES, params["pcb_cpw_gap"], params["chip_cpw_gap"], params["chip_pad_gap"])
+        wire = next(b for b in layout if b.kind == bonds.SIGNAL and b.chip_x > 0)
+        self.assertAlmostEqual(constraints.chip_signal_pad_length(VALUES), 0.15)
+        self.assertAlmostEqual(wire.chip_x, 3.15 - constraints.CHIP_COPPER_INSET - 0.075)
 
 
 class TestTaperChecks(unittest.TestCase):
