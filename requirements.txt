@@ -28,3 +28,8 @@ Flask==3.1.3
 # The field images of a finished run (workflow/field_images.py): drawn to PNG
 # files with the Agg backend, never a window.
 matplotlib==3.11.2
+
+# Special functions, root finding and interpolation: the elliptic integrals and the
+# gap solve in design/cpw.py, the chip-field grid in hfss/eigenmode/fields.py.
+# Use scipy's own function where one exists instead of writing it by hand.
+scipy==1.18.1
