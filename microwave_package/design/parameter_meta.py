@@ -56,6 +56,9 @@ LABELS: Dict[str, str] = {
     # transmission line, shielding and bonds
     "cpw_trace_width": "CPW trace width",
     "chip_trace_width": "Chip CPW trace width",
+    "chip_taper_length": "Chip taper length (0 = none)",
+    "chip_pad_trace_width": "Chip trace width at the bond pads",
+    "chip_pad_section": "Chip pad-width section length",
     "vias_off": "Vias off (no vias at all)",
     "via_diameter": "Via diameter",
     "via_max_spacing": "Maximum via spacing",
@@ -222,6 +225,7 @@ GROUPS: List[dict] = [
         "collapsed": False,
         "names": [
             "cpw_trace_width", "chip_trace_width",
+            "chip_taper_length", "chip_pad_trace_width", "chip_pad_section",
             "via_diameter", "via_max_spacing", "via_gnd_clearance", "via_min_spacing",
             "launch_clearance",
             "bond_pad_length", "bond_pad_width", "bond_pad_pitch",

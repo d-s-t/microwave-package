@@ -86,6 +86,12 @@
 
 "chip_trace_width"= 0.2	' width of the CPW signal trace on the die, with its own gap solved for 50 ohm on the silicon; a width that suits the PCB (0.4 mm on RT/duroid 5880) is not a CPW on a 0.381 mm die, so the die's does not follow cpw_trace_width
 
+"chip_taper_length" = 0	' length of the taper on the die's line, from the bond pads inward (0 = no taper, the line keeps chip_trace_width all the way). The trace widens to chip_pad_trace_width at the pads and the gap follows, solved for 50 ohm at every width
+
+"chip_pad_trace_width" = 0.15	' width of the die's signal copper at the bond pads when the line tapers; the narrow line is chip_trace_width
+
+"chip_pad_section" = 0.6	' how far in from the die's copper edge the pad width is held before the taper starts (the bond pad, the port's setback from it and the port itself)
+
 "vias_off" = 0 ' (boolean) when set to 1, the layout has no vias at all (no shield fence, no ground-plane stitching), for a study of the board without them. 0 places them as the via_* parameters say.
 
 "via_diameter"= 0.3	' finished diameter of the stitching and shielding vias

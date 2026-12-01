@@ -600,7 +600,8 @@ def _cylinder(modeler, frame: Frame, u: float, v: float, w_base: float,
 
 def _extrude_track(modeler, track: Track, base, height, frame: Frame,
                    log=logger.info) -> List[str]:
-    """A track is a rectangle plus a round cap at each end.
+    """A track is a rectangle plus a round cap at each end -- except a horizontal
+    one, the feedline, which stays a plain rectangle (see below).
 
     The caps are not decoration: without them a run of tracks meeting at
     an angle leaves wedge-shaped gaps, and a gap in a ground plane is
@@ -643,6 +644,14 @@ def _extrude_track(modeler, track: Track, base, height, frame: Frame,
                                            close_surface=True, cover_surface=True)
             modeler.thicken_sheet(poly, height)
             names = [poly.name]
+
+    if abs(dv) < 1e-9:
+        # A horizontal run is the feedline, and it ends where the generator ends it:
+        # at the die's opening, at the die's copper edge, at the launch. A round cap
+        # there is metal the design does not have (half a trace width, past the end;
+        # 0.1 mm into the opening for a 0.2 mm trace) -- it is what showed as an arch
+        # over the pocket's edge. The caps are for tracks that meet at an angle.
+        return names
 
     for u, v in ((track.x1, track.y1), (track.x2, track.y2)):
         names.append(_cylinder(modeler, frame, u, v, base, height, half).name)

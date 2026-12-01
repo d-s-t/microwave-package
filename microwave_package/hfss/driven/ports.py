@@ -72,7 +72,7 @@ import logging
 import math
 from typing import Any, Dict, List
 
-from ...design import bonds, parameter_meta, smp
+from ...design import bonds, constraints, parameter_meta, smp
 from ..registry import PortPlacementError
 
 
@@ -671,7 +671,9 @@ def _gap_ports(hfss, layout, impedance: float, inner_edge: float,
     """
     frame, stack = layout.frame, layout.stack
     # the die's own trace, not the board's: they are different lines
-    trace_width = layout.values.get("chip_trace_width") or layout.values.get("cpw_trace_width", 0.2)
+    # (with the taper on, the ports sit on the pad-width section: its width, and the
+    # ground offset the caller read there)
+    trace_width = constraints.chip_pad_trace(layout.values)
     count = int(layout.values.get("port_count", 2))
     gap = ground_offset - trace_width / 2.0
     if gap <= 0:

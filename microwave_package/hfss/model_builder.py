@@ -1123,8 +1123,14 @@ def build_layout(hfss, combo_dir: str, dimensions_txt_content: str,
 
     ground_offset = None
     if chip is not None:
+        # With the die's taper on, the ground's inner edge steps in along the line; the
+        # gap ports sit on the pad-width section, so the offset is read there (|x| past
+        # where the taper starts), not at the narrow line in the middle.
+        from ..design import constraints as _constraints
+        taper_from = _constraints.chip_taper_start(v) if _constraints.chip_taper_on(v) else None
         edges = [abs(across) for region in chip.regions if region.layer == "top"
-                 for _, across in region.points]
+                 for along, across in region.points
+                 if taper_from is None or abs(along) >= taper_from - 1e-6]
         ground_offset = min(edges) if edges else None
     return LayoutContext(frame=frame, stack=stack, values=v, sheets=sheets,
                          chip_ground_offset=ground_offset)

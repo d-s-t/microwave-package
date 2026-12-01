@@ -486,6 +486,7 @@ def render(layout: Layout, out_path: str, *, profile=None, cmap="RdBu_r", norm=N
                 signal_tracks.append(corners)
             else:
                 ax.add_collection(PolyCollection([corners], facecolors=GROUND_PAD_RGB, edgecolors="none", zorder=2.5))
+    signal_tracks += _signal_regions(layout)
     if signal_tracks:
         ax.add_collection(PolyCollection(signal_tracks, facecolors=SIGNAL_RGB, edgecolors="none", zorder=3.2))
 
@@ -560,15 +561,31 @@ def render(layout: Layout, out_path: str, *, profile=None, cmap="RdBu_r", norm=N
     return out_path
 
 
+# A region this narrow (no point further than this from the line's axis) is not a
+# ground plane: it is the die's taper, the signal copper that widens to the pads.
+TAPER_REGION_HALF_WIDTH = 0.5
+
+
+def _is_signal_region(region) -> bool:
+    return bool(region.points) and max(abs(p[1]) for p in region.points) < TAPER_REGION_HALF_WIDTH
+
+
 def _top_regions(layout: Layout):
     out = []
     for copper in (layout.package, layout.chip):
         if copper is None:
             continue
         for region in copper.regions:
-            if region.layer == "top":
+            if region.layer == "top" and not _is_signal_region(region):
                 out.append(list(region.points))
     return out
+
+
+def _signal_regions(layout: Layout):
+    """The die's taper polygons: signal copper drawn as a region."""
+    if layout.chip is None:
+        return []
+    return [list(r.points) for r in layout.chip.regions if r.layer == "top" and _is_signal_region(r)]
 
 
 def _draw_ticks(ax, route, length_mm: float) -> None:
