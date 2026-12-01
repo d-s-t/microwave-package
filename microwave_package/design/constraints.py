@@ -150,6 +150,55 @@ def chip_trace(values: Dict[str, float]) -> float:
     return values.get("chip_trace_width") or values.get("cpw_trace_width", 0.2)
 
 
+# The die's taper (opt-in: `chip_taper_length` > 0). The line the die carries is
+# narrow (`chip_trace_width`, say 50 um) and widens to `chip_pad_trace_width` at the
+# bond pads, the gap solved for 50 ohm at every width on the way.
+DEFAULT_CHIP_PAD_TRACE = 0.15
+# How far in from the die's copper edge the pad width is held before the taper
+# starts (mm): the bond pad (0.3), the port's setback from it (ports.PAD_SETBACK,
+# 0.2) and the port's own length, so a gap port always sits on the pad-width line.
+DEFAULT_CHIP_PAD_SECTION = 0.6
+TAPER_STEPS = 8
+
+
+def chip_taper_on(values: Dict[str, float]) -> bool:
+    """Whether the die's line widens to its bond pads."""
+    return (values.get("chip_taper_length") or 0.0) > 0.0 and not values.get("no_chip", 0.0) > 0.5
+
+
+def chip_pad_trace(values: Dict[str, float]) -> float:
+    """The width of the die's signal copper where the bonds land: the pad width
+    with the taper on, the line's own width without it."""
+    if chip_taper_on(values):
+        return values.get("chip_pad_trace_width") or DEFAULT_CHIP_PAD_TRACE
+    return chip_trace(values)
+
+
+def chip_taper_start(values: Dict[str, float]) -> float:
+    """|x| (mm from the die's centre) where the pad-width section ends and the
+    taper begins."""
+    section = values.get("chip_pad_section") or DEFAULT_CHIP_PAD_SECTION
+    return values.get("chip_length", 6.3) / 2.0 - CHIP_COPPER_INSET - section
+
+
+def chip_taper_stations(values: Dict[str, float], gap_for) -> list:
+    """The taper's stations, from the pad end inward: `(|x|, trace width, gap)`.
+
+    The width goes linearly with x, and `gap_for(width)` is the 50 ohm gap at
+    that width, so the line is 50 ohm all along and only the field pattern
+    changes (a CPW whose width and gap change together keeps its impedance, and
+    the reflection left comes from how fast the fields have to rearrange)."""
+    start = chip_taper_start(values)
+    length = values["chip_taper_length"]
+    wide, narrow = chip_pad_trace(values), chip_trace(values)
+    out = []
+    for i in range(TAPER_STEPS + 1):
+        t = i / TAPER_STEPS
+        width = wide + (narrow - wide) * t
+        out.append((start - length * t, width, gap_for(width)))
+    return out
+
+
 def _relief_reason(exc, values: Dict[str, float]) -> str:
     """The layout check's sentence for a lid channel the solve refused."""
     trace = values["cpw_trace_width"]
@@ -343,7 +392,8 @@ def check_screws(values: Dict[str, float], gap: float) -> Optional[str]:
     return None
 
 
-def ground_bond_start(values: Dict[str, float], board_gap: float, chip_gap: Optional[float] = None) -> float:
+def ground_bond_start(values: Dict[str, float], board_gap: float, chip_gap: Optional[float] = None,
+                      chip_pad_gap: Optional[float] = None) -> float:
     """How far from the line's axis the edge of the first ground bond pad at a
     feedline end has to be: beyond the wider of the board's and the die's CPW
     (trace / 2 + gap), plus the setback the via fence uses. `bonds.layout` and
@@ -352,6 +402,9 @@ def ground_bond_start(values: Dict[str, float], board_gap: float, chip_gap: Opti
     edge = values.get("cpw_trace_width", 0.2) / 2.0 + board_gap
     if chip_gap is not None:
         edge = max(edge, chip_trace(values) / 2.0 + chip_gap)
+    if chip_pad_gap is not None and chip_taper_on(values):
+        # the taper's wide end is where the ground bonds are
+        edge = max(edge, chip_pad_trace(values) / 2.0 + chip_pad_gap)
     return edge + clearance
 
 
@@ -382,9 +435,31 @@ def check_chip_line(values: Dict[str, float], mat_chip: Optional[str], board_gap
             f"the board's cpw_trace_width)"
         )
 
+    pad_gap = None
+    if chip_taper_on(values):
+        def gap_for(width):
+            return cpw.solve_chip_gap_for_z0(
+                trace_width=width,
+                substrate_height=get("chip_width", 0.381),
+                eps_r=cpw.permittivity_of(mat_chip or "silicon"),
+                conductor_thickness=get("chip_metal_thickness"),
+                **chip_cover(values),
+            )
+        try:
+            stations = chip_taper_stations(values, gap_for)
+        except ValueError as exc:
+            return (f"no 50 ohm CPW along the die's taper: {exc} -- reduce chip_pad_trace_width "
+                    f"or turn the taper off (chip_taper_length = 0)")
+        pad_gap = stations[0][2]
+        if get("chip_pad_trace_width", DEFAULT_CHIP_PAD_TRACE) < trace:
+            return "chip_pad_trace_width must be at least chip_trace_width: the taper widens toward the pads"
+        if stations[-1][0] <= trace:
+            return (f"the die's taper ({_fmt(get('chip_taper_length'))} mm) runs past the die's centre; "
+                    f"shorten chip_taper_length to under {_fmt(chip_taper_start(values))} mm")
+
     copper_half = get("chip_side") / 2.0 - CHIP_COPPER_INSET
     pad = get("bond_pad_width")
-    need = ground_bond_start(values, board_gap, chip_gap) + pad
+    need = ground_bond_start(values, board_gap, chip_gap, pad_gap) + pad
     if need > copper_half:
         return (
             f"the die's CPW (a {_fmt(trace)} mm trace with {chip_gap * 1000.0:.0f} um gaps) and the "

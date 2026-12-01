@@ -660,6 +660,26 @@ def build_params(
             conductor_thickness=values.get("chip_metal_thickness", 0.0),
             **constraints.chip_cover(values),
         )
+        if constraints.chip_taper_on(values):
+            # The die's line widens to the bond pads. Each station's gap is solved
+            # on its own width; the script draws the stations as it is handed them.
+            def gap_for(width):
+                return cpw.solve_chip_gap_for_z0(
+                    trace_width=width,
+                    substrate_height=values["chip_width"],
+                    eps_r=cpw.permittivity_of(mat_chip),
+                    z0=target_z0,
+                    conductor_thickness=values.get("chip_metal_thickness", 0.0),
+                    **constraints.chip_cover(values),
+                )
+            stations = constraints.chip_taper_stations(values, gap_for)
+            out["chip_pad_trace_width"] = constraints.chip_pad_trace(values)
+            out["chip_pad_gap"] = stations[0][2]
+            out["chip_taper_n"] = len(stations)
+            for i, (x, width, gap) in enumerate(stations):
+                out[f"chip_taper_x{i}"] = x
+                out[f"chip_taper_w{i}"] = width
+                out[f"chip_taper_g{i}"] = gap
     out["target_z0"] = target_z0
     out.update(cavity.as_parameters(cavity.plan(values)))
     return out
@@ -803,7 +823,8 @@ def generate_for_combo(
         os.makedirs(paths.ALTIUM_OUT_DIR, exist_ok=True)
         bond_layout.write_file(
             str(paths.ALTIUM_BONDS_FILE),
-            bond_layout.layout(values, params["pcb_cpw_gap"], params["chip_cpw_gap"]),
+            bond_layout.layout(values, params["pcb_cpw_gap"], params["chip_cpw_gap"],
+                               params.get("chip_pad_gap")),
         )
 
         ok, report = run_script(
@@ -903,7 +924,8 @@ def board_fingerprint(values: Dict[str, float],
             mat_pcb=materials.get("mat_pcb", "Rogers TMM 10i (tm)"),
             mat_chip=materials.get("mat_chip", "silicon"),
         )
-        bond_list = bond_layout.layout(values, params["pcb_cpw_gap"], params["chip_cpw_gap"])
+        bond_list = bond_layout.layout(values, params["pcb_cpw_gap"], params["chip_cpw_gap"],
+                               params.get("chip_pad_gap"))
     except Exception:
         return None
     identity = {

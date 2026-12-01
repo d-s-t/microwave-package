@@ -88,6 +88,12 @@ def copper_layer(copper: Dict[str, list], side: str, name: str) -> str:
     for layer, x1, y1, x2, y2, width in copper.get("track", []):
         if layer != side:
             continue
+        if abs(y2 - y1) < 1e-9:
+            # the feedline: a plain rectangle, as the model has it. A round-aperture
+            # stroke would add half a trace width of metal past each end.
+            lo, hi, half = min(x1, x2), max(x1, x2), width / 2.0
+            body += _region([(lo, y1 - half), (hi, y1 - half), (hi, y1 + half), (lo, y1 + half)])
+            continue
         body.append(f"D{ap.get('C', width)}*")
         body.append(f"X{_c(x1)}Y{_c(y1)}D02*")
         body.append(f"X{_c(x2)}Y{_c(y2)}D01*")

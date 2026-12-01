@@ -160,6 +160,10 @@ def build(
     for layer, x1, y1, x2, y2, width in copper.get("track", []):
         if layer != "top":
             continue
+        if abs(y2 - y1) < 1e-9:
+            # the feedline is a plain rectangle (no round end caps)
+            page.rect(px(min(x1, x2)), py(y1 - width / 2), abs(x2 - x1) * scale, width * scale, fill=True)
+            continue
         page.line_width(max(width * scale, 0.1))
         page.line(px(x1), py(y1), px(x2), py(y2))
     page.gray(0)

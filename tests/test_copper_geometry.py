@@ -501,10 +501,12 @@ class TestBuildingCopper(unittest.TestCase):
         self.assertIn(round(STACK.pcb_top, 6), origins_y)
         self.assertIn(round(STACK.pcb_bottom, 6), tops)
 
-    def test_track_gets_round_caps(self):
+    def test_the_feedline_has_flat_ends(self):
+        """A horizontal track is the feedline: a cap would be metal past where the
+        generator ends the line (into the die's opening, past the copper edge)."""
         modeler, _ = self._build(board="chip", prefix="chip")
         caps = [c for c in modeler.cylinders if c[2] == 0.1]
-        self.assertEqual(len(caps), 2)
+        self.assertEqual(len(caps), 0)
 
     def test_everything_on_a_layer_becomes_one_body(self):
         modeler, created = self._build()
@@ -535,11 +537,10 @@ class TestBuildingCopper(unittest.TestCase):
         heights |= {round(c[1][1], 9) for c in modeler.circles}
         self.assertEqual(heights, {round(STACK.chip_top, 9)})
 
-    def test_a_sheet_track_keeps_its_round_caps_in_the_board_plane(self):
+    def test_a_sheet_feedline_has_no_caps_either(self):
         modeler, _ = self._build_sheets()
         caps = [c for c in modeler.circles if c[2] == 0.1]
-        self.assertEqual(len(caps), 2)
-        self.assertTrue(all(c[0] == "ZX" for c in caps), "ZX is the plane: the disc's axis is Y")
+        self.assertEqual(len(caps), 0)
 
     def test_a_refused_unite_is_said(self):
         """The pieces left over carry no material -- or, as sheets, no

@@ -168,6 +168,14 @@ Var
       screws, so the corner test below always has the outline to test. }
     PcbR : Double;
 
+    { The die's taper (chip_taper_*), set only while the die is drawn. The
+      stations arrive as chip_taper_x<i> / _w<i> / _g<i> (|x|, trace width,
+      gap), from the pad end inward, each gap solved in Python for 50 ohm at
+      its own width. TaperP is the parameter list they are read from. }
+    TaperOn : Boolean;
+    TaperN  : Integer;
+    TaperP  : TStringList;
+
     { The connector library, held open across both launches.
 
       Globals rather than passed around because the footprint is a LIVE
@@ -397,6 +405,59 @@ Begin
     End;
 End;
 
+
+{ Station I of the die's taper, read from the parameter list. }
+Function TaperX(I : Integer) : Double;
+Begin
+    Result := ParamOf(TaperP, 'chip_taper_x' + IntToStr(I), 0.0);
+End;
+
+Function TaperHalfW(I : Integer) : Double;
+Begin
+    Result := ParamOf(TaperP, 'chip_taper_w' + IntToStr(I), 0.0) / 2.0;
+End;
+
+{ Where the ground's inner edge is at station I: the trace's half width and
+  the gap beside it. }
+Function TaperEdge(I : Integer) : Double;
+Begin
+    Result := TaperHalfW(I) + ParamOf(TaperP, 'chip_taper_g' + IntToStr(I), 0.0);
+End;
+
+{ The die's signal copper where the line widens: for each end, one polygon
+  from the die's copper edge (pad width) in over the pad section and down the
+  taper to the narrow line. The plain track still runs the whole way underneath
+  at the line's own width, so the signal stays one connected piece of copper
+  and everything that finds the trace by its track keeps finding it. Drawn as a
+  polygon rather than a track because a track is a rectangle with round end
+  caps, and a taper is neither. }
+Procedure AddTaperCopper(Board : IPCB_Board; CopperHalfL : Double);
+Var
+    Rgn  : IPCB_Region;
+    C    : IPCB_Contour;
+    i    : Integer;
+    Sign : Double;
+    Pass : Integer;
+Begin
+    For Pass := 0 To 1 Do
+    Begin
+        If Pass = 0 Then Sign := -1.0 Else Sign := 1.0;
+        Rgn := PCBServer.PCBObjectFactory(eRegionObject, eNoDimension, eCreate_Default);
+        C := PCBServer.PCBContourFactory;
+        { along the top edge from the outside in, then back along the bottom }
+        C.AddPoint(MMsToCoord(Sign * CopperHalfL), MMsToCoord(TaperHalfW(0)));
+        For i := 0 To TaperN - 1 Do
+            C.AddPoint(MMsToCoord(Sign * TaperX(i)), MMsToCoord(TaperHalfW(i)));
+        For i := TaperN - 1 DownTo 0 Do
+            C.AddPoint(MMsToCoord(Sign * TaperX(i)), MMsToCoord(-TaperHalfW(i)));
+        C.AddPoint(MMsToCoord(Sign * CopperHalfL), MMsToCoord(-TaperHalfW(0)));
+        Rgn.SetOutlineContour(C);
+        Rgn.Layer := eTopLayer;
+        Board.AddPCBObject(Rgn);
+        Announce(Board, Rgn);
+    End;
+End;
+
 { A filled rectangle of copper. Ground planes are drawn as plain regions
   rather than polygon pours: a pour needs a net and a repour pass, and
   for a shape this simple the region is both exact and cheaper.
@@ -470,7 +531,7 @@ Var
     XOut, XSlot : Double;
     A1, A2, Ang : Double;
     i          : Integer;
-    HasLaunch, HasCavity, HasPull : Boolean;
+    HasLaunch, HasCavity, HasPull, HasTaper : Boolean;
 Begin
     Rgn := PCBServer.PCBObjectFactory(eRegionObject, eNoDimension, eCreate_Default);
     C := PCBServer.PCBContourFactory;
@@ -499,7 +560,18 @@ Begin
     If HasPull And HasCavity And (CavHalfL >= LaunchX - PullReach) Then
         HasCavity := False;
 
-    C.AddPoint(MMsToCoord(-CopperHalfL), MMsToCoord(Side * GndInner));
+    { The die's taper: the inner edge starts at the pad section's gap, and steps
+      in along the stations. Only ever on the die, which has no launch and no
+      opening to share this edge with. }
+    HasTaper := TaperOn And (Not HasLaunch) And (Not HasCavity);
+    If HasTaper Then
+    Begin
+        C.AddPoint(MMsToCoord(-CopperHalfL), MMsToCoord(Side * TaperEdge(0)));
+        For i := 0 To TaperN - 1 Do
+            C.AddPoint(MMsToCoord(-TaperX(i)), MMsToCoord(Side * TaperEdge(i)));
+    End
+    Else
+        C.AddPoint(MMsToCoord(-CopperHalfL), MMsToCoord(Side * GndInner));
 
     If HasLaunch Then
     Begin
@@ -561,7 +633,14 @@ Begin
         End;
     End;
 
-    C.AddPoint(MMsToCoord( CopperHalfL), MMsToCoord(Side * GndInner));
+    If HasTaper Then
+    Begin
+        For i := TaperN - 1 DownTo 0 Do
+            C.AddPoint(MMsToCoord(TaperX(i)), MMsToCoord(Side * TaperEdge(i)));
+        C.AddPoint(MMsToCoord( CopperHalfL), MMsToCoord(Side * TaperEdge(0)));
+    End
+    Else
+        C.AddPoint(MMsToCoord( CopperHalfL), MMsToCoord(Side * GndInner));
     AddPlaneCorner(C,  CopperHalfL, Side * CopperHalfS, False);
     AddPlaneCorner(C, -CopperHalfL, Side * CopperHalfS, True);
 
@@ -1721,6 +1800,9 @@ Begin
     Else
         AddTrack(Board, -TraceHalfL, 0.0, TraceHalfL, 0.0, Trace, eTopLayer);
 
+    If TaperOn And (CavHalfL <= 0.0) Then
+        AddTaperCopper(Board, TraceHalfL);
+
     { The coplanar grounds. Not plain rectangles on the package: each
       carries the connector's circular anti-pad cut out of its inner
       edge, and the die's opening out of its middle. See AddGroundPlane. }
@@ -1814,7 +1896,7 @@ Var
     OutDir       : String;
     BondPath     : String;
     HalfL, HalfS, Trace, Gap : Double;
-    ChipHalfL, ChipHalfS, ChipGap, ChipTrace : Double;
+    ChipHalfL, ChipHalfS, ChipGap, ChipTrace, ChipPadTrace : Double;
     ViaDia, ViaMaxSpacing, ViaClear, ViaMinSpacing, Corridor, FenceY, TraceHalfL : Double;
     VoidR, LaunchClear : Double;
     PadW, PadH : Double;
@@ -1853,6 +1935,15 @@ Begin
       CPW on the silicon (Python solves ChipGap for this width). Without the
       parameter, the board's, as before. }
     ChipTrace := ParamOf(P, 'chip_trace_width', Trace);
+    { The die's taper: off unless Python sent stations. Only the die is drawn
+      with it (switched on just around that call). The signal bond pads are
+      sized to the width of copper they land on, which is the pad width. }
+    TaperP  := P;
+    TaperN  := Round(ParamOf(P, 'chip_taper_n', 0.0));
+    TaperOn := False;
+    ChipPadTrace := ChipTrace;
+    If TaperN >= 2 Then
+        ChipPadTrace := ParamOf(P, 'chip_pad_trace_width', ChipTrace);
     ViaDia    := ParamOf(P, 'via_diameter', 0.3);
     ViaMaxSpacing := ParamOf(P, 'via_max_spacing', 0.8);
     ViaClear  := ParamOf(P, 'via_gnd_clearance', 0.15);
@@ -2216,6 +2307,7 @@ Begin
             { The last argument suppresses the ground fill: the die has
               no connector to put metal behind, and any value not less
               than its copper extent leaves the fill unbuilt. }
+            TaperOn := TaperN >= 2;
             BuildBoard(Board, ChipHalfL, ChipHalfS,
                        ChipHalfL - ChipCopperInset, ChipHalfS - ChipCopperInset,
                        ChipTrace, ChipGap,
@@ -2226,6 +2318,7 @@ Begin
                        { and no opening: the die is what goes IN one }
                        0.0, 0.0,
                        False);
+            TaperOn := False;
             Say('chip_body=ok');
         Except
             Say('chip_body=FAIL');
@@ -2234,7 +2327,7 @@ Begin
 
         PCBServer.PreProcess;
         Try
-            nBonds := AddBondPads(Board, BondPath, PadW, PadH, ChipTrace, True);
+            nBonds := AddBondPads(Board, BondPath, PadW, PadH, ChipPadTrace, True);
             Say('chip_bond_pads=' + IntToStr(nBonds));
         Except
             Say('chip_bond_pads=FAIL');

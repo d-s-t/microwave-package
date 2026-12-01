@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from . import parameter_meta
-from .constraints import CHIP_COPPER_INSET, chip_trace, finger_offset, ground_bond_start
+from .constraints import CHIP_COPPER_INSET, chip_pad_trace, finger_offset, ground_bond_start
 
 SIGNAL = "signal"
 GROUND = "ground"
@@ -86,7 +86,8 @@ def _row(limit: float, pitch: float) -> List[float]:
     return [first + i * pitch for i in range(count)]
 
 
-def layout(values: Dict[str, float], gap: float, chip_gap: Optional[float] = None) -> List[Bond]:
+def layout(values: Dict[str, float], gap: float, chip_gap: Optional[float] = None,
+           chip_pad_gap: Optional[float] = None) -> List[Bond]:
     """Every bond on the package, board pad to die pad.
 
     `gap` is the board's solved CPW gap, and `chip_gap` the die's (which has
@@ -110,7 +111,8 @@ def layout(values: Dict[str, float], gap: float, chip_gap: Optional[float] = Non
     pad_w = values.get("bond_pad_width", 0.15)
     inset = values.get("bond_pad_length", 0.3)
     trace = values.get("cpw_trace_width", 0.2)
-    die_trace = chip_trace(values)
+    # the die's signal copper where the wires land: its pad width when the line tapers
+    die_trace = chip_pad_trace(values)
 
     bonds: List[Bond] = []
 
@@ -150,7 +152,7 @@ def layout(values: Dict[str, float], gap: float, chip_gap: Optional[float] = Non
             bonds.append(Bond(SIGNAL, pcb_x, wire * offset, chip_x, wire * chip_offset))
 
         # Ground: out beyond the gap, then every pitch toward the corner.
-        first = ground_bond_start(values, gap, chip_gap) + pad_w / 2.0
+        first = ground_bond_start(values, gap, chip_gap, chip_pad_gap) + pad_w / 2.0
         for y in _frange(first, end_limit, pitch):
             for side in (-1.0, 1.0):
                 bonds.append(Bond(GROUND, pcb_x, side * y, chip_x, side * y))
