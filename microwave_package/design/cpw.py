@@ -99,6 +99,9 @@ from __future__ import annotations
 import math
 from typing import Dict, Optional
 
+from scipy.optimize import brentq
+from scipy.special import ellipk
+
 # Relative permittivity of each substrate, keyed by the HFSS material
 # name used in the run's material settings -- so the number the gap is
 # solved with and the number HFSS meshes with cannot drift apart.
@@ -172,21 +175,11 @@ class ReliefChannelError(ValueError):
 
 
 def complete_elliptic_k(k: float) -> float:
-    """Complete elliptic integral of the first kind, K(k).
-
-    Computed by the arithmetic-geometric mean, which converges
-    quadratically and needs nothing outside the standard library --
-    scipy is not a dependency of this project and is not worth becoming
-    one for a single special function.
-    """
+    """Complete elliptic integral of the first kind, K(k), for the modulus k
+    (scipy takes the parameter m = k**2)."""
     if not 0.0 <= k < 1.0:
         raise ValueError(f"modulus k must be in [0, 1), got {k}")
-    a, b = 1.0, math.sqrt(1.0 - k * k)
-    for _ in range(60):
-        if abs(a - b) < 1e-15 * abs(a):
-            break
-        a, b = 0.5 * (a + b), math.sqrt(a * b)
-    return math.pi / (2.0 * a)
+    return float(ellipk(k * k))
 
 
 def _k_ratio(k: float) -> float:
@@ -274,21 +267,15 @@ def _bisect_gap(trace_width, substrate_height, eps_r, z0, conductor_thickness,
                 low, high, tolerance, cover_height):
     """The gap in [low, high] that gives z0, or None if z0 is not in the
     span of the bracket. Impedance rises monotonically with the gap
-    (widening the slots lowers the capacitance to ground), so a bisection is
-    both sufficient and unconditionally stable -- no derivatives, no
-    starting guess to get wrong."""
+    (widening the slots lowers the capacitance to ground), so the root is
+    bracketed and scipy's brentq finds it -- no derivatives, no starting
+    guess to get wrong."""
     def z_of(gap):
         return z0_gcpw(trace_width, gap, substrate_height, eps_r, conductor_thickness, cover_height)
 
     if not z_of(low) <= z0 <= z_of(high):
         return None
-    while high - low > tolerance:
-        mid = 0.5 * (low + high)
-        if z_of(mid) < z0:
-            low = mid
-        else:
-            high = mid
-    return 0.5 * (low + high)
+    return float(brentq(lambda gap: z_of(gap) - z0, low, high, xtol=tolerance))
 
 
 def min_cover_height(
