@@ -128,6 +128,21 @@ def lid_cover(values: Dict[str, float]) -> Dict[str, float]:
     return {"cover_height": depth, "channel_width": width}
 
 
+def chip_cover(values: Dict[str, float]) -> Dict[str, float]:
+    """What the die's line sits between, as the keyword arguments
+    `cpw.solve_chip_gap_for_z0` takes: `cover_height` (the lid's relief depth over
+    the die, `route_chip_clearence`, or `route_clearence` when that is 0 -- as the
+    line check builds it) and `air_below` (`pedestal_depth`). Keys the values lack
+    are left out, which leaves that side open."""
+    out = {}
+    depth = values.get("route_chip_clearence") or values.get("route_clearence")
+    if depth:
+        out["cover_height"] = depth
+    if values.get("pedestal_depth") is not None:
+        out["air_below"] = values["pedestal_depth"]
+    return out
+
+
 def chip_trace(values: Dict[str, float]) -> float:
     """The width of the die's own signal trace: `chip_trace_width`, or the
     board's `cpw_trace_width` for values that have no such parameter (runs
@@ -358,6 +373,7 @@ def check_chip_line(values: Dict[str, float], mat_chip: Optional[str], board_gap
             substrate_height=get("chip_width", 0.381),
             eps_r=cpw.permittivity_of(mat_chip or "silicon"),
             conductor_thickness=get("chip_metal_thickness"),
+            **chip_cover(values),
         )
     except ValueError as exc:
         return (

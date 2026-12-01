@@ -607,10 +607,10 @@ def build_params(
 
     The board's gap is solved for the line under the lid: the relief
     channel's depth is the ceiling over the trace (`constraints.lid_cover`).
-    The chip's is not solved under a cover either: its line sits in the lid's
-    pocket over the die, and the air under the die is not in the open-top
-    formula, so `cpw.solve_chip_gap_for_z0` scales that formula by the factor
-    HFSS's chip check reads against it (see `cpw.CHIP_HFSS_IMPEDANCE_FACTOR`).
+    The chip's is solved with the lid's relief over the die and the air under it
+    (`constraints.chip_cover`): `cpw.solve_chip_gap_for_z0` adds the partial
+    capacitances and scales by the factor HFSS's chip check reads against it
+    (see `cpw.CHIP_HFSS_IMPEDANCE_FACTOR`).
 
     The die's line has its own width (`chip_trace_width`, the board's
     `cpw_trace_width` when a set of values has none): the same trace on a 0.381
@@ -658,6 +658,7 @@ def build_params(
             eps_r=cpw.permittivity_of(mat_chip),
             z0=target_z0,
             conductor_thickness=values.get("chip_metal_thickness", 0.0),
+            **constraints.chip_cover(values),
         )
     out["target_z0"] = target_z0
     out.update(cavity.as_parameters(cavity.plan(values)))

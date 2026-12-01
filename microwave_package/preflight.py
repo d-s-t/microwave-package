@@ -143,7 +143,8 @@ def cpw_checks(values, mat_pcb, mat_chip, has_chip) -> List[Check]:
         try:
             chip_gap = cpw.solve_chip_gap_for_z0(
                 trace_width=trace_chip, substrate_height=values.get("chip_width", 0.381),
-                eps_r=cpw.permittivity_of(mat_chip), conductor_thickness=values.get("chip_metal_thickness", 0.0))
+                eps_r=cpw.permittivity_of(mat_chip), conductor_thickness=values.get("chip_metal_thickness", 0.0),
+                **constraints.chip_cover(values))
             out.append(Check("cpw.chip_gap", "CPW", title, PASS,
                              f"chip_trace_width {trace_chip:g} mm, gap {chip_gap * 1000:.0f} um. The die's line is on "
                              "high-permittivity silicon with no ground below",

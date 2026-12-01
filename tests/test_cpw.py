@@ -362,32 +362,48 @@ class TestPermittivityLookup(unittest.TestCase):
 
 
 class TestChipGapCalibration(unittest.TestCase):
-    """The die's gap is the open-top formula scaled by the HFSS factor (see
-    `CHIP_HFSS_IMPEDANCE_FACTOR`). These pin it to the HFSS Line impedance runs of
-    2026-10-18 (PRE_MANUFACTURING.md, S2 and S3): the default die, and a second width
-    whose formula gap HFSS then read as 50 ohm (run_20261018_143910, 176.6 um, 49.8-51.2 ohm)."""
+    """The die's gap is solved by partial capacitances (`z0_die`) for the target over
+    `CHIP_HFSS_IMPEDANCE_FACTOR`. These pin it to the HFSS Line impedance solves of
+    2026-11-25 and 2026-12-01 (.handoff/chip_gap_study): the gap HFSS reads as 50 ohm
+    (linear fit of mean Z over three gaps) against the formula's."""
 
     SILICON = dict(substrate_height=0.381, eps_r=11.9, conductor_thickness=0.0002)
+    DEFAULT = dict(cover_height=0.3, air_below=0.5, **SILICON)
 
-    def test_the_default_die_gap_is_the_hfss_gap_121_um(self):
-        gap = cpw.solve_chip_gap_for_z0(0.2, **self.SILICON)
-        self.assertAlmostEqual(gap, 0.121, delta=0.006)
+    def test_the_default_die_gap_is_near_the_hfss_gap(self):
+        # HFSS: 124.7 um at 0.5 mm of air (fit over 100-140 um).
+        self.assertAlmostEqual(cpw.solve_chip_gap_for_z0(0.2, **self.DEFAULT), 0.1247, delta=0.004)
 
-    def test_a_0_25_mm_die_trace_gap_is_the_one_hfss_passes(self):
-        gap = cpw.solve_chip_gap_for_z0(0.25, **self.SILICON)
-        self.assertAlmostEqual(gap, 0.1766, delta=0.005)
+    def test_a_50_um_trace_gap_is_near_the_hfss_gap(self):
+        # HFSS: 27.8 um (2 mm of air, three gaps 27-33 um).
+        gap = cpw.solve_chip_gap_for_z0(0.05, cover_height=0.3, air_below=2.0, **self.SILICON)
+        self.assertAlmostEqual(gap, 0.0278, delta=0.003)
 
-    def test_the_gap_is_the_open_top_line_at_the_factor_times_50_ohm(self):
-        gap = cpw.solve_chip_gap_for_z0(0.2, **self.SILICON)
-        z_open = cpw.z0_gcpw(0.2, gap, 0.381, 11.9, 0.0002)
-        self.assertAlmostEqual(z_open * cpw.CHIP_HFSS_IMPEDANCE_FACTOR, 50.0, places=6)
+    def test_the_gap_does_not_follow_the_air_much_past_the_die_thickness(self):
+        shallow = cpw.solve_chip_gap_for_z0(0.2, cover_height=0.3, air_below=1.0, **self.SILICON)
+        deep = cpw.solve_chip_gap_for_z0(0.2, cover_height=0.3, air_below=4.0, **self.SILICON)
+        self.assertAlmostEqual(shallow, deep, delta=0.004)
 
-    def test_the_factor_is_about_8_percent_over_the_open_top_formula(self):
-        self.assertAlmostEqual(cpw.CHIP_HFSS_IMPEDANCE_FACTOR, 1.079, places=3)
+    def test_the_formula_times_the_factor_is_the_target(self):
+        gap = cpw.solve_chip_gap_for_z0(0.2, **self.DEFAULT)
+        z = cpw.z0_die(0.2, gap, 0.381, 11.9, 0.0002, 0.3, 0.5)
+        self.assertAlmostEqual(z * cpw.CHIP_HFSS_IMPEDANCE_FACTOR, 50.0, places=6)
+
+    def test_a_lower_lid_needs_a_wider_gap(self):
+        low = cpw.solve_chip_gap_for_z0(0.2, cover_height=0.15, air_below=0.5, **self.SILICON)
+        high = cpw.solve_chip_gap_for_z0(0.2, cover_height=0.6, air_below=0.5, **self.SILICON)
+        self.assertGreater(low, high)
+
+    def test_the_factor_is_about_2_percent(self):
+        self.assertAlmostEqual(cpw.CHIP_HFSS_IMPEDANCE_FACTOR, 1.025, places=3)
 
     def test_the_target_is_still_an_argument(self):
-        self.assertGreater(cpw.solve_chip_gap_for_z0(0.2, z0=60.0, **self.SILICON),
-                           cpw.solve_chip_gap_for_z0(0.2, z0=50.0, **self.SILICON))
+        self.assertGreater(cpw.solve_chip_gap_for_z0(0.2, z0=60.0, **self.DEFAULT),
+                           cpw.solve_chip_gap_for_z0(0.2, z0=50.0, **self.DEFAULT))
+
+    def test_an_unreachable_target_raises(self):
+        with self.assertRaises(ValueError):
+            cpw.solve_chip_gap_for_z0(0.8, **self.DEFAULT)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Tests for drawing each distinct board once per run.
 
-A sweep over something the boards do not depend on -- the pedestal
-belongs to box -- used to have Altium redraw identical boards for every
+A sweep over something the boards do not depend on -- the lid's
+thickness belongs to box -- used to have Altium redraw identical boards for every
 combination. These pin what makes two boards "the same" and that the
 Altium stage copies instead of redrawing when they are.
 
@@ -31,9 +31,14 @@ class TestBoardFingerprint(unittest.TestCase):
         self.assertIn("pcb_cpw_gap", names)
         self.assertNotIn("pedestal_depth", names)
 
-    def test_the_pedestal_does_not_change_the_boards(self):
-        self.assertEqual(ag.board_fingerprint(default_values(pedestal_depth=0.0)),
-                         ag.board_fingerprint(default_values(pedestal_depth=4.0)))
+    def test_the_pedestal_changes_the_boards_through_the_die_gap(self):
+        """The die's gap is solved with the air under it, so each depth is its own board."""
+        self.assertNotEqual(ag.board_fingerprint(default_values(pedestal_depth=0.5)),
+                            ag.board_fingerprint(default_values(pedestal_depth=4.0)))
+
+    def test_a_parameter_no_board_depends_on_does_not_change_them(self):
+        self.assertEqual(ag.board_fingerprint(default_values(lid_width=1.5)),
+                         ag.board_fingerprint(default_values(lid_width=2.5)))
 
     def test_a_parameter_the_generator_reads_changes_them(self):
         self.assertNotEqual(ag.board_fingerprint(default_values(via_max_spacing=1.5)),
@@ -89,9 +94,9 @@ class TestTheAltiumStageReuses(unittest.TestCase):
 
         return run, stage, drawn, generate
 
-    def test_a_pedestal_sweep_draws_the_boards_once(self):
+    def test_a_lid_thickness_sweep_draws_the_boards_once(self):
         with tempfile.TemporaryDirectory() as root:
-            combos = {f"p{d}": {"pedestal_depth": d} for d in (0.0, 0.5, 1.0)}
+            combos = {f"p{d}": {"lid_width": 1.5 + d} for d in (0.0, 0.5, 1.0)}
             run, stage, drawn, generate = self._stage(root, combos)
             with mock.patch.object(ag, "generate_for_combo", side_effect=generate):
                 for combo_id in combos:
@@ -115,7 +120,7 @@ class TestTheAltiumStageReuses(unittest.TestCase):
 
     def test_a_resumed_run_reuses_a_board_drawn_before_it_stopped(self):
         with tempfile.TemporaryDirectory() as root:
-            combos = {"p0": {"pedestal_depth": 0.0}, "p1": {"pedestal_depth": 1.0}}
+            combos = {"p0": {"lid_width": 1.5}, "p1": {"lid_width": 2.5}}
             run, stage, drawn, generate = self._stage(root, combos)
             generate(run.combo_dir("p0"), {"via_max_spacing": 0.8})
             drawn.clear()

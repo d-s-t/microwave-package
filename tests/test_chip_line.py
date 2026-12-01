@@ -11,7 +11,7 @@ from unittest import mock
 
 from microwave_package import paths
 from microwave_package.design import (
-    altium_generation as ag, bonds, constraints, equations as eq, parameter_meta,
+    altium_generation as ag, bonds, constraints, cpw, equations as eq, parameter_meta,
 )
 
 DUROID = "Rogers RT/duroid 5880 (tm)"
@@ -91,12 +91,16 @@ class TestTheDieHasRoomForItsLine(unittest.TestCase):
             self.assertIsNone(constraints.check_layout(v, DUROID))
 
     def test_the_materials_die_is_the_one_checked(self):
-        """Sapphire (eps 10) carries a wider 50 ohm CPW trace than silicon (eps 11.9):
-        0.38 mm is no CPW on silicon (no gap below the 2 x die-thickness limit reaches
-        50 ohm) and one on sapphire."""
+        """The die's permittivity goes to the gap solve: sapphire is eps 10, silicon 11.9."""
+        seen = []
+        with mock.patch.object(cpw, "solve_chip_gap_for_z0", side_effect=lambda **kw: seen.append(kw["eps_r"]) or 0.12):
+            constraints.check_layout(defaults(), None, "sapphire")
+            constraints.check_layout(defaults(), None, "silicon")
+        self.assertEqual(seen, [cpw.permittivity_of("sapphire"), cpw.permittivity_of("silicon")])
+
+    def test_a_trace_wider_than_the_validated_limit_is_refused(self):
         v = defaults(chip_trace_width=0.38)
         self.assertIn("no 50 ohm CPW", constraints.check_layout(v, None, "silicon"))
-        self.assertIsNone(constraints.check_layout(v, None, "sapphire"))
 
 
 class TestTheDieGapPortsUseTheDiesTrace(unittest.TestCase):
