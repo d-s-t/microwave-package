@@ -284,7 +284,7 @@ pocket over the die, not under the relief. It also has a trace of its own,
 is not, or a die too small for its ground bonds. The solve looks no wider than two
 substrate thicknesses and calls anything beyond that unreachable.
 
-The die's line can taper to its bond pads (`chip_taper_length` > 0, default 0 = off). The line keeps `chip_trace_width` (say 0.05 mm) and widens to `chip_pad_trace_width` (0.15 mm) over `chip_taper_length`, after a `chip_pad_section` (0.6 mm) held at the pad width for the bond pads and the HFSS ports; the gap is solved for 50 ohm at every width on the way (`constraints.chip_taper_stations`), so the ground's inner edge steps in with it. The feedline tracks are drawn with flat ends in the HFSS model, the gerbers and the fab drawing; a track's round end cap is metal the design does not have (it showed as an arch over the opening's edge).
+The die's line can taper to its bond pads (`chip_taper_length` > 0, default 0 = off). The line keeps `chip_trace_width` (say 0.05 mm) and widens to `chip_pad_trace_width` (0.15 mm) over `chip_taper_length`, after a `chip_pad_section` (0.15 mm) held at the pad width for the signal bond pad, which fills it (a square 0.15 mm pad; the `chip` reference plane is not placed for a tapered die yet); the gap is solved for 50 ohm at every width on the way (`constraints.chip_taper_stations`), so the ground's inner edge steps in with it. The feedline tracks are drawn with flat ends in the HFSS model, the gerbers and the fab drawing; a track's round end cap is metal the design does not have (it showed as an arch over the opening's edge).
 
 Reading fields back from a solved project is limited by the student licence:
 a project whose solved mesh is over its element limit (the default 50 x 25 mm

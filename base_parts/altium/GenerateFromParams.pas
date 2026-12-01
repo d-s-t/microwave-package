@@ -1528,14 +1528,14 @@ End;
   each signal pad to Trace / 2 makes the two exactly tile the trace
   width and touch at the centre line, neither exceeding it. }
 Function AddBondPads(Board : IPCB_Board; BondPath : String;
-                     PadW, PadH, Trace : Double; OnChip : Boolean) : Integer;
+                     PadW, PadH, Trace, SignalW : Double; OnChip : Boolean) : Integer;
 Var
     Lines : TStringList;
     n     : Integer;
     Line  : String;
     Kind  : String;
     X, Y  : Double;
-    UseH  : Double;
+    UseH, UseW : Double;
     Ok    : Boolean;
 Begin
     Result := 0;
@@ -1567,10 +1567,16 @@ Begin
                     Y := StrToFloat(Field(Line, 3));
                 End;
                 If Kind = 'signal' Then
-                    UseH := Trace / 2.0
+                Begin
+                    UseH := Trace / 2.0;
+                    UseW := SignalW;
+                End
                 Else
+                Begin
                     UseH := PadH;
-                AddPad(Board, X, Y, PadW, UseH, eTopLayer);
+                    UseW := PadW;
+                End;
+                AddPad(Board, X, Y, UseW, UseH, eTopLayer);
                 Result := Result + 1;
             End;
         End;
@@ -1896,7 +1902,7 @@ Var
     OutDir       : String;
     BondPath     : String;
     HalfL, HalfS, Trace, Gap : Double;
-    ChipHalfL, ChipHalfS, ChipGap, ChipTrace, ChipPadTrace : Double;
+    ChipHalfL, ChipHalfS, ChipGap, ChipTrace, ChipPadTrace, ChipSignalW : Double;
     ViaDia, ViaMaxSpacing, ViaClear, ViaMinSpacing, Corridor, FenceY, TraceHalfL : Double;
     VoidR, LaunchClear : Double;
     PadW, PadH : Double;
@@ -1942,8 +1948,13 @@ Begin
     TaperN  := Round(ParamOf(P, 'chip_taper_n', 0.0));
     TaperOn := False;
     ChipPadTrace := ChipTrace;
+    ChipSignalW := ParamOf(P, 'bond_pad_length', 0.3);
     If TaperN >= 2 Then
+    Begin
         ChipPadTrace := ParamOf(P, 'chip_pad_trace_width', ChipTrace);
+        { the signal pad fills the pad section: no longer than the copper it sits on }
+        ChipSignalW := ParamOf(P, 'chip_pad_section', 0.15);
+    End;
     ViaDia    := ParamOf(P, 'via_diameter', 0.3);
     ViaMaxSpacing := ParamOf(P, 'via_max_spacing', 0.8);
     ViaClear  := ParamOf(P, 'via_gnd_clearance', 0.15);
@@ -2204,7 +2215,7 @@ Begin
     Begin
         PCBServer.PreProcess;
         Try
-            nBonds := AddBondPads(Board, BondPath, PadW, PadH, Trace, False);
+            nBonds := AddBondPads(Board, BondPath, PadW, PadH, Trace, PadW, False);
             Say('package_bond_pads=' + IntToStr(nBonds));
         Except
             Say('package_bond_pads=FAIL');
@@ -2327,7 +2338,7 @@ Begin
 
         PCBServer.PreProcess;
         Try
-            nBonds := AddBondPads(Board, BondPath, PadW, PadH, ChipPadTrace, True);
+            nBonds := AddBondPads(Board, BondPath, PadW, PadH, ChipPadTrace, ChipSignalW, True);
             Say('chip_bond_pads=' + IntToStr(nBonds));
         Except
             Say('chip_bond_pads=FAIL');

@@ -90,7 +90,7 @@
 
 "chip_pad_trace_width" = 0.15	' width of the die's signal copper at the bond pads when the line tapers; the narrow line is chip_trace_width
 
-"chip_pad_section" = 0.6	' how far in from the die's copper edge the pad width is held before the taper starts (the bond pad, the port's setback from it and the port itself)
+"chip_pad_section" = 0.15	' how far in from the die's copper edge the pad width is held before the taper starts; the signal bond pad fills it, so 0.15 with a 0.15 pad width is a square pad
 
 "vias_off" = 0 ' (boolean) when set to 1, the layout has no vias at all (no shield fence, no ground-plane stitching), for a study of the board without them. 0 places them as the via_* parameters say.
 

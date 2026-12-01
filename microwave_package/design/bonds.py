@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from . import parameter_meta
-from .constraints import CHIP_COPPER_INSET, chip_pad_trace, finger_offset, ground_bond_start
+from .constraints import CHIP_COPPER_INSET, chip_pad_trace, chip_signal_pad_length, chip_taper_on, finger_offset, ground_bond_start
 
 SIGNAL = "signal"
 GROUND = "ground"
@@ -148,8 +148,11 @@ def layout(values: Dict[str, float], gap: float, chip_gap: Optional[float] = Non
         # the board's at the board end, the die's at the die end.
         offset = trace / 4.0
         chip_offset = die_trace / 4.0
+        # With the taper on, the die's signal pad fills the pad section at the
+        # copper's edge, shorter than the ground pads (see chip_signal_pad_length).
+        signal_x = sign * (copper_half_l - chip_signal_pad_length(values) / 2.0) if chip_taper_on(values) else chip_x
         for wire in (-1.0, 1.0):
-            bonds.append(Bond(SIGNAL, pcb_x, wire * offset, chip_x, wire * chip_offset))
+            bonds.append(Bond(SIGNAL, pcb_x, wire * offset, signal_x, wire * chip_offset))
 
         # Ground: out beyond the gap, then every pitch toward the corner.
         first = ground_bond_start(values, gap, chip_gap, chip_pad_gap) + pad_w / 2.0

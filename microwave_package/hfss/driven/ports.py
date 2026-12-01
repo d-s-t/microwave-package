@@ -645,6 +645,11 @@ def _chip_ports(hfss, layout, impedance: float, log, as_rlc: bool = False) -> Li
             "The die has no copper in this layout, so there is no CPW to put a port "
             "across. Use another reference plane."
         )
+    if constraints.chip_taper_on(layout.values):
+        raise PortPlacementError(
+            "The 'chip' reference plane is not placed for a tapered die yet (the port would "
+            "land on the taper). Use the 'launch' plane."
+        )
     _, chip_x = _signal_bond_ends(layout)
     pad = layout.values.get("bond_pad_length", 0.3)
     return _gap_ports(

@@ -155,9 +155,9 @@ def chip_trace(values: Dict[str, float]) -> float:
 # bond pads, the gap solved for 50 ohm at every width on the way.
 DEFAULT_CHIP_PAD_TRACE = 0.15
 # How far in from the die's copper edge the pad width is held before the taper
-# starts (mm): the bond pad (0.3), the port's setback from it (ports.PAD_SETBACK,
-# 0.2) and the port's own length, so a gap port always sits on the pad-width line.
-DEFAULT_CHIP_PAD_SECTION = 0.6
+# starts (mm). The signal bond pad fills it, so with the pad width at 0.15 mm the
+# pad is a 0.15 mm square (two wires, each on a half-width pad).
+DEFAULT_CHIP_PAD_SECTION = 0.15
 TAPER_STEPS = 8
 
 
@@ -172,6 +172,15 @@ def chip_pad_trace(values: Dict[str, float]) -> float:
     if chip_taper_on(values):
         return values.get("chip_pad_trace_width") or DEFAULT_CHIP_PAD_TRACE
     return chip_trace(values)
+
+
+def chip_signal_pad_length(values: Dict[str, float]) -> float:
+    """How long the die's signal bond pads are (along the line): the pad
+    section's length with the taper on, so the pad is not longer than the copper it
+    sits on; the ordinary bond pad length without."""
+    if chip_taper_on(values):
+        return values.get("chip_pad_section") or DEFAULT_CHIP_PAD_SECTION
+    return values.get("bond_pad_length", 0.3)
 
 
 def chip_taper_start(values: Dict[str, float]) -> float:
