@@ -45,7 +45,7 @@ base_parts/*.txt.lock
 # Altium output a test writes into the working directory
 /nowhere/
 
-# The AI agents' files are all in .agent/ (guides, notes, tools, launch.json). The `.claude` junction is made
+# The AI agents' files are all in .agent/ (guides, notes, tools, launch.json). The `.claude` folder is made
 # locally and never committed. What is local to a checkout stays out: worktrees, logs, data, runtime files.
 /.claude
 /.agent/local/

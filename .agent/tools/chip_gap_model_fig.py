@@ -34,5 +34,5 @@ for ax, depth, zoom in ((axes[0], 2.0, False), (axes[1], 2.0, True)):
         ax.set_xlim(-s.half_width - .1, s.half_width + .1); ax.set_ylim(-0.1, s.top + .1)
         ax.set_title("Whole section (depth 2 mm)", fontsize=10)
     ax.set_xlabel("z across the line (mm)"); ax.set_ylabel("y (mm)")
-fig.suptitle("Gap check model: uniform across z under the die, so square and circle pedestals are the same here", fontsize=11); fig.tight_layout(); fig.savefig("D:/microwave-package/.agent/local/chip_gap_study/model_section.png", dpi=140)
+fig.suptitle("Gap check model: uniform across z under the die, so square and circle pedestals are the same here", fontsize=11); fig.tight_layout(); fig.savefig("D:/microwave-package/runs/chip_gap_study/model_section.png", dpi=140)
 print(vals.get("pedestal_depth"), len(vals))

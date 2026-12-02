@@ -23,4 +23,4 @@ for x, t in ((0, "port 1\n(whole end face,\n50 Ω)"), (L, "port 2\n(whole end fa
 ax.annotate("", (0, -0.2), (L, -0.2), arrowprops=dict(arrowstyle="<->")); ax.text(L/2, -0.35, "2 mm line length (x)", ha="center")
 ax.set_xlim(-0.1, L + 0.1); ax.set_ylim(-0.5, s.top + 0.1); ax.set_xlabel("x along the line (mm)"); ax.set_ylabel("y (mm)")
 ax.set_title("Longitudinal section at z = 0: nothing changes along x (a straight uniform line)")
-fig.tight_layout(); fig.savefig("D:/microwave-package/.agent/local/chip_gap_study/model_section_x.png", dpi=140)
+fig.tight_layout(); fig.savefig("D:/microwave-package/runs/chip_gap_study/model_section_x.png", dpi=140)
