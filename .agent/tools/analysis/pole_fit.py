@@ -1,7 +1,7 @@
 """The 6.8-6.9 GHz resonances as poles of the driven S-parameters: frequency, width, coupling to the ports, internal loss, true notch depth.
 
-    python .ai_agent/tools/analysis/pole_fit.py                              # the refined windows below
-    python .ai_agent/tools/analysis/pole_fit.py NAME=run_id@lo:hi ...        # other runs (models/default/results.csv), band in GHz around ONE resonance
+    python .agent/tools/analysis/pole_fit.py                              # the refined windows below
+    python .agent/tools/analysis/pole_fit.py NAME=run_id@lo:hi ...        # other runs (models/default/results.csv), band in GHz around ONE resonance
 
 One resonance coupled to two ports gives, in every S-parameter, the same pole on top of a smooth background (temporal coupled-mode theory):
     S_ij(f) = bg_ij(f) + r_ij / (x - xp),   x = f - f_c in MHz,   xp = x0 - i G / 2,   |r_ij| = sqrt(G_i G_j)

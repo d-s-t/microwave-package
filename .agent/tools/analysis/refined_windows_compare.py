@@ -1,7 +1,7 @@
 """RO3003 with the chip, refined 6.6-7.2 GHz windows (4 MHz steps): flat floor, 0.2, 0.3, 0.4, 0.5 mm square recess.
 
-    python .ai_agent/tools/analysis/refined_windows_compare.py
-    python .ai_agent/tools/analysis/refined_windows_compare.py 0=PART_RUN 0.2=PART_RUN ...      # other parts, DEPTH=RUN_ID
+    python .agent/tools/analysis/refined_windows_compare.py
+    python .agent/tools/analysis/refined_windows_compare.py 0=PART_RUN 0.2=PART_RUN ...      # other parts, DEPTH=RUN_ID
 
 The 0.05 GHz grid of the broad runs sees a 4-9 MHz wide resonance only by luck (2026-11-02: the flat-floor chip run showed a
 one-point feature at 6.85 GHz, which the refined window turned out to be the edge of a -6.7 dB notch at 6.840 GHz). The parts

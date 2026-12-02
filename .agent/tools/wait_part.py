@@ -1,4 +1,4 @@
-"""Wait until a run (or hidden refine part) is complete, then print its stage: python .ai_agent/tools/wait_part.py RUN_ID [HOURS]
+"""Wait until a run (or hidden refine part) is complete, then print its stage: python .agent/tools/wait_part.py RUN_ID [HOURS]
 
 Polls runs/<id>/state.json every 60 s (default 3 hours) and returns when the stage is complete, error, failed or stopped,
 so a background task can end with a notification at that moment. Prints the combos' post status too."""

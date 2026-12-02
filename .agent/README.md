@@ -1,7 +1,7 @@
-# .ai_agent
+# .agent
 
-Everything AI agents need beside the code. Agent-specific folders in the repository root (such as `.claude` or
-`.antigravity`) are junctions to this folder (made locally, never committed), so tools that look in those paths find it here.
+Everything AI agents need beside the code. The `.claude` folder in the repository root is a junction to this folder
+(made locally, never committed), so tools that look in `.claude` find it here.
 
 | Path | What it is | In git |
 |---|---|---|

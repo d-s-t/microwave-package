@@ -1,7 +1,7 @@
 """RO3003 with the chip, fine grid: the recess depth sweep (flat floor, 0.2, 0.3, 0.4, 0.5 mm square recess), judged in the 5-9 GHz band.
 
-    python .ai_agent/tools/analysis/depth_sweep_compare.py                      # the five runs of 2026-11-02 / 2026-10-30
-    python .ai_agent/tools/analysis/depth_sweep_compare.py 0=RUN 0.2=RUN ...    # other runs, DEPTH=RUN_ID
+    python .agent/tools/analysis/depth_sweep_compare.py                      # the five runs of 2026-11-02 / 2026-10-30
+    python .agent/tools/analysis/depth_sweep_compare.py 0=RUN 0.2=RUN ...    # other runs, DEPTH=RUN_ID
 
 The user's band is 5-9 GHz and close-by resonances must go too (2026-11-02), so the table gives, per depth: mean and worst-case S11 and S21 in 5-9 GHz
 and in 4-10 GHz, the narrow S21 features in 4-10 GHz (0.3 dB or more off the local baseline, up or down), and the whole-band means

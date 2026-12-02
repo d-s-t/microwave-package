@@ -389,9 +389,9 @@ class ArithmeticTests(unittest.TestCase):
         self.assertEqual(sr.main_checkout_of(own), main)
 
     def test_a_worktree_is_found_under_either_name_of_the_agents_folder(self):
-        # `.claude` is a junction to `.ai_agent`: a path can be spelled with either.
+        # `.claude` is a junction to `.agent`: a path can be spelled with either.
         main = Path(tempfile.mkdtemp(prefix="main_"))
-        for folder in (".claude", ".ai_agent"):
+        for folder in (".claude", ".agent", ".ai_agent"):
             own = main / folder / "worktrees" / "sweep-runner"
             self.assertEqual(sr.main_checkout_of(own), main)
             document = str(main / folder / "worktrees" / "youthful-cray" / "box.SLDPRT")

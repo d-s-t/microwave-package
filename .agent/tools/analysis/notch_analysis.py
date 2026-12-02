@@ -1,8 +1,8 @@
 """The narrow S21 notch near 6.9 GHz of the TMM board: where it is, how deep, how wide, and what the chip and the substrate do to it.
 
-    python .ai_agent/tools/analysis/notch_analysis.py                      # N1-N3 below
-    python .ai_agent/tools/analysis/notch_analysis.py NAME=run_id[@lo:hi] ...   # any other runs; @lo:hi limits the search to that band (GHz)
-    python .ai_agent/tools/analysis/notch_analysis.py --selftest
+    python .agent/tools/analysis/notch_analysis.py                      # N1-N3 below
+    python .agent/tools/analysis/notch_analysis.py NAME=run_id[@lo:hi] ...   # any other runs; @lo:hi limits the search to that band (GHz)
+    python .agent/tools/analysis/notch_analysis.py --selftest
 
 Reads runs/<id>/models/default/results.csv (freq_ghz, s11_db, s21_db, s22_db, s12_db). For the deepest dip of S21 in
 the run it prints the frequency (parabola through the three lowest points, in dB), the depth against the median level

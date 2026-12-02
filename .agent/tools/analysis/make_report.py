@@ -1,6 +1,6 @@
 """Build chip_effect_2026-10-25.pptx: chip on vs bare board, S11 and S21.
 
-Run from anywhere:  python .ai_agent/tools/analysis/make_report.py
+Run from anywhere:  python .agent/tools/analysis/make_report.py
 
 Reads:
   chip_effect_results.json   which runs to use (main pair, pedestal B and C,
@@ -323,7 +323,7 @@ def build():
          size=22, color=RGBColor(0xCA, 0xDC, 0xFC))
     text(s, 0.8, 5.6, 11.5, 0.6, ["Status report, 2026-10-25 | stack of 2026-10-18"],
          size=14, color=RGBColor(0xCA, 0xDC, 0xFC))
-    notes(s, "Source: runs listed on slide 3. Regenerate with .ai_agent/tools/analysis/make_report.py.")
+    notes(s, "Source: runs listed on slide 3. Regenerate with .agent/tools/analysis/make_report.py.")
 
     # 2 Question and setup
     s = new_slide(prs, "The question and the setup")
@@ -474,7 +474,7 @@ def build():
         ], size=18, space=12)
         callout(s, 0.6, 4.2, 12.1, 2.2, "How the label gets there", [
             "Label a run on the web form; the label is written to run_config.json.",
-            f"Rerun .ai_agent/tools/analysis/make_report.py once the runs have a results CSV (plots/all_results.csv).",
+            f"Rerun .agent/tools/analysis/make_report.py once the runs have a results CSV (plots/all_results.csv).",
         ], size=14)
         notes(s, "Placeholder. No runs with the matrix label had a results CSV when this deck was built.")
     else:

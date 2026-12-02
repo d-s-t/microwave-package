@@ -1,6 +1,6 @@
-"""Launch-study table: one line per run in .ai_agent/tools/analysis/launch_runs.json that has a result.
+"""Launch-study table: one line per run in .agent/tools/analysis/launch_runs.json that has a result.
 
-    python .ai_agent/tools/launch_report.py
+    python .agent/tools/launch_report.py
 
 Band-mean S11 (dB), worst S11, near-launch |Gamma| and first time-domain peak, and the change against the
 baseline of the same substrate. The gate for a baseline is the rule in launch_runs.json: near peak within

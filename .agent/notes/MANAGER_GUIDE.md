@@ -1,6 +1,6 @@
 # Manager guide: workflow and division of labour
 
-How the pipeline, the layout, the solver presets, the queue setup, sweeps and the web UI work is in `README.md` (and `SWEEPS.md`, `reports/PRE_MANUFACTURING.md`, `VENTING.md`); this guide does not repeat it. Also read `.ai_agent/notes/manager_notes.md` (dated log), `reports/package-work-status.html` (status page) and this project's Claude memory files (rules learned the hard way).
+How the pipeline, the layout, the solver presets, the queue setup, sweeps and the web UI work is in `README.md` (and `SWEEPS.md`, `reports/PRE_MANUFACTURING.md`, `VENTING.md`); this guide does not repeat it. Also read `.agent/notes/manager_notes.md` (dated log), `reports/package-work-status.html` (status page) and this project's Claude memory files (rules learned the hard way).
 
 What the manager must keep in mind about a run: the web app drives **Altium + SolidWorks** (models) -> **AEDT model** -> **worker queue** (`ANSYS_ANALYZE_QUEUE_PATH`) -> **analysis on the remote worker** (hours, cannot be restarted from here) -> results and the compare page.
 Altium, SolidWorks and AEDT are **single-instance** apps shared by everybody; the worker queue is FIFO.
@@ -33,7 +33,7 @@ Rules about sessions:
 
 ## 3. Creating runs correctly
 
-- **Never create runs from the carried-over web form.** It opens on the latest run's settings and an unticked checkbox is absent from the POST (GitHub issue #98 changes this). Use `.ai_agent/tools/queue_runs.py` (every field explicit; wirebonds, perfect-E box, perfect-E conductors, student version and Altium ticked; `run_both` not sent; vents/screws explicit) or a small wrapper like `.ai_agent/tools/chip_trio.py` (posts one run, waits for the model build, **verifies the built model**, then posts the next).
+- **Never create runs from the carried-over web form.** It opens on the latest run's settings and an unticked checkbox is absent from the POST (GitHub issue #98 changes this). Use `.agent/tools/queue_runs.py` (every field explicit; wirebonds, perfect-E box, perfect-E conductors, student version and Altium ticked; `run_both` not sent; vents/screws explicit) or a small wrapper like `.agent/tools/chip_trio.py` (posts one run, waits for the model build, **verifies the built model**, then posts the next).
 - Parameters (pedestal depth/shape, trace width, ...) are read from `range_<name>` form fields only; plain fields are ignored. Units are mm.
 - **Chip run: send no `no_chip` field** (presence means ticked; the server pins 0). Bare board: `no_chip=1`.
 - **Verify every run's model before trusting it.** `runs\<id>\common_dimensions.txt` must show the intended `no_chip`, `pedestal_depth`, `pedestal_shape`, `vents_on`, `screws_on`; `run_config.json` shows the settings. Chip runs were once built as bare boards because a bare run's values leaked into `base_parts/default.txt` (fixed: pins, sidecar baseline `default.txt.baseline`, lock file, post-build check). `git status` of the main checkout must show `base_parts/default.txt` **clean** before a run.
@@ -46,7 +46,7 @@ Rules about sessions:
   `feedback-weekly-limit.md`). Put the stop line in every worker brief.
 - **Keep the status page current** (https://claude.ai/artifact/RCBSny4dtuttD1yTSab5S9, source `reports/package-work-status.html`; republish with the Artifact tool,
   `url` = that link, `file_path` = the html) on every merge, new session, run start/finish and block.
-- Append dated lines to `.ai_agent/notes/manager_notes.md`; save the rules the user states in the memory files. Say what was verified and what was not; never present results
+- Append dated lines to `.agent/notes/manager_notes.md`; save the rules the user states in the memory files. Say what was verified and what was not; never present results
   of an invalid run.
 - Deliverables for the user: files (PPTX, reports) with `SendUserFile`; decisions as short questions with a recommendation.
 
@@ -56,6 +56,6 @@ In general you are running on auto mode. Upon denial, try to think why is the ac
 
 ## 6. Where manager things are
 
-- Main checkout: the repo root (the web app runs from here). Worktrees: `.claude/worktrees/<name>` (`.claude` is a junction to `.ai_agent`, so they live in `.ai_agent/worktrees/`) (each has its own `runs/`; older reference runs live there; `MICROWAVE_RUNS_PATH` points a worktree at the main `runs/`).
+- Main checkout: the repo root (the web app runs from here). Worktrees: `.claude/worktrees/<name>` (`.claude` is a junction to `.agent`, so they live in `.agent/worktrees/`) (each has its own `runs/`; older reference runs live there; `MICROWAVE_RUNS_PATH` points a worktree at the main `runs/`).
 - Tests: `python -m unittest discover -s tests` (the venv has no pytest).
-- `.ai_agent/` (tracked; `.claude` points here): `notes/` (this guide, `manager_notes.md`, plans), `tools/` (`queue_runs.py`, `chip_trio.py`, `status_check.py`, `desktop_ready.ps1`, `start_webapp_detached.cmd`), `tools/analysis/` (report and analysis generators such as `make_report.py`, `pole_fit.py`), `launch.json`; `local/` (not tracked: web app logs, held and checked solver data, `chip_gap_study`, old chain scripts). `reports/` at the repo root: the reports to read (md, csv tracked; decks, status pages, figures, images local).
+- `.agent/` (tracked; `.claude` points here): `notes/` (this guide, `manager_notes.md`, plans), `tools/` (`queue_runs.py`, `chip_trio.py`, `status_check.py`, `desktop_ready.ps1`, `start_webapp_detached.cmd`), `tools/analysis/` (report and analysis generators such as `make_report.py`, `pole_fit.py`), `launch.json`; `local/` (not tracked: web app logs, held and checked solver data, `chip_gap_study`, old chain scripts). `reports/` at the repo root: the reports to read (md, csv tracked; decks, status pages, figures, images local).

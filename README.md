@@ -113,7 +113,7 @@ webapp.cmd
 
 This starts the web UI with the first Python it finds: `MICROWAVE_PYTHON`
 if set, the activated venv, `.venv` at the repo root, or `python` on
-PATH -- and says which one it picked. `.ai_agent/launch.json` runs it too.
+PATH -- and says which one it picked. `.agent/launch.json` runs it too.
 To use an interpreter that lives elsewhere:
 
 ```

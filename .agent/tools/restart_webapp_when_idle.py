@@ -1,6 +1,6 @@
 """Restart the web app as soon as no model is being built, without stopping the drivers of the running jobs.
 
-    python .ai_agent/tools/restart_webapp_when_idle.py
+    python .agent/tools/restart_webapp_when_idle.py
 
 The web app is a process of its own (start_webapp_detached.cmd); each run's driver is a child of it that survives the web app being killed, and the new instance
 recognises it as driven elsewhere. So only the python that LISTENS on port 5000 is killed (never its tree), then the start script runs again. It waits first
@@ -63,7 +63,7 @@ if pid:
     subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)       # never /T: the drivers are its children
     time.sleep(3)
 # no pipes: the web app starts in a console that would inherit them, and run() would then wait for its end
-subprocess.run(["cmd", "/c", os.path.join(REPO, ".ai_agent", "tools", "start_webapp_detached.cmd")], cwd=REPO,
+subprocess.run(["cmd", "/c", os.path.join(REPO, ".agent", "tools", "start_webapp_detached.cmd")], cwd=REPO,
                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 for _ in range(60):
     time.sleep(2)

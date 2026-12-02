@@ -1,6 +1,6 @@
 """Chip pairs with the refined windows merged in: C2 (+ its refine part) against C1, C3 (+ its parts) against C0.
 
-    python .ai_agent/tools/analysis/chip_refined_compare.py [--selftest]
+    python .agent/tools/analysis/chip_refined_compare.py [--selftest]
 
 Reads runs/<id>/models/default/results.csv (freq_ghz, s11_db, s21_db, s22_db, s12_db, ...). The parent is the
 broad 0.05 GHz sweep; a part (the web app's 'refine a frequency range', a hidden run) holds only narrow

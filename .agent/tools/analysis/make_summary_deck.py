@@ -1,12 +1,12 @@
 """Build summary_PI_2026-10-29.pptx: the short summary of the simulations (the long version is progress_PI_2026-10-29.pptx).
 
-    python .ai_agent/tools/analysis/make_summary_deck.py
+    python .agent/tools/analysis/make_summary_deck.py
 
 Uses the system Python (matplotlib, python-pptx, numpy, scipy). It reuses the helpers, colours and data
 loaders of make_progress_deck.py (imported, not copied), so both decks read the same run files.
 
 Reads (read-only): runs/<id>/models/default/results.csv, launch_summary.json, run_config.json, AEDT project
-material entries; .ai_agent/tools/analysis/progress_runs.json, launch_runs.json; figures/*.png.
+material entries; .agent/tools/analysis/progress_runs.json, launch_runs.json; figures/*.png.
 Writes: summary_PI_2026-10-29.pptx and copies of the CSVs used under data/ (as the progress deck does).
 
 Rules of this deck: a number that is not computed here or quoted from a named file does not appear;
@@ -1186,7 +1186,7 @@ def build():
         "The chip did not remove the old dip either: it is a property of the box, not of the chip.",
     ], size=15, bullets=True, space=10, name="Body")
     notes(s, "Curves from results.csv of run_20261013_124916 (bare), run_20261013_111501 (13 Oct, chip, minimum at 7.1945 GHz, -7.02 dB), run_20261011_135243 (11 Oct, chip, minimum at 7.1858 GHz, -8.4 dB) and run_20261025_142208_fine1 (current). "
-             "Figure made by the notch analysis of 2026-10-29 (.ai_agent/tools/analysis/notch_analysis.py).")
+             "Figure made by the notch analysis of 2026-10-29 (.agent/tools/analysis/notch_analysis.py).")
 
     # ---- 16 Backup TMM chip pair (provisional)
     n += 1
