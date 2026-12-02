@@ -38,7 +38,7 @@ By default an Eigenmode or Driven run does **both**, on the same geometry (see
 [Eigenmode and Driven together](#eigenmode-and-driven-together)).
 
 What has to be checked before a board is ordered, and the command that does
-the automatic part, is in [PRE_MANUFACTURING.md](PRE_MANUFACTURING.md).
+the automatic part, is in [PRE_MANUFACTURING.md](reports/PRE_MANUFACTURING.md).
 
 They share the same geometry and differ only in what is solved on it.
 Each is a solver plugged into [`hfss/registry.py`](microwave_package/hfss/registry.py),
@@ -113,7 +113,7 @@ webapp.cmd
 
 This starts the web UI with the first Python it finds: `MICROWAVE_PYTHON`
 if set, the activated venv, `.venv` at the repo root, or `python` on
-PATH -- and says which one it picked. `.claude/launch.json` runs it too.
+PATH -- and says which one it picked. `.ai_agent/launch.json` runs it too.
 To use an interpreter that lives elsewhere:
 
 ```
@@ -648,7 +648,7 @@ python -m microwave_package.preflight --candidate --out preflight_report.md
 Runs every pre-manufacturing check that needs no simulation (layout, CPW gap,
 fabricator limits, screws, cryogenic expansion) and lists the ones that do as
 manual with how to do each. Options and the checklist itself are in
-[PRE_MANUFACTURING.md](PRE_MANUFACTURING.md).
+[PRE_MANUFACTURING.md](reports/PRE_MANUFACTURING.md).
 
 ## Long sweeps
 

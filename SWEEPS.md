@@ -131,7 +131,7 @@ Note the PID that `-PassThru` prints. The runner also writes its own log, so the
 console files are only for a crash at the very start.
 
 Until the sweep runner is merged to `main`, use the checkout where the change
-lives: `D:\microwave-package\.claude\worktrees\sweep-runner`.
+lives: `D:\microwave-package\.ai_agent\worktrees\sweep-runner`.
 
 Starting the same plan again while it is running is refused (`runner.lock`).
 Starting it again after it stopped resumes it.

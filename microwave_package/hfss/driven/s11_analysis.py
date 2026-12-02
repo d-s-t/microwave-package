@@ -43,7 +43,7 @@ TDR_BINS = 8192
 @dataclass(frozen=True)
 class Case:
     """One stored result. Geometry is what the run's notes record; gap and
-    pad-to-ground come from RESULTS_CONCLUSIONS.md / .handoff, not from the
+    pad-to-ground come from reports/RESULTS_CONCLUSIONS.md / reports/, not from the
     run folder, which does not store the solved gap."""
 
     label: str

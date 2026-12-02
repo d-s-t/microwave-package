@@ -44,3 +44,24 @@ base_parts/*.txt.lock
 
 # Altium output a test writes into the working directory
 /nowhere/
+
+# The AI agents' files are all in .ai_agent/ (guides, notes, tools, launch.json). `.claude` is a junction to it,
+# made locally and never committed. What is local to a checkout stays out: worktrees, logs, data, runtime files.
+/.claude
+/.ai_agent/local/
+/.ai_agent/worktrees/
+/.ai_agent/settings.local.json
+/.ai_agent/scheduled_tasks.*
+/.ai_agent/routines/.state/
+/.ai_agent/checkpoints/
+/.ai_agent/mailbox/
+/.ai_agent/agent-registry.json
+/.ai_agent/agent-memory-local
+/.ai_agent/first-run
+/.ai_agent/assistant-daemon-state.json
+/.ai_agent/tools/*.out
+
+# Reports to read: the text reports (md, csv) are kept; decks, status pages, figures, images and data stay local.
+/reports/*
+!/reports/*.md
+!/reports/*.csv

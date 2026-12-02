@@ -6,7 +6,7 @@ f/Q wide -- 25-35 MHz for the modes this package sees -- while the coarse
 sweep reports a point every ~100 MHz. Between the sweep's own samples the
 interpolation draws a dip that is only as deep as the nearest sample
 happens to be, which is the likely reason dip DEPTH did not reproduce
-between runs while dip POSITION did (see RESULTS_CONCLUSIONS.md).
+between runs while dip POSITION did (see reports/RESULTS_CONCLUSIONS.md).
 
 So the coarse sweep stays, and each eigenmode below the top of the band
 gets a narrow window of its own, a few points per linewidth across:

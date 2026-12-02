@@ -364,7 +364,7 @@ class TestPermittivityLookup(unittest.TestCase):
 class TestChipGapCalibration(unittest.TestCase):
     """The die's gap is solved by partial capacitances (`z0_die`) for the target over
     `CHIP_HFSS_IMPEDANCE_FACTOR`. These pin it to the HFSS Line impedance solves of
-    2026-11-25 and 2026-12-01 (.handoff/chip_gap_study): the gap HFSS reads as 50 ohm
+    2026-11-25 and 2026-12-01 (.ai_agent/local/chip_gap_study): the gap HFSS reads as 50 ohm
     (linear fit of mean Z over three gaps) against the formula's."""
 
     SILICON = dict(substrate_height=0.381, eps_r=11.9, conductor_thickness=0.0002)

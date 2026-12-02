@@ -57,7 +57,7 @@ ROUTE_MARGIN = 0.1
 MIN_CPW_GAP = 0.1
 # How far the ground is pulled back from the SMP signal pad when the equations
 # file does not say (mm) -- MUST MATCH the `launch_clearance` default in
-# GenerateFromParams.pas. Chosen from the HFSS sweep in PRE_MANUFACTURING.md.
+# GenerateFromParams.pas. Chosen from the HFSS sweep in reports/PRE_MANUFACTURING.md.
 DEFAULT_LAUNCH_CLEARANCE = 0.2
 
 

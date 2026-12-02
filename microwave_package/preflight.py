@@ -10,7 +10,7 @@ It evaluates what the tool CAN check by itself -- the layout rules, the analytic
 CPW gap and what it leaves out, the fabricator's limits, the screw fits, the
 cryogenic materials risk -- and lists, with how to run each, what it CANNOT
 (the simulations, the datasheet comparisons, the measurements). The list
-beside each result is `PRE_MANUFACTURING.md`'s checklist in executable form: a
+beside each result is `reports/PRE_MANUFACTURING.md`'s checklist in executable form: a
 `pass` here is necessary, not sufficient, for ordering a board.
 
 Statuses: `pass`, `fail` (fix before ordering), `warn` (read it, decide),
@@ -29,7 +29,7 @@ from .design import screws as screw_plan
 
 PASS, FAIL, WARN, MANUAL, INFO = "pass", "fail", "warn", "manual", "info"
 
-# The board the box study ended on (RESULTS_CONCLUSIONS.md, "the candidate"):
+# The board the box study ended on (reports/RESULTS_CONCLUSIONS.md, "the candidate"):
 # everything else is default.txt's.
 CANDIDATE_VALUES = {"cpw_trace_width": 0.45, "route_width": 1.0, "route_clearence": 0.2}
 CANDIDATE_PCB = "Rogers RT/duroid 5880 (tm)"
@@ -257,7 +257,7 @@ MANUAL_CHECKS = [
      "Soft gold or ENEPIG on the bond pads; ENIG's nickel is a poor bonding surface."),
     ("dfm.vias", "Manufacturing", "Via fill or cap, and trapped air",
      "Vias are SOLID posts in the model but drilled holes on the board. Decide whether they are filled or capped, "
-     "and how trapped air escapes (see Venting in PRE_MANUFACTURING.md)."),
+     "and how trapped air escapes (see Venting in reports/PRE_MANUFACTURING.md)."),
     ("dfm.fits", "Manufacturing", "Mechanical fits",
      "Screw holes aligned across lid, PCB and box; thread depth; countersink depth; lid flatness (the lid "
      "must sit on the ground copper along the line, and nothing may hold it off it)."),

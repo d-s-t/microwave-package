@@ -291,11 +291,15 @@ def _norm(path: Any) -> str:
     return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
 
 
+# The agents' folder: `.claude` is a junction to `.ai_agent`, so a worktree is reached by either name.
+AGENT_FOLDERS = (".claude", ".ai_agent")
+
+
 def main_checkout_of(root: Path) -> Path:
-    """The main checkout that a worktree folder (.claude/worktrees/NAME) belongs to."""
+    """The main checkout that a worktree folder (.claude/worktrees/NAME or .ai_agent/worktrees/NAME) belongs to."""
     parts = Path(root).parts
     for index in range(len(parts) - 1):
-        if parts[index].lower() == ".claude" and parts[index + 1].lower() == "worktrees":
+        if parts[index].lower() in AGENT_FOLDERS and parts[index + 1].lower() == "worktrees":
             return Path(*parts[:index])
     return Path(root)
 
@@ -306,9 +310,10 @@ def owning_checkout(document: str, main_root: Path) -> Optional[str]:
     if not document:
         return None
     doc = _norm(document)
-    trees = _norm(Path(main_root) / ".claude" / "worktrees") + os.sep
-    if doc.startswith(trees):
-        return trees + doc[len(trees):].split(os.sep)[0]
+    for folder in AGENT_FOLDERS:
+        trees = _norm(Path(main_root) / folder / "worktrees") + os.sep
+        if doc.startswith(trees):
+            return trees + doc[len(trees):].split(os.sep)[0]
     main = _norm(main_root) + os.sep
     if doc.startswith(main):
         return _norm(main_root)

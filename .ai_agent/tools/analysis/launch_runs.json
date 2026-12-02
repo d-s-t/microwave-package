@@ -1,0 +1,120 @@
+{
+  "_about": "Launch-only study runs, maintained by the manager. A null run means not created yet. The full-run reference is the bare board the launch is validated against (LAUNCH_STUDY.md, 'Validating against the full runs'). Results of each run: runs/<run>/models/default/launch_summary.json and results.csv.",
+  "targets": {
+    "TMM": {
+      "full_run": "run_20261025_141347",
+      "near_t_ns": 0.039,
+      "near_gamma": 0.467,
+      "far_t_ns": 0.505,
+      "far_gamma": 0.284
+    },
+    "RO3003": {
+      "full_run": "run_20261025_143807",
+      "near_t_ns": 0.019,
+      "near_gamma": 0.329,
+      "far_t_ns": 0.316,
+      "far_gamma": 0.282
+    },
+    "RO4003": {
+      "full_run": "run_20261025_145007",
+      "near_t_ns": 0.02,
+      "near_gamma": 0.356,
+      "far_t_ns": 0.334,
+      "far_gamma": 0.296
+    }
+  },
+  "gate_rule": "near-launch peak within +-0.02 ns of the target time, |Gamma| within 15 % of the target, no far peak",
+  "runs": [
+    {
+      "id": "L1",
+      "name": "tmm_baseline",
+      "substrate": "TMM",
+      "lever": "baseline (trace 0.2)",
+      "run": "run_20261026_171956"
+    },
+    {
+      "id": "L2",
+      "name": "ro3003_baseline",
+      "substrate": "RO3003",
+      "lever": "baseline (trace 0.4)",
+      "run": "run_20261029_001700"
+    },
+    {
+      "id": "L3",
+      "name": "ro4003_baseline",
+      "substrate": "RO4003",
+      "lever": "baseline (trace 0.35)",
+      "run": "run_20261029_001804"
+    },
+    {
+      "id": "L4",
+      "name": "tmm_taper_0p5",
+      "substrate": "TMM",
+      "lever": "taper 0.5 mm",
+      "run": "run_20261029_002835"
+    },
+    {
+      "id": "L5",
+      "name": "tmm_taper_1p0",
+      "substrate": "TMM",
+      "lever": "taper 1.0 mm",
+      "run": "run_20261029_003005"
+    },
+    {
+      "id": "L6",
+      "name": "tmm_pad_0p30",
+      "substrate": "TMM",
+      "lever": "pad width 0.30 mm",
+      "run": "run_20261029_003135"
+    },
+    {
+      "id": "L7",
+      "name": "tmm_void_2p0",
+      "substrate": "TMM",
+      "lever": "ground void radius 2.0 mm",
+      "run": "run_20261029_002404"
+    },
+    {
+      "id": "L8",
+      "name": "tmm_void_2p5",
+      "substrate": "TMM",
+      "lever": "ground void radius 2.5 mm",
+      "run": "run_20261029_002534"
+    },
+    {
+      "id": "L9",
+      "name": "tmm_cutout_1p0",
+      "substrate": "TMM",
+      "lever": "bottom cutout radius 1.0 mm",
+      "run": "run_20261029_002704"
+    },
+    {
+      "id": "L10",
+      "name": "tmm_cutout_1p6",
+      "substrate": "TMM",
+      "lever": "bottom cutout radius 1.6 mm",
+      "run": "run_20261029_002834"
+    },
+    {
+      "id": "L11",
+      "name": "ro3003_trace_0p48",
+      "substrate": "RO3003",
+      "lever": "trace 0.48 mm (no pad step)",
+      "run": "run_20261029_003305"
+    },
+    {
+      "id": "L12",
+      "name": "ro3003_taper_0p5",
+      "substrate": "RO3003",
+      "lever": "taper 0.5 mm",
+      "run": "run_20261029_003435"
+    },
+    {
+      "id": "L13",
+      "name": "ro3003_0508_baseline",
+      "substrate": "RO3003_0508",
+      "lever": "0.508 mm board, trace 0.5 mm (baseline)",
+      "run": "run_20261109_144323"
+    }
+  ]
+}
