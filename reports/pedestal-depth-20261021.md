@@ -76,7 +76,7 @@ The 2026-10-18 profile stops at its pass cap with the last Delta S at 0.84, abov
 - The quick sweep's analysis settings match `run_20261018_165006` (2026-10-18, run config in `chip-gap-fix-77482c`) on every key. The worktree path `comparison-b2-86700f` in the brief does not exist; the run is under `chip-gap-fix-77482c`.
 - Pinned: no_chip 0, cpw_trace_width 0.2, chip_trace_width 0.2, pedestal_shape 1, pedestal_diameter 6.25. Depths swept: 0, 0.1, 0.25, 0.5, 1.0 (one sweep run, `run_20261021_141838`).
 
-## Figures (`D:\microwave-package\.handoff\decision-images\`)
+## Figures (`D:\microwave-package\reports\decision-images\`)
 
 - `zo_vs_depth_2026-10-21.svg`: Zo vs depth, 0 to 0.5 mm with min-max bars, and the invalid 0.75 and 1.0 mm marked.
 - `s21_overlay_2026-10-21.svg`: S21 2-20 GHz for depths 0, 0.1, 0.25, 0.5 and 1.0 mm, with the converged 0.5 mm reference dashed. Full range and zoom panels.

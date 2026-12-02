@@ -1,0 +1,76 @@
+{
+  "_about": "Input for make_progress_deck.py. Run ids are folders in runs/ (read-only). Add a run or a pair here, rerun the generator with the system Python (the .venv has no matplotlib/python-pptx).",
+  "substrates": [
+    {
+      "key": "TMM",
+      "name": "TMM 10i",
+      "eps_r": 9.8,
+      "eps_eff_assumed": 5.4,
+      "trace_mm": 0.2,
+      "flat": "run_20261025_141347",
+      "square": "run_20261025_142208",
+      "circle": "run_20261025_143407",
+      "settings": "fine"
+    },
+    {
+      "key": "RO3003",
+      "name": "RO3003",
+      "eps_r": 3.0,
+      "eps_eff_assumed": 2.0,
+      "trace_mm": 0.4,
+      "flat": "run_20261025_143807",
+      "square": "run_20261025_144208",
+      "circle": "run_20261025_144609",
+      "settings": "quick"
+    },
+    {
+      "key": "RO4003",
+      "name": "RO4003",
+      "eps_r": 3.55,
+      "eps_eff_assumed": 2.2,
+      "trace_mm": 0.35,
+      "flat": "run_20261025_145007",
+      "square": "run_20261025_145407",
+      "circle": "run_20261025_145807",
+      "settings": "quick"
+    }
+  ],
+  "chip_pairs": [
+    {
+      "tag": "C2 vs C1",
+      "chip": "run_20261026_121722",
+      "bare": "run_20261025_142208",
+      "what": "TMM 10i, 0.5 mm square recess (fine; 17.9-18.7 GHz re-solve merged)",
+      "status": "ok",
+      "part": "run_20261026_121722_fine1"
+    },
+    {
+      "tag": "C5 vs M3",
+      "chip": "run_20261026_132451",
+      "bare": "run_20261025_144208",
+      "what": "RO3003, 0.5 mm square recess (quick)",
+      "status": "ok"
+    },
+    {
+      "tag": "C6 vs M6",
+      "chip": "run_20261026_132921",
+      "bare": "run_20261025_145407",
+      "what": "RO4003, 0.5 mm square recess (quick)",
+      "status": "ok"
+    },
+    {
+      "tag": "C3 vs C0",
+      "chip": "run_20261026_122222",
+      "bare": "run_20261025_141347",
+      "what": "TMM 10i, flat floor (fine)",
+      "status": "re-solve pending",
+      "part": "run_20261026_122222_fine1"
+    }
+  ],
+  "not_results": [
+    "run_20261022_130851: chip run, open circuit (web form carried include_wirebonds=False)",
+    "V2 / N2 / V3 (2026-10-22 and 2026-10-25 'chip' runs): built as bare boards by a bug, deleted",
+    "run_20261026_122623 (C4, chip material = vacuum): invalid. Setting the chip material to vacuum made the layout generator shrink the die CPW gap from 119 um to 1.7 um (copper.txt region edge 0.21903 -> 0.10173 mm), a shorted line (S21 about -50 dB). Not shown; removed from the pairs.",
+    "run_20261026_122222 (C3, TMM chip, flat floor): re-solve pending (refinement part run_20261026_122222_fine1 still solving). Shown only as a caveat, no numbers, no conclusion."
+  ]
+}

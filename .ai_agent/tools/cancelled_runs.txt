@@ -1,0 +1,2 @@
+run_20261026_122222_fine2  # C3b, cancelled 2026-10-29 by the user's review (TMM validation of low value); task in A:/_cancelled
+run_20261026_122222_fine3  # C3c, cancelled 2026-10-29, same reason

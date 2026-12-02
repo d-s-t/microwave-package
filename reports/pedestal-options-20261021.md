@@ -6,7 +6,7 @@ Final design on the TMM 10i chip board: cpw_trace_width 0.20, chip_trace_width 0
 - **C** = `pedestal_shape=1`: circle, 6.25 mm diameter. Run `run_20261020_150512` (2026-10-20 to 21).
 - Reference (from PR #85, branch claude/pedestal-compare-d2-374cec): **(a)** octagon `run_20261018_185704`, **(b)** 6.25 mm square R 1.0 `run_20261018_190052`. These two were built on an older stack, so they are references only.
 
-Figure: `D:\microwave-package\.handoff\decision-images\pedestal_B_vs_C_2026-10-21.svg` (S21 and S11 vs frequency, 2-20 GHz, four overlaid curves, plus the per-band table). It is SVG, not PNG, because matplotlib is not installed; the plotting script is `plot_pedestal_compare.py` at the repo root.
+Figure: `D:\microwave-package\reports\decision-images\pedestal_B_vs_C_2026-10-21.svg` (S21 and S11 vs frequency, 2-20 GHz, four overlaid curves, plus the per-band table). It is SVG, not PNG, because matplotlib is not installed; the plotting script is `plot_pedestal_compare.py` at the repo root.
 
 ## Per-band table
 

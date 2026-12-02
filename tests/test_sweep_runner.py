@@ -388,6 +388,16 @@ class ArithmeticTests(unittest.TestCase):
                                  str(main / "base_parts" / "lid_inside.SLDPRT")])
         self.assertEqual(sr.main_checkout_of(own), main)
 
+    def test_a_worktree_is_found_under_either_name_of_the_agents_folder(self):
+        # `.claude` is a junction to `.ai_agent`: a path can be spelled with either.
+        main = Path(tempfile.mkdtemp(prefix="main_"))
+        for folder in (".claude", ".ai_agent"):
+            own = main / folder / "worktrees" / "sweep-runner"
+            self.assertEqual(sr.main_checkout_of(own), main)
+            document = str(main / folder / "worktrees" / "youthful-cray" / "box.SLDPRT")
+            self.assertEqual(sr.owning_checkout(document, main),
+                             sr._norm(main / folder / "worktrees" / "youthful-cray"))
+
 
 class Verdicts(unittest.TestCase):
     def setUp(self):
