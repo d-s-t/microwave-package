@@ -43,7 +43,7 @@ from .design import parameter_meta
 from .design import equations as eq
 from .design.sweep import SweepParameter, expand_values, split_swept_and_fixed
 from .hfss import model_builder, registry, viewer_parts
-from .hfss.driven import ports
+from .hfss.driven import ports, tdr
 from .hfss.driven import windows as fine_windows
 # The chip |E| heatmap is an eigenmode picture end to end -- the export,
 # the .fld files and the plot -- so the one route that shows it reaches
@@ -51,7 +51,7 @@ from .hfss.driven import windows as fine_windows
 # solver has a view like it.
 from .hfss.eigenmode import fields as eigenmode_fields
 from .workflow import (compare, companion, saved_compares, field_images, manufacturing, plotting, queue_hold, resilient_io,
-                       run_facets, run_manager, smith, solver_status)
+                       run_facets, run_manager, smith, solver_status, tdr_queue)
 from .workflow.run_manager import Run
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s", stream=sys.stdout)
@@ -1175,6 +1175,13 @@ def run_status(run_id):
         for row in compare.single_run_rows(run) if row.group == "Geometry source"
     ] + run_facets.geometry_rows(inputs, run.run_dir)
 
+    tdr_df = tdr.load_run_tdr(run)
+    tdr_ready = not tdr_df.empty
+    tdr_combos = tdr.available_combos(tdr_df) if tdr_ready else []
+    tdr_ports = tdr.available_ports(tdr_df) if tdr_ready else []
+    tdr_can_generate, _ = tdr_queue.can_generate_tdr(run)
+    tdr_job = tdr_queue.QUEUE.get(run.run_id)
+
     return render_template(
         "run_status.html",
         run=run,
@@ -1199,6 +1206,11 @@ def run_status(run_id):
         is_stopping=_is_stopping(run_id),
         driven_elsewhere=elsewhere,
         plot_exists=plot_exists,
+        tdr_ready=tdr_ready,
+        tdr_combos=tdr_combos,
+        tdr_ports=tdr_ports,
+        tdr_can_generate=tdr_can_generate,
+        tdr_job=tdr_job,
         progress=progress,
         stage_display=_run_stage_display(stage, progress["failed"], going,
                                          shown=run_manager.displayed_stage(stage, run.state.get("combos"))),
@@ -1620,6 +1632,8 @@ def run_status_json(run_id):
         "driven_elsewhere": elsewhere,
         # so the page can reload itself once, when the plot first appears
         "plot_ready": os.path.exists(os.path.join(run.plots_dir, plotting.PLOT_FILENAME)),
+        "tdr_ready": tdr.has_tdr(run),
+        "tdr_job": tdr_queue.QUEUE.get(run.run_id),
         "combos": {
             combo_id: _phase_csv(shown, combo)
             for combo_id, combo in shown.state["combos"].items()
@@ -2128,6 +2142,69 @@ def run_eigenmodes_csv(run_id):
     rows = companion.eigenmode_table(Run.load(run_id))
     return Response(pd.DataFrame(rows).to_csv(index=False), mimetype="text/csv", headers={
         "Content-Disposition": "attachment; filename=eigenmodes.csv"})
+
+
+def _wants_json() -> bool:
+    return (
+        request.is_json
+        or "application/json" in request.headers.get("Accept", "")
+        or request.args.get("format") == "json"
+    )
+
+
+@app.route("/runs/<run_id>/tdr/generate", methods=["POST"])
+def generate_tdr(run_id):
+    """Queue a solved driven run for PyAEDT TDR extraction (FIFO + AEDT lock)."""
+    try:
+        run = Run.load(run_id)
+    except (OSError, ValueError):
+        if _wants_json():
+            return jsonify(ok=False, error="run not found"), 404
+        return redirect(url_for("index", error=f"Run {run_id} was not found."))
+
+    if _is_running(run_id) or _driven_elsewhere(run_id):
+        msg = "This run is currently running a pipeline build; try again once it finishes."
+        if _wants_json():
+            return jsonify(ok=False, error=msg), 409
+        return redirect(url_for("run_status", run_id=run_id, error=msg))
+
+    can, reason = tdr_queue.can_generate_tdr(run)
+    if not can:
+        if _wants_json():
+            return jsonify(ok=False, error=reason), 409
+        return redirect(url_for("run_status", run_id=run_id, error=reason))
+
+    accepted, job = tdr_queue.QUEUE.enqueue(run.run_id)
+    if _wants_json():
+        return jsonify(ok=True, accepted=accepted, job=job), 202
+    return redirect(url_for("run_status", run_id=run_id))
+
+
+@app.route("/runs/<run_id>/tdr/plot")
+def run_tdr_plot(run_id):
+    """Render the run's PyAEDT TDR curves as a Plotly HTML document."""
+    run = Run.load(run_id)
+    df = tdr.load_run_tdr(run)
+    html = tdr.tdr_html(
+        df,
+        combo=request.args.get("combo", "all"),
+        port=request.args.get("port", "all"),
+        reference_ohm=_port_impedance_ohm(run),
+        dark=request.args.get("theme") == "dark",
+        plotlyjs_src=url_for("plotly_js"),
+    )
+    return Response(html, mimetype="text/html")
+
+
+@app.route("/runs/<run_id>/tdr.csv")
+def run_tdr_csv(run_id):
+    """Combined per-combination PyAEDT TDR CSV for this run."""
+    run = Run.load(run_id)
+    df = tdr.load_run_tdr(run)
+    if df.empty:
+        return Response("No TDR data available for this run.", status=404)
+    return Response(df.to_csv(index=False), mimetype="text/csv", headers={
+        "Content-Disposition": f"attachment; filename={tdr.TDR_CSV_FILENAME}"})
 
 
 # -- comparing runs ----------------------------------------------------------

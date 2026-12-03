@@ -159,3 +159,10 @@ tr.combo-hidden{display:none}
 .compare-tag{display:inline-block;max-width:14rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   padding:0 .5rem;border:1px solid var(--accent);border-radius:999px;font-size:.78em;color:var(--accent);text-decoration:none}
 .compare-tag.more{cursor:help}
+
+/* --- Generate TDR action button (legible yellow in light & dark themes) --- */
+button.tdr-generate{background:#eab308;color:#1a1a1a;font-weight:600}
+button.tdr-generate:hover{background:#ca8a04;color:#1a1a1a}
+button.tdr-generate:disabled{opacity:.6;cursor:progress}
+.tdr-controls{margin:.75rem 0}
+.tdr-controls .tdr-status-msg{margin-left:.6rem;font-size:.9em}
