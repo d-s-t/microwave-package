@@ -3,7 +3,7 @@ for each (pedestal depth, gap) build the section like the pipeline does (hfss/li
 append the mean Zo over the band to chip_gap_study/results.jsonl.
 
 python chip_gap_study.py --depths 0.5 1 2 --gaps 0.105 0.12 0.135 [--half-width 1.5] [--tag base]
-Nothing outside .ai_agent/local/chip_gap_study is written. Combinations already in results.jsonl are skipped."""
+Nothing outside runs/chip_gap_study is written. Combinations already in results.jsonl are skipped."""
 import argparse, json, os, sys, time, traceback
 sys.path.insert(0, "D:/microwave-package")
 from microwave_package.design import equations as eq
@@ -25,7 +25,7 @@ ap.add_argument("--tag", default="base")
 ap.add_argument("--graphical", action="store_true")
 args = ap.parse_args()
 
-ROOT = "D:/microwave-package/.ai_agent/local/chip_gap_study"
+ROOT = "D:/microwave-package/runs/chip_gap_study"
 ROOT = ROOT + "/param_study"
 os.makedirs(ROOT, exist_ok=True)
 RESULTS = os.path.join(ROOT, "results.jsonl")

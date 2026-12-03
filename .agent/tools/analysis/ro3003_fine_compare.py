@@ -1,6 +1,6 @@
 """RO3003, fine grid (361 points): bare board R1 against the board with the chip R2, square recess 0.5 mm.
 
-    python .ai_agent/tools/analysis/ro3003_fine_compare.py
+    python .agent/tools/analysis/ro3003_fine_compare.py
 
 Prints the band means (2-6 / 6-10 / 10-14 / 14-20 GHz), chip minus bare, the number of points that are not passive
 (|S11|^2+|S21|^2 or |S12|^2+|S22|^2 above 1.02), the 6.9 GHz dip, and draws figures/ro3003_fine_chip_vs_bare_2026-10-30.png.

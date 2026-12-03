@@ -291,12 +291,12 @@ def _norm(path: Any) -> str:
     return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
 
 
-# The agents' folder: `.claude` is a junction to `.ai_agent`, so a worktree is reached by either name.
-AGENT_FOLDERS = (".claude", ".ai_agent")
+# The agents' folder: `.claude` is a junction to `.agent` (formerly `.ai_agent`), so a worktree is reached by any of these names.
+AGENT_FOLDERS = (".claude", ".agent", ".ai_agent")
 
 
 def main_checkout_of(root: Path) -> Path:
-    """The main checkout that a worktree folder (.claude/worktrees/NAME or .ai_agent/worktrees/NAME) belongs to."""
+    """The main checkout that a worktree folder (.claude/worktrees/NAME or .agent/worktrees/NAME) belongs to."""
     parts = Path(root).parts
     for index in range(len(parts) - 1):
         if parts[index].lower() in AGENT_FOLDERS and parts[index + 1].lower() == "worktrees":

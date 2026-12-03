@@ -1,4 +1,4 @@
-"""Resume a run until every combination's model is built: python .ai_agent/tools/resume_until_built.py RUN_ID [MINUTES]
+"""Resume a run until every combination's model is built: python .agent/tools/resume_until_built.py RUN_ID [MINUTES]
 
 2026-11-08: Altium showed a modal dialog during E7a's first combination ("Altium copper export produced no output at all"); the user cleared it. A resumed run re-draws
 every combination whose Altium step is not done and skips the rest (pipeline.run_pipeline), and the resume route does nothing while the run is still being driven

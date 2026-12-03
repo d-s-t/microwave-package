@@ -406,7 +406,7 @@ def solve_gap_for_z0(
 # times lower, with no dependence on trace width (0.05-0.3 mm), lid height (0.15-1 mm)
 # or air depth (0.5-4 mm); it rises from 1.024 to 1.049 over die thickness 0.2-0.8 mm.
 # CHIP_HFSS_IMPEDANCE_FACTOR is the mean over those solves (0.381 mm die: 1.02-1.03).
-# The solves are in .ai_agent/local/chip_gap_study (2026-11-25, 2026-12-01).
+# The solves are in runs/chip_gap_study (2026-11-25, 2026-12-01).
 CHIP_HFSS_IMPEDANCE_FACTOR = 1.025
 
 # The widest die trace the formula has been checked against HFSS for, in die

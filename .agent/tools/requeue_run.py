@@ -1,6 +1,6 @@
 """Bring a run back to life after its worker task failed and the task file was moved back to pending (by hand or here).
 
-    python .ai_agent/tools/requeue_run.py <run_id> [--move-task]  [--resume]
+    python .agent/tools/requeue_run.py <run_id> [--move-task]  [--resume]
 
 A run treats 'failed' as final: its monitor ends, and moving the task file back to A:\\pending does not revive it. This
 resets the run's combos that are marked failed back to 'pending' (the task id is unchanged, the monitor finds the task in

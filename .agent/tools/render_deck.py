@@ -1,6 +1,6 @@
 """Export slides of a .pptx to PNG for a visual check: PowerPoint opened read-only and without a window, nothing is saved.
 
-    python .ai_agent/tools/render_deck.py DECK.pptx OUT_DIR [slide numbers ...]      (all slides when none are given)
+    python .agent/tools/render_deck.py DECK.pptx OUT_DIR [slide numbers ...]      (all slides when none are given)
 
 Only the presentation opened here is closed; PowerPoint itself is quit only when no other presentation is open in it,
 so a deck the user has open is not touched.

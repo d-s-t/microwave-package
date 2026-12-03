@@ -16,4 +16,4 @@ print(s.get('stage'), c.get('model_status'))")
   sleep 10
 done
 date
-python .ai_agent/tools/post_refines.py N2 N3
+python .agent/tools/post_refines.py N2 N3

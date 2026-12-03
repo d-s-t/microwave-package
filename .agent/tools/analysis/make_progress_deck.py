@@ -3,7 +3,7 @@
 Run with the SYSTEM Python (it has matplotlib, python-pptx, numpy, scipy; the
 project .venv does not):
 
-    python .ai_agent/tools/analysis/make_progress_deck.py
+    python .agent/tools/analysis/make_progress_deck.py
 
 Draft 2 adds the chip result (passivity-screened, from each Touchstone file) and the
 launch-only study (launch_runs.json, runs/<id>/models/default/launch_summary.json).
@@ -649,7 +649,7 @@ def check_chip(tag, res):
 
 
 def launch_gate(summ, tgt):
-    """Gate of launch_runs.json. The far-peak test is the one in .ai_agent/tools/launch_report.py: a peak within
+    """Gate of launch_runs.json. The far-peak test is the one in .agent/tools/launch_report.py: a peak within
     0.06 ns of the full run's far time with |Gamma| above 0.1."""
     peaks = summ["tdr_peaks"]
     near = min(peaks, key=lambda p: p["t_ns"])
@@ -1037,7 +1037,7 @@ def build():
     caption(s, 0.6, 6.25, 12.1, "Gate (launch_runs.json): near peak within 0.02 ns of the full run's, |Γ| within 15 %, no far-launch peak. Overlay: launch S11 on its 0.25 GHz grid; full bare run on its own grid (TMM 0.05 GHz).", h=0.5)
     notes(s, "Launch-only model: one SMP connector and about 20 mm of CPW, matched 50 ohm port on the cut (LAUNCH_STUDY.md). Targets are the full bare runs' first and second TDR reflections on the study's own grid (LAUNCH_STUDY.md, validation table): TMM 141347, RO3003 143807, RO4003 145007. "
              "The near peak is the earliest time-domain peak of the launch run; its |Γ| is the launch_summary's near-launch value within 3 mm. "
-             "Far peak: a peak within 0.06 ns of the full run's far time with |Γ| above 0.1, the test in .ai_agent/tools/launch_report.py (launch_runs.json says only 'no far peak'). No far peak in any of the 12 runs. "
+             "Far peak: a peak within 0.06 ns of the full run's far time with |Γ| above 0.1, the test in .agent/tools/launch_report.py (launch_runs.json says only 'no far peak'). No far peak in any of the 12 runs. "
              "LAUNCH_STUDY.md also asks |S11| to sit at the midpoint of the full run's ripple maxima and minima. That is not in the gate rule and is not shown here. "
              "Sweeps are read only once their baseline passes. Sources: launch_summary.json (near |Γ|, peaks) and the 0.25 GHz results.csv of L1-L3 (the overlay).")
 
@@ -1112,9 +1112,9 @@ def build():
              "Ranking: share at or below -6 dB, then worst S11, then near |Γ| (lower is better). The mean of band S11 alone is not used to rank: a narrow near-total reflection at 17.25 GHz only moves with some levers. "
              "The title's claim is asserted in the build: only L4 and L5 raise the share above the baseline's while lowering near |Γ|, and no TMM worst S11 is above -1 dB. "
              "Void radius 2.3 mm is the baseline (launch_summary.json void_radius_mm); the bottom cutout is 0 mm in the baseline. "
-             "Cross-check: .ai_agent/tools/launch_report.py prints the same shares, worst S11 and near |Γ| for every run. "
+             "Cross-check: .agent/tools/launch_report.py prints the same shares, worst S11 and near |Γ| for every run. "
              "Band changes vs the baseline, from launch_summary.json: " + "; ".join(band_lines) + ". "
-             "Sweep ids and levers: .ai_agent/tools/analysis/launch_runs.json; physics: LAUNCH_STUDY.md. Taper, pad, void and cutout changes need the manufacturing check on the slide.")
+             "Sweep ids and levers: .agent/tools/analysis/launch_runs.json; physics: LAUNCH_STUDY.md. Taper, pad, void and cutout changes need the manufacturing check on the slide.")
 
     # 13 Next
     n += 1

@@ -1,6 +1,6 @@
 """RO3003, fine grid, WITH the chip: flat floor (run 'flat') against a 0.5 mm square recess (run 'recess'): does the recess under the chip help?
 
-    python .ai_agent/tools/analysis/recess_vs_flat_compare.py FLAT_RUN_ID RECESS_RUN_ID
+    python .agent/tools/analysis/recess_vs_flat_compare.py FLAT_RUN_ID RECESS_RUN_ID
 
 Prints the band means (2-6 / 6-10 / 10-14 / 14-20 GHz and the whole 2-20 GHz), recess minus flat, the passivity check and a verdict by the rule the user set
 (2026-11-02): IMPROVEMENT when the whole-band mean S21 is higher by >= 0.3 dB or the whole-band mean S11 lower by >= 1.0 dB, and the other is not worse by more than

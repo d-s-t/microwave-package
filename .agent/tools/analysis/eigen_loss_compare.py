@@ -1,6 +1,6 @@
 """The conductor loss of the box against the gap under the die, from two eigenmode runs of the same model (the idea of Fig. 2e of arXiv 1906.05425).
 
-    python .ai_agent/tools/analysis/eigen_loss_compare.py LOSSY_RUN PEC_RUN [combo ...]
+    python .agent/tools/analysis/eigen_loss_compare.py LOSSY_RUN PEC_RUN [combo ...]
 
 LOSSY_RUN has a box (walls, lid, screws) of a poor finite conductivity (box_conductivity, 1e6 S/m in E7a), PEC_RUN the same model with a perfect-E box (E7b); both with the
 die's CPW left without wirebonds and the die made of sapphire (no loss of its own). For every combination (one pedestal depth, or shape and depth) the modes of the two runs
