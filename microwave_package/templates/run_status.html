@@ -320,6 +320,20 @@
   they are in the middle of. None of the three can be interrupted part-way.
 </p>
 
+{% if tdr_can_generate and not tdr_ready %}
+{% set tdr_busy = tdr_job and tdr_job.state in ("queued", "running") %}
+<div class="tdr-controls" id="tdr-controls" {% if is_running %}hidden{% endif %}>
+  <form method="post" action="{{ url_for('generate_tdr', run_id=run.run_id) }}" id="tdr-generate-form" style="display:inline">
+    <button type="submit" class="tdr-generate" id="tdr-generate-btn" {% if tdr_busy %}disabled{% endif %}>Generate TDR</button>
+  </form>
+  <span class="tdr-status-msg muted" id="tdr-job-status" role="status">{% if tdr_busy %}{{ tdr_job.message }}{% endif %}</span>
+  <div class="error-box" id="tdr-job-error" role="alert" {% if not (tdr_job and tdr_job.state == "error") %}hidden{% endif %}>
+    <strong>TDR generation failed:</strong>
+    <span id="tdr-job-error-text">{{ tdr_job.error if tdr_job and tdr_job.state == "error" else "" }}</span>
+  </div>
+</div>
+{% endif %}
+
 {% for note in run.config.notes or [] %}
 <div class="note-box">{{ note }}</div>
 {% endfor %}
@@ -615,6 +629,32 @@
 <p><a class="button" href="{{ url_for('run_results_csv', run_id=run.run_id) }}">Download CSV</a>
    <span class="muted">-- click any point for that combination's details</span></p>
 <iframe id="plot-frame" src="{{ url_for('run_plot', run_id=run.run_id) }}"></iframe>
+{% endif %}
+
+{% if tdr_ready %}
+<h2 id="tdr">TDR</h2>
+<div class="axis-picker">
+  {% if tdr_combos|length > 1 %}
+  <label for="tdr-combo">Combination</label>
+  <select id="tdr-combo">
+    <option value="all">All combinations</option>
+    {% for combo_id in tdr_combos %}
+    <option value="{{ combo_id }}">{{ combo_id }}</option>
+    {% endfor %}
+  </select>
+  {% else %}
+  <input type="hidden" id="tdr-combo" value="all">
+  {% endif %}
+  <label for="tdr-port">Port</label>
+  <select id="tdr-port">
+    <option value="all">All ports</option>
+    {% for port in tdr_ports %}
+    <option value="{{ port }}">{{ port }}</option>
+    {% endfor %}
+  </select>
+  <a class="button" href="{{ url_for('run_tdr_csv', run_id=run.run_id) }}">Download TDR CSV</a>
+</div>
+<iframe id="tdr-frame" src="{{ url_for('run_tdr_plot', run_id=run.run_id) }}"></iframe>
 {% endif %}
 
 {% if eigenmodes %}
@@ -931,6 +971,7 @@ function setDeleteBlocked(blocked) {
 // error).
 const initialStage = "{{ run.state.stage }}";
 const hadPlot = {{ "true" if plot_exists else "false" }};
+const hadTdr = {{ "true" if tdr_ready else "false" }};
 const initialProgress = {{ progress | tojson }};
 // The phases a combination goes through, in order. The per-combination
 // string the poll sends is in this order too, so position N of that
@@ -1120,14 +1161,76 @@ async function poll() {
   // Reload once the plot first lands (it is rendered server-side and not
   // something the poll can patch in), or when the run hits an error.
   const plotJustAppeared = data.plot_ready && !hadPlot;
+  const tdrJustAppeared = data.tdr_ready && !hadTdr;
   const hitAnError = data.stage === "error" && initialStage !== "error";
   // The page shows the eigenmode step's phases and then the run's own, so a
   // change of step needs a fresh page.
   const changedStep = data.stage !== initialStage &&
     (data.stage === "eigenmodes" || initialStage === "eigenmodes");
-  if (plotJustAppeared || hitAnError || changedStep) { location.reload(); }
+  if (plotJustAppeared || tdrJustAppeared || hitAnError || changedStep) { location.reload(); }
+
+  const tdrControls = document.getElementById("tdr-controls");
+  if (tdrControls) {
+    tdrControls.hidden = !!data.is_running;
+    const tdrBtn = document.getElementById("tdr-generate-btn");
+    const tdrStatus = document.getElementById("tdr-job-status");
+    const tdrError = document.getElementById("tdr-job-error");
+    const tdrErrorText = document.getElementById("tdr-job-error-text");
+    const job = data.tdr_job;
+    const busy = job && (job.state === "queued" || job.state === "running");
+    if (tdrBtn) { tdrBtn.disabled = !!busy; }
+    if (tdrStatus) { tdrStatus.textContent = busy ? (job.message || "Queued for AEDT") : ""; }
+    if (tdrError && tdrErrorText) {
+      const failed = job && job.state === "error";
+      tdrError.hidden = !failed;
+      tdrErrorText.textContent = failed ? (job.error || "TDR generation failed") : "";
+    }
+  }
 }
 setInterval(poll, 4000);
+
+// --- Generate TDR queue button ------------------------------------
+(function () {
+  var form = document.getElementById("tdr-generate-form");
+  if (!form) { return; }
+  var btn = document.getElementById("tdr-generate-btn");
+  var statusEl = document.getElementById("tdr-job-status");
+  var errBox = document.getElementById("tdr-job-error");
+  var errText = document.getElementById("tdr-job-error-text");
+
+  form.addEventListener("submit", async function (event) {
+    event.preventDefault();
+    if (btn) { btn.disabled = true; }
+    if (errBox) { errBox.hidden = true; }
+    if (statusEl) { statusEl.textContent = "Entering AEDT queue…"; }
+    try {
+      var res = await fetch(form.action, {
+        method: "POST",
+        headers: { "Accept": "application/json" }
+      });
+      var data = await res.json();
+      if (!res.ok || !data.ok) {
+        if (errBox && errText) {
+          errText.textContent = (data && data.error) || "Could not queue TDR generation.";
+          errBox.hidden = false;
+        }
+        if (statusEl) { statusEl.textContent = ""; }
+        if (btn) { btn.disabled = false; }
+        return;
+      }
+      if (statusEl) {
+        statusEl.textContent = (data.job && data.job.message) || "Queued for AEDT";
+      }
+    } catch (e) {
+      if (errBox && errText) {
+        errText.textContent = "Could not reach the server.";
+        errBox.hidden = false;
+      }
+      if (statusEl) { statusEl.textContent = ""; }
+      if (btn) { btn.disabled = false; }
+    }
+  });
+})();
 
 // --- results plot -------------------------------------------------
 // The figure is rendered server-side and embedded, so changing an axis
@@ -1273,6 +1376,33 @@ setInterval(poll, 4000);
     });
   }
 
+  window.addEventListener("themechange", render);
+  render();
+})();
+
+// --- TDR plot -----------------------------------------------------
+(function () {
+  var frame = document.getElementById("tdr-frame");
+  if (!frame) { return; }
+  var combo = document.getElementById("tdr-combo");
+  var port = document.getElementById("tdr-port");
+  var base = "{{ url_for('run_tdr_plot', run_id=run.run_id) }}";
+  var zoom = PlotZoom(frame);
+
+  function render() {
+    var cVal = combo ? combo.value : "all";
+    var pVal = port ? port.value : "all";
+    var params = new URLSearchParams({
+      combo: cVal,
+      port: pVal,
+      theme: window.themeIsDark() ? "dark" : "light",
+    });
+    zoom.setKey([cVal, pVal].join("|"));
+    frame.src = base + "?" + params.toString();
+  }
+
+  if (combo && combo.tagName === "SELECT") { combo.addEventListener("change", render); }
+  if (port) { port.addEventListener("change", render); }
   window.addEventListener("themechange", render);
   render();
 })();

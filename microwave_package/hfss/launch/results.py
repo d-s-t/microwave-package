@@ -107,6 +107,15 @@ def read_results(hfss, setup_names, task, out_dir: str, log) -> List[Dict[str, A
         writer.writerow(["freq_ghz", "s11_re", "s11_im"])
         for f, s in zip(freq, s11):
             writer.writerow([f"{f:.6g}", f"{s.real:.8g}", f"{s.imag:.8g}"])
+    if out_dir and setup_names:
+        from ..driven import tdr as driven_tdr
+
+        try:
+            driven_tdr.extract_and_save_tdr(
+                hfss, setup=hfss.get_setup(setup_names[0]), out_dir=out_dir, log=log
+            )
+        except Exception as exc:
+            log(f"WARNING: could not extract TDR: {exc}")
     peak = (summary.get("tdr_peaks") or [{}])[0]
     log(f"Launch S11: max {summary.get('s11_max_db', float('nan')):.1f} dB at "
         f"{summary.get('s11_max_at_ghz', float('nan')):g} GHz; band means {summary.get('s11_mean_db')}; "

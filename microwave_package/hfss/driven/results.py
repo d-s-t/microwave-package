@@ -458,4 +458,13 @@ def read_results(hfss, setup_names, task, out_dir: str, log) -> List[Dict[str, A
             elif touchstone:
                 row["touchstone"] = os.path.basename(touchstone)
             rows.append(row)
+    if out_dir and setup_names:
+        from . import tdr
+
+        try:
+            tdr.extract_and_save_tdr(
+                hfss, setup=hfss.get_setup(setup_names[0]), out_dir=out_dir, log=log
+            )
+        except Exception as exc:
+            log(f"WARNING: could not extract TDR: {exc}")
     return rows
