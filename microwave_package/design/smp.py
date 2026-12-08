@@ -445,6 +445,302 @@ def launch_inner_edge(half_length: float, port_space: float) -> float:
     return launch_origin(half_length, port_space) - INNER_V
 
 
+# --- 4-sided multi-port placement (single source of truth) ------------
+#
+# Shared by bonds.py, constraints.py, SolidWorks CAD/drawings, and the
+# Altium PCB generator so all four sides agree to the micron.
+#
+# Coordinate frame: board millimetres, origin at board centre, +x along
+# pcb_length and +y along pcb_side. SolidWorks lid/box coordinates map
+# via copper_geometry.Frame: X = x, Z = -y (layouts are symmetric in
+# both axes).
+
+SUPPORTED_PORT_COUNTS: Tuple[int, ...] = (2, 6, 8)
+DEFAULT_PORT_PITCH = 8.0
+
+# Per-side local axes and Altium footprint rotations for the Wuerth
+# WR-SMP 60124102122403 footprint (library centre pin points toward -y):
+#   side -> (inboard_dir, tang_dir, angle_deg, norm_param, tang_param,
+#            chip_norm_param, chip_tang_param)
+_SIDE_GEOMETRY: Dict[str, Tuple[Tuple[float, float], Tuple[float, float], float, str, str, str, str]] = {
+    "-x": ((1.0, 0.0), (0.0, 1.0), 90.0, "pcb_length", "pcb_side", "chip_length", "chip_side"),
+    "+x": ((-1.0, 0.0), (0.0, 1.0), 270.0, "pcb_length", "pcb_side", "chip_length", "chip_side"),
+    "-y": ((0.0, 1.0), (1.0, 0.0), 180.0, "pcb_side", "pcb_length", "chip_side", "chip_length"),
+    "+y": ((0.0, -1.0), (1.0, 0.0), 0.0, "pcb_side", "pcb_length", "chip_side", "chip_length"),
+}
+
+
+@dataclass(frozen=True)
+class PortSpec:
+    """One SMP port's placement, launch geometry, die pad, and fanout polyline.
+
+    All coordinates are in board millimetres, origin at board centre.
+    """
+    port_id: int
+    designator: str
+    side: str
+    x: float
+    y: float
+    angle_deg: float
+    inboard_dir: Tuple[float, float]
+    launch_x: float
+    launch_y: float
+    inner_x: float
+    inner_y: float
+    finger_x: float
+    finger_y: float
+    chip_pad_x: float
+    chip_pad_y: float
+    chip_edge_x: float
+    chip_edge_y: float
+    fanout_waypoints: Tuple[Tuple[float, float], ...]
+
+
+def port_count_of(values: Dict[str, float]) -> int:
+    """Integer port count from equation values (defaults to 2)."""
+    return int(round(float(values.get("port_count", 2))))
+
+
+def port_pitch_of(values: Dict[str, float]) -> float:
+    """Centre-to-centre spacing (mm) between paired ports on the same edge."""
+    return float(values.get("port_pitch", DEFAULT_PORT_PITCH))
+
+
+def port_slots(port_count: int, pitch: float) -> List[Tuple[str, float]]:
+    """Ordered (side, tangential_offset) slots for J1..JN.
+
+    * port_count == 2: 1 on -x (y=0), 1 on +x (y=0) -- exact legacy layout.
+    * port_count == 6: 1 on -x and +x (y=0), 2 on -y and +y (x=+-pitch/2).
+    * port_count == 8: 2 on every side (-x, +x, -y, +y) at +-pitch/2.
+    """
+    if port_count == 2:
+        return [("-x", 0.0), ("+x", 0.0)]
+    half_p = pitch / 2.0
+    if port_count == 6:
+        return [
+            ("-x", 0.0), ("+x", 0.0),
+            ("-y", -half_p), ("-y", half_p),
+            ("+y", -half_p), ("+y", half_p),
+        ]
+    if port_count == 8:
+        return [
+            ("-x", -half_p), ("-x", half_p),
+            ("+x", -half_p), ("+x", half_p),
+            ("-y", -half_p), ("-y", half_p),
+            ("+y", -half_p), ("+y", half_p),
+        ]
+    raise ValueError(
+        f"unsupported port_count {port_count}; supported values are {SUPPORTED_PORT_COUNTS}"
+    )
+
+
+def _clean_pt(x: float, y: float) -> Tuple[float, float]:
+    return (round(x, 9) + 0.0, round(y, 9) + 0.0)
+
+
+def _fanout_nt(
+    n_launch: float,
+    t_launch: float,
+    n_end: float,
+    t_chip: float,
+    n_hi: float,
+    n_lo: float,
+) -> List[Tuple[float, float]]:
+    """CPW fanout polyline in local (normal_from_centre, tangential) coordinates.
+
+    Every segment is strictly 0, 90 or +-45 degrees:
+      * dt == 0: single straight normal run.
+      * available (n_hi - n_lo) >= dt: 4-point pure 45-degree jog centred
+        between n_lo and n_hi.
+      * 0 < available < dt: 6-point 45-90-45 mitered jog within [n_lo, n_hi].
+    """
+    dt = abs(t_launch - t_chip)
+    if dt < 1e-9:
+        raw = [(n_launch, t_launch), (n_end, t_chip)]
+    else:
+        avail = n_hi - n_lo
+        n_mid = (n_hi + n_lo) / 2.0
+        if avail >= dt - 1e-9:
+            n_b1 = n_mid + dt / 2.0
+            n_b2 = n_mid - dt / 2.0
+            raw = [
+                (n_launch, t_launch),
+                (n_b1, t_launch),
+                (n_b2, t_chip),
+                (n_end, t_chip),
+            ]
+        else:
+            miter = max(avail, 0.0) / 2.0
+            step = math.copysign(miter, t_launch - t_chip)
+            t1 = t_launch - step
+            t2 = t_chip + step
+            raw = [
+                (n_launch, t_launch),
+                (n_hi, t_launch),
+                (n_mid, t1),
+                (n_mid, t2),
+                (n_lo, t_chip),
+                (n_end, t_chip),
+            ]
+
+    out: List[Tuple[float, float]] = []
+    for pt in raw:
+        if not out or math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) > 1e-9:
+            out.append(pt)
+    return out
+
+
+def port_layout(values: Dict[str, float]) -> List[PortSpec]:
+    """Every SMP port on the board with its launch, die pad, and fanout route."""
+    from . import constraints, parameter_meta
+
+    count = port_count_of(values)
+    pitch = port_pitch_of(values)
+    slots = port_slots(count, pitch)
+
+    bare = parameter_meta.is_bare_board(values)
+    port_space = float(values.get("port_space", 6.0))
+    bonding_clear = float(values.get("bonding_clearence", 0.6))
+    cav_clear = float(values.get("cavity_clearance", 0.1))
+    bond_len = float(values.get("bond_pad_length", 0.3))
+    launch_clear = constraints.launch_clearance(values)
+    span = constraints.finger_offset(bonding_clear, cav_clear)
+    taper_on = constraints.chip_taper_on(values)
+
+    ports: List[PortSpec] = []
+    for port_id, (side, t_launch) in enumerate(slots, start=1):
+        (nx, ny), (tx, ty), angle_deg, norm_p, _tang_p, chip_norm_p, chip_tang_p = _SIDE_GEOMETRY[side]
+        half_n = float(values.get(norm_p, 50.0 if norm_p == "pcb_length" else 25.0)) / 2.0
+        chip_half_n = float(values.get(chip_norm_p, 6.3)) / 2.0
+        chip_tang_span = float(values.get(chip_tang_p, 6.3))
+
+        def to_xy(n: float, t: float) -> Tuple[float, float]:
+            return _clean_pt(-nx * n + tx * t, -ny * n + ty * t)
+
+        n_origin = launch_origin(half_n, port_space)
+        n_launch = launch_centre(half_n, port_space)
+        n_inner = launch_inner_edge(half_n, port_space)
+        n_finger = chip_half_n + span
+        n_chip_edge = chip_half_n - constraints.CHIP_COPPER_INSET
+        n_chip_pad = (
+            n_chip_edge - constraints.chip_signal_pad_length(values) / 2.0
+            if taper_on
+            else chip_half_n - bond_len
+        )
+        if abs(t_launch) < 1e-12:
+            t_chip = 0.0
+        else:
+            t_chip = math.copysign(min(abs(t_launch), chip_tang_span / 4.0), t_launch)
+
+        if not bare:
+            n_end = chip_half_n + cav_clear
+            n_lo = chip_half_n + bonding_clear
+        elif count == 2:
+            n_end = 0.0
+            n_lo = 0.0
+        else:
+            n_end = chip_half_n
+            n_lo = chip_half_n
+
+        n_hi = n_inner - launch_clear
+        waypoints = tuple(
+            to_xy(n, t)
+            for n, t in _fanout_nt(n_launch, t_launch, n_end, t_chip, n_hi, n_lo)
+        )
+
+        ox, oy = to_xy(n_origin, t_launch)
+        lx, ly = to_xy(n_launch, t_launch)
+        ix, iy = to_xy(n_inner, t_launch)
+        fx, fy = to_xy(n_finger, t_chip)
+        cx, cy = to_xy(n_chip_pad, t_chip)
+        ex, ey = to_xy(n_chip_edge, t_chip)
+
+        ports.append(PortSpec(
+            port_id=port_id,
+            designator=f"J{port_id}",
+            side=side,
+            x=ox,
+            y=oy,
+            angle_deg=angle_deg,
+            inboard_dir=(nx, ny),
+            launch_x=lx,
+            launch_y=ly,
+            inner_x=ix,
+            inner_y=iy,
+            finger_x=fx,
+            finger_y=fy,
+            chip_pad_x=cx,
+            chip_pad_y=cy,
+            chip_edge_x=ex,
+            chip_edge_y=ey,
+            fanout_waypoints=waypoints,
+        ))
+    return ports
+
+
+def port_window(port: PortSpec, values: Dict[str, float]) -> Dict[str, float]:
+    """One port's SMP connector window in the lid, in board coordinates (mm).
+
+    Returns both board-frame bounds (`x0, x1, y0, y1, cx, cy`) and the port's
+    local normal/tangential window geometry (`xi, xo, hw, length, width, r`),
+    matching `constraints.smp_window` on the +x side.
+    """
+    from . import constraints
+
+    extra = float(values.get(constraints.SMP_WINDOW_EXTRA_PARAM, constraints.DEFAULT_SMP_WINDOW_EXTRA))
+    radius = float(values.get(constraints.SMP_WINDOW_RADIUS_PARAM, constraints.DEFAULT_SMP_WINDOW_RADIUS))
+    port_space = float(values.get("port_space", 6.0))
+    length = float(values.get("port_length", 5.1)) + 2.0 * extra
+    width = float(values.get("port_width", 5.1)) + 2.0 * extra
+    hw = width / 2.0
+
+    is_x = port.side in ("-x", "+x")
+    half_n = float(values.get("pcb_length", 50.0) if is_x else values.get("pcb_side", 25.0)) / 2.0
+    xo = half_n - port_space + extra
+    xi = xo - length
+    cn = (xi + xo) / 2.0
+
+    if port.side == "+x":
+        x0, x1 = xi, xo
+        y0, y1 = port.y - hw, port.y + hw
+        cx, cy = cn, port.y
+    elif port.side == "-x":
+        x0, x1 = -xo, -xi
+        y0, y1 = port.y - hw, port.y + hw
+        cx, cy = -cn, port.y
+    elif port.side == "+y":
+        x0, x1 = port.x - hw, port.x + hw
+        y0, y1 = xi, xo
+        cx, cy = port.x, cn
+    else:  # "-y"
+        x0, x1 = port.x - hw, port.x + hw
+        y0, y1 = -xo, -xi
+        cx, cy = port.x, -cn
+
+    return {
+        "port_id": port.port_id,
+        "designator": port.designator,
+        "side": port.side,
+        "x0": round(x0, 9) + 0.0,
+        "x1": round(x1, 9) + 0.0,
+        "y0": round(y0, 9) + 0.0,
+        "y1": round(y1, 9) + 0.0,
+        "cx": round(cx, 9) + 0.0,
+        "cy": round(cy, 9) + 0.0,
+        "xi": round(xi, 9) + 0.0,
+        "xo": round(xo, 9) + 0.0,
+        "hw": round(hw, 9) + 0.0,
+        "length": round(length, 9) + 0.0,
+        "width": round(width, 9) + 0.0,
+        "r": radius,
+    }
+
+
+def smp_windows(values: Dict[str, float]) -> List[Dict[str, float]]:
+    """Every SMP connector window in the lid, in board coordinates (mm)."""
+    return [port_window(port, values) for port in port_layout(values)]
+
+
 # --- the connector's own 3D model -------------------------------------
 #
 # The vendor ships one solid -- STEP, IGES, Cadence, Eagle and KiCad all

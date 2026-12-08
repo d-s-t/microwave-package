@@ -309,6 +309,113 @@ def finger_offset(bonding_clearence: float, cavity_clearance: float) -> float:
 
 
 
+def check_port_count(values: Dict[str, float]) -> Optional[str]:
+    """Why `port_count` (or `port_pitch` for multi-port layouts) cannot be built, or None."""
+    from . import smp
+
+    raw = float(values.get("port_count", 2))
+    rounded = int(round(raw))
+    if abs(raw - rounded) > 1e-9 or rounded not in smp.SUPPORTED_PORT_COUNTS:
+        supported = ", ".join(str(n) for n in smp.SUPPORTED_PORT_COUNTS)
+        return (
+            f"port_count {_fmt(raw)} is not supported -- use {supported}"
+        )
+    if rounded > 2:
+        pitch = smp.port_pitch_of(values)
+        if pitch <= 0.0:
+            return (
+                f"port_pitch {_fmt(pitch)} mm must be positive for a {rounded}-port layout"
+            )
+    return None
+
+
+def _rrect_point_gap(x: float, y: float, w: Dict[str, float]) -> float:
+    """Signed distance, mm, from point (x, y) outside a rounded-corner window
+    `w` (`x0, x1, y0, y1, r`) to its outline (negative if inside)."""
+    r = w["r"]
+    dx = max(w["x0"] + r - x, 0.0, x - (w["x1"] - r))
+    dy = max(w["y0"] + r - y, 0.0, y - (w["y1"] - r))
+    return math.hypot(dx, dy) - r
+
+
+def _rrect_pair_gap(a: Dict[str, float], b: Dict[str, float]) -> float:
+    """Signed distance, mm, between two rounded-corner windows (negative if overlapping)."""
+    ra, rb = a["r"], b["r"]
+    dx = max((a["x0"] + ra) - (b["x1"] - rb), (b["x0"] + rb) - (a["x1"] - ra), 0.0)
+    dy = max((a["y0"] + ra) - (b["y1"] - rb), (b["y0"] + rb) - (a["y1"] - ra), 0.0)
+    return math.hypot(dx, dy) - (ra + rb)
+
+
+def _point_segment_distance(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> float:
+    """Minimum Euclidean distance from point (px, py) to segment (ax, ay)-(bx, by)."""
+    dx, dy = bx - ax, by - ay
+    len2 = dx * dx + dy * dy
+    if len2 <= 1e-18:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _segments_intersect(
+    a1: tuple, a2: tuple, b1: tuple, b2: tuple
+) -> bool:
+    """Whether closed 2D segments a1-a2 and b1-b2 intersect."""
+    def cross(o, p, q):
+        return (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+
+    def on_seg(o, p, q):
+        return (
+            min(o[0], q[0]) - 1e-12 <= p[0] <= max(o[0], q[0]) + 1e-12
+            and min(o[1], q[1]) - 1e-12 <= p[1] <= max(o[1], q[1]) + 1e-12
+        )
+
+    d1, d2 = cross(b1, b2, a1), cross(b1, b2, a2)
+    d3, d4 = cross(a1, a2, b1), cross(a1, a2, b2)
+    if ((d1 > 1e-12 and d2 < -1e-12) or (d1 < -1e-12 and d2 > 1e-12)) and (
+        (d3 > 1e-12 and d4 < -1e-12) or (d3 < -1e-12 and d4 > 1e-12)
+    ):
+        return True
+    if abs(d1) <= 1e-12 and on_seg(b1, a1, b2):
+        return True
+    if abs(d2) <= 1e-12 and on_seg(b1, a2, b2):
+        return True
+    if abs(d3) <= 1e-12 and on_seg(a1, b1, a2):
+        return True
+    if abs(d4) <= 1e-12 and on_seg(a1, b2, a2):
+        return True
+    return False
+
+
+def _segment_segment_distance(a1: tuple, a2: tuple, b1: tuple, b2: tuple) -> float:
+    """Minimum Euclidean distance between two 2D segments."""
+    if _segments_intersect(a1, a2, b1, b2):
+        return 0.0
+    return min(
+        _point_segment_distance(a1[0], a1[1], b1[0], b1[1], b2[0], b2[1]),
+        _point_segment_distance(a2[0], a2[1], b1[0], b1[1], b2[0], b2[1]),
+        _point_segment_distance(b1[0], b1[1], a1[0], a1[1], a2[0], a2[1]),
+        _point_segment_distance(b2[0], b2[1], a1[0], a1[1], a2[0], a2[1]),
+    )
+
+
+def _segment_box_distance(
+    a: tuple, b: tuple, x0: float, y0: float, x1: float, y1: float
+) -> float:
+    """Minimum Euclidean distance between segment a-b and axis-aligned box [x0,x1]x[y0,y1]."""
+    for px, py in (a, b):
+        if x0 <= px <= x1 and y0 <= py <= y1:
+            return 0.0
+    edges = (
+        ((x0, y0), (x1, y0)),
+        ((x1, y0), (x1, y1)),
+        ((x1, y1), (x0, y1)),
+        ((x0, y1), (x0, y0)),
+    )
+    return min(_segment_segment_distance(a, b, e1, e2) for e1, e2 in edges)
+
+
 def check_screws(values: Dict[str, float], gap: float) -> Optional[str]:
     """Why the four corner screws do not fit this board, or None if they do
     (or if `screws_on` is off).
@@ -376,19 +483,56 @@ def check_screws(values: Dict[str, float], gap: float) -> Optional[str]:
 
     # the CPW and its gaps run down the middle
     corridor = get("cpw_trace_width") / 2.0 + gap
-    if y_in < corridor:
-        return (f"the copper the plane gives up round a screw reaches {_fmt(y_in)} mm from the "
-                f"centre line but the CPW gap extends to {_fmt(corridor)} mm -- widen pcb_side or "
-                f"increase screw_inset / reduce screw_keepout_diameter")
+    port_count = smp.port_count_of(values)
+    if port_count == 2:
+        if y_in < corridor:
+            return (f"the copper the plane gives up round a screw reaches {_fmt(y_in)} mm from the "
+                    f"centre line but the CPW gap extends to {_fmt(corridor)} mm -- widen pcb_side or "
+                    f"increase screw_inset / reduce screw_keepout_diameter")
 
-    # the connector's launch at each end. Both it and the square run out
-    # to the board's end, so only the way across matters.
-    launch_inner = smp.launch_inner_edge(half_length, get("port_space"))
-    if y_in < smp.GROUND_LAND_HALF:
-        return (f"the copper the plane gives up round a screw reaches {_fmt(y_in)} mm from the "
-                f"centre line but the SMP launch (from {_fmt(launch_inner)} mm to the board's end) "
-                f"is {_fmt(smp.GROUND_LAND_HALF)} mm either side -- widen pcb_side, or increase "
-                f"screw_inset / reduce screw_keepout_diameter")
+        # the connector's launch at each end. Both it and the square run out
+        # to the board's end, so only the way across matters.
+        launch_inner = smp.launch_inner_edge(half_length, get("port_space"))
+        if y_in < smp.GROUND_LAND_HALF:
+            return (f"the copper the plane gives up round a screw reaches {_fmt(y_in)} mm from the "
+                    f"centre line but the SMP launch (from {_fmt(launch_inner)} mm to the board's end) "
+                    f"is {_fmt(smp.GROUND_LAND_HALF)} mm either side -- widen pcb_side, or increase "
+                    f"screw_inset / reduce screw_keepout_diameter")
+    else:
+        reason = check_port_count(values)
+        if reason:
+            return reason
+        ports = smp.port_layout(values)
+        land_half = smp.GROUND_LAND_HALF
+        keepout_r = screws.keepout_diameter / 2.0
+        for su, sv in screws.positions:
+            bx0, bx1 = (x_in, half_length) if su > 0 else (-half_length, -x_in)
+            by0, by1 = (y_in, half_side) if sv > 0 else (-half_side, -y_in)
+            for port in ports:
+                lx0, lx1 = port.x - land_half, port.x + land_half
+                ly0, ly1 = port.y - land_half, port.y + land_half
+                if lx1 > bx0 and lx0 < bx1 and ly1 > by0 and ly0 < by1:
+                    return (
+                        f"the copper the plane gives up round the screw at ({_fmt(su)}, {_fmt(sv)}) mm "
+                        f"collides with SMP launch {port.designator} on side {port.side} -- enlarge "
+                        f"pcb_length/pcb_side, adjust port_pitch or port_space, or reduce "
+                        f"screw_inset / screw_keepout_diameter"
+                    )
+                pts = port.fanout_waypoints
+                for a, b in zip(pts, pts[1:]):
+                    if _point_segment_distance(su, sv, a[0], a[1], b[0], b[1]) < keepout_r + corridor:
+                        return (
+                            f"the screw keep-out at ({_fmt(su)}, {_fmt(sv)}) mm collides with the CPW "
+                            f"fanout trace of {port.designator} -- enlarge pcb_length/pcb_side, "
+                            f"adjust port_pitch, or reduce screw_inset / screw_keepout_diameter"
+                        )
+                    if _segment_box_distance(a, b, bx0, by0, bx1, by1) < corridor:
+                        return (
+                            f"the copper the plane gives up round the screw at ({_fmt(su)}, {_fmt(sv)}) mm "
+                            f"reaches the CPW fanout trace of {port.designator} -- enlarge "
+                            f"pcb_length/pcb_side, adjust port_pitch, or reduce screw_inset / "
+                            f"screw_keepout_diameter"
+                        )
 
     # the die and the bond fingers round it
     if not parameter_meta.is_bare_board(values):
@@ -466,16 +610,59 @@ def check_chip_line(values: Dict[str, float], mat_chip: Optional[str], board_gap
             return (f"the die's taper ({_fmt(get('chip_taper_length'))} mm) runs past the die's centre; "
                     f"shorten chip_taper_length to under {_fmt(chip_taper_start(values))} mm")
 
-    copper_half = get("chip_side") / 2.0 - CHIP_COPPER_INSET
+    copper_half_s = get("chip_side") / 2.0 - CHIP_COPPER_INSET
+    copper_half_l = get("chip_length") / 2.0 - CHIP_COPPER_INSET
     pad = get("bond_pad_width")
-    need = ground_bond_start(values, board_gap, chip_gap, pad_gap) + pad
-    if need > copper_half:
-        return (
-            f"the die's CPW (a {_fmt(trace)} mm trace with {chip_gap * 1000.0:.0f} um gaps) and the "
-            f"board's leave the ground bonds no room: they start {need - pad:.3f} mm from the line and "
-            f"need {_fmt(pad)} mm more, but the die's copper ends {copper_half:.3f} mm out -- "
-            f"reduce chip_trace_width, or widen chip_side"
-        )
+    gnd_start = ground_bond_start(values, board_gap, chip_gap, pad_gap)
+    need = gnd_start + pad
+
+    from . import smp
+    port_count = smp.port_count_of(values)
+    if port_count == 2:
+        if need > copper_half_s:
+            return (
+                f"the die's CPW (a {_fmt(trace)} mm trace with {chip_gap * 1000.0:.0f} um gaps) and the "
+                f"board's leave the ground bonds no room: they start {need - pad:.3f} mm from the line and "
+                f"need {_fmt(pad)} mm more, but the die's copper ends {copper_half_s:.3f} mm out -- "
+                f"reduce chip_trace_width, or widen chip_side"
+            )
+        return None
+
+    reason = check_port_count(values)
+    if reason:
+        return reason
+    pitch = smp.port_pitch_of(values)
+    # Check every edge that carries ports (1-port edge or 2-port edge).
+    ports = smp.port_layout(values)
+    by_side: Dict[str, list] = {}
+    for port in ports:
+        by_side.setdefault(port.side, []).append(port)
+    for side, side_ports in by_side.items():
+        is_x = side in ("-x", "+x")
+        tang_name = "chip_side" if is_x else "chip_length"
+        tang_span = get(tang_name, 6.3)
+        copper_half_t = copper_half_s if is_x else copper_half_l
+        if len(side_ports) == 1:
+            if need > copper_half_t:
+                return (
+                    f"the die's CPW on side {side} leaves the ground bonds no room: they need "
+                    f"{need:.3f} mm from the line, but the die's copper ends {copper_half_t:.3f} mm out -- "
+                    f"reduce chip_trace_width, or widen {tang_name}"
+                )
+        else:
+            t_chip = min(pitch / 2.0, tang_span / 4.0)
+            if t_chip < gnd_start + pad / 2.0:
+                return (
+                    f"the two die signal pads on side {side} (at +-{t_chip:.3f} mm) leave no room for a "
+                    f"ground bond between them (each needs {gnd_start:.3f} mm clearance plus {_fmt(pad)} mm "
+                    f"pad) -- enlarge {tang_name}, raise port_pitch, or reduce chip_trace_width"
+                )
+            if t_chip + need > copper_half_t:
+                return (
+                    f"the outer die signal pads on side {side} (at +-{t_chip:.3f} mm) leave no room on the "
+                    f"die's copper (ending at {copper_half_t:.3f} mm) for flanking ground bonds (needing "
+                    f"{t_chip + need:.3f} mm) -- enlarge {tang_name} or reduce chip_trace_width"
+                )
     return None
 
 
@@ -593,9 +780,13 @@ def check_smp_window(values: Dict[str, float]) -> Optional[str]:
     The window is the old 5.1 mm square grown by smp_window_extra on each side, with R
     smp_window_radius corners. It must hold the 5.0 x 5.0 mm connector housing with
     SMP_WINDOW_MIN_CLEARANCE of lid to spare at its corners, ends and sides, and keep
-    SMP_WINDOW_LID_CLEARANCE of lid from the route channel's corner arcs, the outside edge
-    and every screw countersink.
+    SMP_WINDOW_LID_CLEARANCE of lid from the route channel's corner arcs, the outside edge,
+    every screw countersink, and (for multi-port layouts) every adjacent SMP window.
     """
+    reason = check_port_count(values)
+    if reason:
+        return reason
+
     extra = float(values.get(SMP_WINDOW_EXTRA_PARAM, DEFAULT_SMP_WINDOW_EXTRA))
     if extra < 0:
         return (f"smp_window_extra {_fmt(extra)} mm is negative: the window grows from the 5.1 mm "
@@ -622,19 +813,185 @@ def check_smp_window(values: Dict[str, float]) -> Optional[str]:
         return (f"the route channel (route_width {_fmt(2 * half_channel)} mm) reaches the SMP window's corner "
                 f"arcs, leaving under {_fmt(SMP_WINDOW_LID_CLEARANCE)} mm of lid -- reduce route_width or "
                 f"smp_window_extra")
-    from . import screws
+    from . import screws, smp
 
     countersink = screws.COUNTERSINK_DIAMETER / 2.0
     plan = screws.plan(values)
-    for u, v in (list(plan.positions) if plan is not None else []):
-        gap = _window_gap(abs(u), abs(v), w) - countersink
-        if gap < SMP_WINDOW_LID_CLEARANCE:
-            return (f"the SMP window leaves {_fmt(gap)} mm to the screw countersink at ({_fmt(u)}, {_fmt(v)}) mm, "
-                    f"under {_fmt(SMP_WINDOW_LID_CLEARANCE)} mm -- reduce smp_window_extra or screw_inset")
-    edge = min(values.get("pcb_length", 50.0) / 2.0 - w["xo"], values.get("pcb_side", 25.0) / 2.0 - w["hw"])
-    if edge < SMP_WINDOW_LID_CLEARANCE:
-        return (f"the SMP window leaves {_fmt(edge)} mm of lid to the outside edge, under "
-                f"{_fmt(SMP_WINDOW_LID_CLEARANCE)} mm -- reduce smp_window_extra")
+    port_count = smp.port_count_of(values)
+    if port_count == 2:
+        for u, v in (list(plan.positions) if plan is not None else []):
+            gap = _window_gap(abs(u), abs(v), w) - countersink
+            if gap < SMP_WINDOW_LID_CLEARANCE:
+                return (f"the SMP window leaves {_fmt(gap)} mm to the screw countersink at ({_fmt(u)}, {_fmt(v)}) mm, "
+                        f"under {_fmt(SMP_WINDOW_LID_CLEARANCE)} mm -- reduce smp_window_extra or screw_inset")
+        edge = min(values.get("pcb_length", 50.0) / 2.0 - w["xo"], values.get("pcb_side", 25.0) / 2.0 - w["hw"])
+        if edge < SMP_WINDOW_LID_CLEARANCE:
+            return (f"the SMP window leaves {_fmt(edge)} mm of lid to the outside edge, under "
+                    f"{_fmt(SMP_WINDOW_LID_CLEARANCE)} mm -- reduce smp_window_extra")
+        return None
+
+    half_l = values.get("pcb_length", 50.0) / 2.0
+    half_s = values.get("pcb_side", 25.0) / 2.0
+    windows = smp.smp_windows(values)
+
+    for win in windows:
+        if plan is not None:
+            for u, v in plan.positions:
+                gap = _rrect_point_gap(u, v, win) - countersink
+                if gap < SMP_WINDOW_LID_CLEARANCE - 1e-9:
+                    return (
+                        f"SMP window {win['designator']} (side {win['side']}) leaves {gap:.3f} mm to the "
+                        f"screw countersink at ({_fmt(u)}, {_fmt(v)}) mm, under "
+                        f"{_fmt(SMP_WINDOW_LID_CLEARANCE)} mm -- enlarge pcb_length/pcb_side, reduce "
+                        f"port_pitch, smp_window_extra or screw_inset"
+                    )
+        edge = min(half_l - win["x1"], win["x0"] + half_l, half_s - win["y1"], win["y0"] + half_s)
+        if edge < SMP_WINDOW_LID_CLEARANCE - 1e-9:
+            return (
+                f"SMP window {win['designator']} (side {win['side']}) leaves {edge:.3f} mm of lid to the "
+                f"board edge, under {_fmt(SMP_WINDOW_LID_CLEARANCE)} mm -- enlarge pcb_length/pcb_side, "
+                f"adjust port_space or port_pitch, or reduce smp_window_extra"
+            )
+        if not parameter_meta.is_bare_board(values):
+            is_x = win["side"] in ("-x", "+x")
+            chip_half_n = values.get("chip_length" if is_x else "chip_side", 6.3) / 2.0
+            pocket_edge = chip_half_n + values.get("bonding_clearence", 0.6)
+            if win["xi"] <= pocket_edge + 1e-9:
+                axis_param = "pcb_length" if is_x else "pcb_side"
+                return (
+                    f"SMP window {win['designator']} (side {win['side']}) inner wall at {win['xi']:.3f} mm "
+                    f"reaches the chip pocket at {pocket_edge:.3f} mm -- enlarge {axis_param}, reduce "
+                    f"port_space, bonding_clearence or smp_window_extra"
+                )
+
+    for i in range(len(windows)):
+        for j in range(i + 1, len(windows)):
+            wi, wj = windows[i], windows[j]
+            gap = _rrect_pair_gap(wi, wj)
+            if gap < SMP_WINDOW_LID_CLEARANCE - 1e-9:
+                if wi["side"] == wj["side"]:
+                    return (
+                        f"adjacent SMP windows {wi['designator']} and {wj['designator']} on side "
+                        f"{wi['side']} leave only {gap:.3f} mm of lid between them, under "
+                        f"{_fmt(SMP_WINDOW_LID_CLEARANCE)} mm -- raise port_pitch or reduce smp_window_extra"
+                    )
+                return (
+                    f"SMP windows {wi['designator']} ({wi['side']}) and {wj['designator']} ({wj['side']}) "
+                    f"leave only {gap:.3f} mm of lid between them, under {_fmt(SMP_WINDOW_LID_CLEARANCE)} mm "
+                    f"-- enlarge pcb_length/pcb_side, reduce port_pitch, port_space or smp_window_extra"
+                )
+    return None
+
+
+def check_multiport_layout(values: Dict[str, float], gap: float) -> Optional[str]:
+    """2D layout clearances specific to 4-sided multi-port boards (port_count > 2):
+    launch-to-finger/fanout room on all 4 sides, pairwise SMP PCB ground-land
+    clearances, pairwise fanout trace clearances, and trace-vs-die-opening clearances."""
+    from . import cavity as cavity_plan, smp
+
+    reason = check_port_count(values)
+    if reason:
+        return reason
+    if smp.port_count_of(values) == 2:
+        return None
+
+    ports = smp.port_layout(values)
+    bare = parameter_meta.is_bare_board(values)
+    trace = float(values.get("cpw_trace_width", 0.2))
+    port_space = float(values.get("port_space", 6.0))
+    bonding_clear = float(values.get("bonding_clearence", 0.6))
+    cav_clear = float(values.get("cavity_clearance", 0.1))
+    launch_clear = launch_clearance(values)
+    span = finger_offset(bonding_clear, cav_clear)
+    half_l = float(values.get("pcb_length", 50.0)) / 2.0
+    half_s = float(values.get("pcb_side", 25.0)) / 2.0
+
+    # 1. Per-port normal room: launch vs centre (bare) or bond finger & fanout (chip).
+    for port in ports:
+        is_x = port.side in ("-x", "+x")
+        axis_param = "pcb_length" if is_x else "pcb_side"
+        half_n = half_l if is_x else half_s
+        launch_inner = smp.launch_inner_edge(half_n, port_space)
+        if bare:
+            if launch_inner <= 0.0:
+                return (
+                    f"SMP launch {port.designator} on side {port.side} reaches past the middle of "
+                    f"the board -- enlarge {axis_param}, or move connectors out with port_space"
+                )
+            continue
+
+        chip_half_n = float(values.get("chip_length" if is_x else "chip_side", 6.3)) / 2.0
+        finger_n = chip_half_n + span
+        n_hi = launch_inner - launch_clear
+        if finger_n >= n_hi:
+            return (
+                f"on side {port.side}, the bond fingers reach {_fmt(finger_n)} mm but SMP launch "
+                f"{port.designator} starts at {_fmt(n_hi)} mm -- enlarge {axis_param}, reduce "
+                f"bonding_clearence, or move connectors out with port_space"
+            )
+        t_launch = port.y if is_x else port.x
+        t_chip = port.chip_pad_y if is_x else port.chip_pad_x
+        dt = abs(t_launch - t_chip)
+        if dt > 1e-9:
+            n_lo = chip_half_n + bonding_clear
+            avail = n_hi - n_lo
+            min_jog_band = trace + 2.0 * gap
+            if avail < min_jog_band - 1e-9:
+                return (
+                    f"on side {port.side}, only {avail:.3f} mm is free between the chip bonding "
+                    f"clearance ({n_lo:.3f} mm) and SMP launch {port.designator} ({n_hi:.3f} mm) "
+                    f"for the CPW fanout (needs at least {min_jog_band:.3f} mm) -- enlarge "
+                    f"{axis_param}, reduce port_space or bonding_clearence, or adjust port_pitch"
+                )
+
+    # 2. Pairwise SMP PCB ground lands (5.2 x 5.2 mm squares) must not overlap.
+    land_half = smp.GROUND_LAND_HALF
+    for i in range(len(ports)):
+        for j in range(i + 1, len(ports)):
+            pa, pb = ports[i], ports[j]
+            dx = max(abs(pa.x - pb.x) - 2.0 * land_half, 0.0)
+            dy = max(abs(pa.y - pb.y) - 2.0 * land_half, 0.0)
+            land_gap = math.hypot(dx, dy)
+            if land_gap < MIN_CPW_GAP - 1e-9:
+                return (
+                    f"SMP footprints {pa.designator} ({pa.side}) and {pb.designator} ({pb.side}) "
+                    f"are only {land_gap:.3f} mm apart, under {_fmt(MIN_CPW_GAP)} mm -- enlarge "
+                    f"pcb_length/pcb_side, raise port_pitch, or reduce port_space"
+                )
+
+    # 3. Pairwise fanout CPW trace separation (2D segment-to-segment distance).
+    min_trace_sep = trace + 2.0 * gap + MIN_CPW_GAP
+    for i in range(len(ports)):
+        for j in range(i + 1, len(ports)):
+            pa, pb = ports[i], ports[j]
+            pts_a, pts_b = pa.fanout_waypoints, pb.fanout_waypoints
+            best = math.inf
+            for a1, a2 in zip(pts_a, pts_a[1:]):
+                for b1, b2 in zip(pts_b, pts_b[1:]):
+                    best = min(best, _segment_segment_distance(a1, a2, b1, b2))
+            if best < min_trace_sep - 1e-9:
+                return (
+                    f"CPW fanout traces of {pa.designator} ({pa.side}) and {pb.designator} "
+                    f"({pb.side}) come within {best:.3f} mm (centre-to-centre), under the "
+                    f"{min_trace_sep:.3f} mm needed for trace + gaps -- enlarge pcb_length/pcb_side, "
+                    f"raise port_pitch, or reduce port_space"
+                )
+
+    # 4. No fanout trace segment may cut into the interior of the die opening.
+    if not bare:
+        opening = cavity_plan.plan(values)
+        eps = 1e-4
+        if opening.half_length > eps and opening.half_side > eps:
+            ox0, ox1 = -(opening.half_length - eps), opening.half_length - eps
+            oy0, oy1 = -(opening.half_side - eps), opening.half_side - eps
+            for port in ports:
+                pts = port.fanout_waypoints
+                for a, b in zip(pts, pts[1:]):
+                    if _segment_box_distance(a, b, ox0, oy0, ox1, oy1) == 0.0:
+                        return (
+                            f"CPW fanout trace of {port.designator} ({port.side}) cuts across the "
+                            f"die opening -- enlarge pcb_length/pcb_side or reduce port_space"
+                        )
     return None
 
 
@@ -751,6 +1108,10 @@ def check_layout(values: Dict[str, float], mat_pcb: Optional[str] = None,
     def get(name: str, default: float = 0.0) -> float:
         return values.get(name, default)
 
+    reason = check_port_count(values)
+    if reason:
+        return reason
+
     trace = get("cpw_trace_width")
     if trace <= 0:
         return "cpw_trace_width must be positive"
@@ -866,11 +1227,16 @@ def check_layout(values: Dict[str, float], mat_pcb: Optional[str] = None,
     if parameter_meta.is_bare_board(values):
         from . import smp
 
-        if smp.launch_inner_edge(half_length, get("port_space")) <= 0.0:
-            return (
-                "the SMP launch reaches past the middle of the board -- lengthen "
-                "pcb_length, or move the connectors out with port_space"
-            )
+        if smp.port_count_of(values) == 2:
+            if smp.launch_inner_edge(half_length, get("port_space")) <= 0.0:
+                return (
+                    "the SMP launch reaches past the middle of the board -- lengthen "
+                    "pcb_length, or move the connectors out with port_space"
+                )
+        else:
+            reason = check_multiport_layout(values, gap)
+            if reason:
+                return reason
         # A bare board's recess is refused when its run is made (see
         # check_recess_copper); its shape and size are checked here as for a die board.
         reason = pedestal.check(values)
@@ -929,14 +1295,20 @@ def check_layout(values: Dict[str, float], mat_pcb: Optional[str] = None,
     # opening -- not merely clear of the die. `finger_offset` already
     # centres them between the opening and the lid's limit, so what is
     # left to check is whether that gap was ever wide enough for the pad
-    # in the first place. Each row is checked on the axis it runs along,
-    # because a pad is bond_pad_length across at the feedline ends and
-    # bond_pad_width across along the sides.
+    # in the first place. On 2-port boards a pad is bond_pad_length across
+    # at the feedline ends and bond_pad_width across along the sides; on
+    # 4-sided multi-port boards every edge carries radially oriented pads
+    # of bond_pad_length across the opening.
+    from . import smp
+
+    port_count = smp.port_count_of(values)
+    side_pad = get("bond_pad_width") if port_count == 2 else get("bond_pad_length")
+    side_pad_name = "bond_pad_width" if port_count == 2 else "bond_pad_length"
     for span, pad, extent, axis, pad_name in (
         (get("chip_length") / 2.0, get("bond_pad_length"),
          opening.half_length, "along the feedline", "bond_pad_length"),
-        (get("chip_side") / 2.0, get("bond_pad_width"),
-         opening.half_side, "across the feedline", "bond_pad_width"),
+        (get("chip_side") / 2.0, side_pad,
+         opening.half_side, "across the feedline", side_pad_name),
     ):
         offset = finger_offset(get("bonding_clearence"), get("cavity_clearance"))
         finger_inner = span + offset - pad / 2.0
@@ -955,18 +1327,21 @@ def check_layout(values: Dict[str, float], mat_pcb: Optional[str] = None,
     # into either. The launch extent comes from the connector's own land
     # pattern, not from port_length -- that parameter describes the
     # aperture in the box wall, not this footprint.
-    from . import smp
-
-    finger_x = (get("chip_length") / 2.0
-                + finger_offset(get("bonding_clearence"), get("cavity_clearance")))
-    # The ground keep-out round the signal pad reaches launch_clearance past it.
-    launch_inner = smp.launch_inner_edge(half_length, get("port_space")) - launch_clearance(values)
-    if finger_x >= launch_inner:
-        return (
-            f"the bond fingers reach {_fmt(finger_x)} mm but the SMP launch starts at "
-            f"{_fmt(launch_inner)} mm -- reduce bonding_clearence, or move the "
-            f"connector out with port_space"
-        )
+    if port_count == 2:
+        finger_x = (get("chip_length") / 2.0
+                    + finger_offset(get("bonding_clearence"), get("cavity_clearance")))
+        # The ground keep-out round the signal pad reaches launch_clearance past it.
+        launch_inner = smp.launch_inner_edge(half_length, get("port_space")) - launch_clearance(values)
+        if finger_x >= launch_inner:
+            return (
+                f"the bond fingers reach {_fmt(finger_x)} mm but the SMP launch starts at "
+                f"{_fmt(launch_inner)} mm -- reduce bonding_clearence, or move the "
+                f"connector out with port_space"
+            )
+    else:
+        reason = check_multiport_layout(values, gap)
+        if reason:
+            return reason
 
     # The die-side bond lands at chip_length/2 - bond_pad_length (see
     # bonds.layout). The die's own copper stops CHIP_COPPER_INSET short

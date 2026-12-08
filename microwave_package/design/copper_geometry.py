@@ -600,12 +600,16 @@ def _cylinder(modeler, frame: Frame, u: float, v: float, w_base: float,
 
 def _extrude_track(modeler, track: Track, base, height, frame: Frame,
                    log=logger.info) -> List[str]:
-    """A track is a rectangle plus a round cap at each end -- except a horizontal
-    one, the feedline, which stays a plain rectangle (see below).
+    """A track is a rectangle (box for axis-aligned runs, swept along the
+    explicit up vector for angled runs) plus round caps at bend ends.
 
-    The caps are not decoration: without them a run of tracks meeting at
-    an angle leaves wedge-shaped gaps, and a gap in a ground plane is
-    exactly the kind of defect that moves a mode.
+    Axis-aligned (horizontal or vertical) straight runs keep flat ends:
+    they end cleanly at the die's opening, the die's copper edge, or the
+    launch without adding half a trace width past the end. Angled (e.g.
+    45-degree mitered fanout) runs are extruded via `_extrude_polygon`'s
+    explicit `sweep_along_vector` (no `thicken_sheet`, no winding
+    ambiguity) and carry round end caps so adjacent segments meeting at
+    an angle leave no wedge-shaped gaps.
     """
     half = track.width / 2.0
     du, dv = track.x2 - track.x1, track.y2 - track.y1
@@ -615,43 +619,28 @@ def _extrude_track(modeler, track: Track, base, height, frame: Frame,
         return [_cylinder(modeler, frame, track.x1, track.y1, base, height, half).name]
 
     if abs(dv) < 1e-9:
-        # Horizontal run -- every track this generator draws is one of
-        # these (there is exactly one AddTrack call per board, always
-        # along the feedline). As a rectangle it becomes a box, which is
-        # unambiguous regardless of extrusion direction, unlike
-        # thicken_sheet -- or a sheet, at height 0.
         x_lo, x_hi = sorted((track.x1, track.x2))
-        names = [_extrude_polygon(
+        return [_extrude_polygon(
             modeler,
             [(x_lo, track.y1 - half), (x_hi, track.y1 - half),
              (x_hi, track.y1 + half), (x_lo, track.y1 + half)],
             base, height, frame,
         )]
-    else:
-        # Unit normal in the board plane, to reach the edges of the track.
-        nu, nv = -dv / length * half, du / length * half
-        corners = [(track.x1 + nu, track.y1 + nv), (track.x2 + nu, track.y2 + nv),
-                   (track.x2 - nu, track.y2 - nv), (track.x1 - nu, track.y1 - nv)]
-        if height == 0:
-            names = [_extrude_polygon(modeler, corners, base, height, frame)]
-        else:
-            log(
-                "WARNING: a non-horizontal track was extruded via thicken_sheet, whose "
-                "direction is not independently confirmed for this orientation -- "
-                "check it in the model."
-            )
-            poly = modeler.create_polyline(points=[frame.point(u, v, base) for u, v in corners],
-                                           close_surface=True, cover_surface=True)
-            modeler.thicken_sheet(poly, height)
-            names = [poly.name]
 
-    if abs(dv) < 1e-9:
-        # A horizontal run is the feedline, and it ends where the generator ends it:
-        # at the die's opening, at the die's copper edge, at the launch. A round cap
-        # there is metal the design does not have (half a trace width, past the end;
-        # 0.1 mm into the opening for a 0.2 mm trace) -- it is what showed as an arch
-        # over the pocket's edge. The caps are for tracks that meet at an angle.
-        return names
+    if abs(du) < 1e-9:
+        y_lo, y_hi = sorted((track.y1, track.y2))
+        return [_extrude_polygon(
+            modeler,
+            [(track.x1 - half, y_lo), (track.x1 + half, y_lo),
+             (track.x1 + half, y_hi), (track.x1 - half, y_hi)],
+            base, height, frame,
+        )]
+
+    # Unit normal in the board plane, to reach the edges of the angled track.
+    nu, nv = -dv / length * half, du / length * half
+    corners = [(track.x1 + nu, track.y1 + nv), (track.x2 + nu, track.y2 + nv),
+               (track.x2 - nu, track.y2 - nv), (track.x1 - nu, track.y1 - nv)]
+    names = [_extrude_polygon(modeler, corners, base, height, frame)]
 
     for u, v in ((track.x1, track.y1), (track.x2, track.y2)):
         names.append(_cylinder(modeler, frame, u, v, base, height, half).name)
