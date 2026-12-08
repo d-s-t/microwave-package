@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import threading
@@ -152,6 +153,86 @@ def _stopped(stop_event) -> bool:
     return stop_event is not None and stop_event.is_set()
 
 
+def is_cad_pcb_only(analysis_settings: Optional[dict]) -> bool:
+    """Whether this run builds only local CAD + PCB outputs and skips AEDT / remote HFSS."""
+    settings = analysis_settings or {}
+    return bool(settings.get("skip_hfss") or settings.get("local_geometry_only"))
+
+
+def _has_multiport(port_counts) -> bool:
+    return any(float(c) > 2.0 for c in port_counts)
+
+
+def _assert_remote_hfss_allowed_for_run(run: Run) -> None:
+    """Hard guard before starting any remote-HFSS stages: no buildable combination
+    with port_count != 2 (or a CAD+PCB-only run) may proceed to remote HFSS."""
+    for combo_id, combo in (run.state.get("combos") or {}).items():
+        if combo.get("skip_reason"):
+            continue
+        model_builder._assert_remote_hfss_allowed(run, combo_id)
+
+
+def _generate_local_pcb_outputs(run: Run, log=logger.info) -> None:
+    """Generate local Python-only PCB deliverables (Gerber preview, drill preview,
+    fabrication drawing PDF, Altium project zip, and layout preview PNG) for every
+    built combination that has `copper.txt` and `dimensions.txt`.
+
+    Best-effort per combination: never starts SolidWorks, Altium, AEDT, or touches
+    the remote HFSS queue.
+    """
+    from .design import equations as eq, fab_drawing, gerber
+    from .workflow import layout_image, manufacturing
+
+    materials = dict((run.analysis_settings or {}).get("materials") or {})
+    for combo_id, combo in (run.state.get("combos") or {}).items():
+        if combo.get("skip_reason"):
+            continue
+        combo_path = run.combo_path(combo_id)
+        dim_path = os.path.join(combo_path, "dimensions.txt")
+        copper_path = os.path.join(combo_path, "copper.txt")
+        if not (os.path.isfile(dim_path) and os.path.isfile(copper_path)):
+            continue
+        name = manufacturing.file_stem(run, combo_id)
+        try:
+            values = eq.get_numeric_parameters(eq.read_file(dim_path))
+            with open(copper_path, "r", encoding="utf-8") as handle:
+                copper = fab_drawing.parse_package_copper(handle.read())
+            fab = gerber.fab_set(values, copper, name)
+            gerbers = {n: t for n, t in fab.items() if n.endswith(".gbr")}
+            drills = {n: t for n, t in fab.items() if n.endswith(".drl")}
+            manufacturing.add_read_me(
+                gerbers, run, combo_id,
+                "PREVIEW ONLY: Gerber redrawn from copper.txt, not from the PcbDoc. Use the Altium set for fabrication.",
+            )
+            manufacturing.add_read_me(
+                drills, run, combo_id,
+                "PREVIEW ONLY: drill redrawn from copper.txt, not from the PcbDoc. Use the Altium set for fabrication.",
+            )
+            manufacturing.write_zip(manufacturing.target_path(run, combo_id, "pcb_gerber"), gerbers)
+            manufacturing.write_zip(manufacturing.target_path(run, combo_id, "pcb_drill"), drills)
+            fab_drawing.build(
+                values, str(materials.get("mat_pcb", "")), copper,
+                run.run_id, combo_id,
+            ).save(manufacturing.target_path(run, combo_id, "pcb_fab_drawing"))
+            pcbdoc = os.path.join(combo_path, "package.PcbDoc")
+            if os.path.isfile(pcbdoc):
+                pcb_name = name + "_pcb.PcbDoc"
+                project = {pcb_name: pcbdoc, name + "_pcb.PrjPcb": manufacturing.project_text(pcb_name)}
+                manufacturing.add_read_me(project, run, combo_id, "Altium Designer project: open the .PrjPcb.")
+                manufacturing.write_zip(manufacturing.target_path(run, combo_id, "pcb_project"), project)
+            log(f"{combo_id}: wrote local Gerber preview, drill preview, and fabrication drawing PDF.")
+        except Exception as exc:
+            log(f"{combo_id}: could not generate local Gerber/fab-drawing preview ({exc}).")
+
+        try:
+            layout = layout_image.read_layout(copper_path)
+            out_png = os.path.join(combo_path, "layout.png")
+            layout_image.render(layout, out_png, title=f"{run.run_id} / {combo_id}")
+            log(f"{combo_id}: wrote layout preview {out_png}.")
+        except Exception as exc:
+            log(f"{combo_id}: could not generate layout preview ({exc}).")
+
+
 def run_pipeline(run: Run, queue: "queue_common.QueuePaths", log=logger.info, stop_event=None) -> None:
     """Runs whatever `run` hasn't already finished. Safe to call again on
     a run that was interrupted or stopped part-way -- every stage skips
@@ -269,9 +350,41 @@ def _finish_field_part(run: Run, log=logger.info) -> None:
         log(f"Run {run.run_id} failed: {run.state['error']}")
 
 
-def _run_stages(run: Run, queue: "queue_common.QueuePaths", log=logger.info, stop_event=None) -> None:
+def _run_stages(run: Run, queue: Optional["queue_common.QueuePaths"], log=logger.info, stop_event=None) -> None:
     analysis_settings = run.config["analysis_settings"]
     parameter_defaults = run.config.get("parameter_defaults", {})
+
+    if is_cad_pcb_only(analysis_settings):
+        log(
+            "CAD+PCB-only mode (skip_hfss): running local CAD (SolidWorks STEP), Altium PCB, "
+            "manufacturing/Gerber/fab-drawing previews, and layout preview only; "
+            "skipping AEDT model build and remote HFSS queueing."
+        )
+        run.set_stage("generating_and_queuing")
+        stages.run_local_stages(
+            run,
+            equations_path=str(paths.DEFAULT_EQUATIONS_FILE),
+            part_paths={name: str(p) for name, p in paths.SOLIDWORKS_PART_FILES.items()},
+            analysis_settings=analysis_settings,
+            parameter_defaults=parameter_defaults,
+            handoff=None,
+            log=log,
+            stop_event=stop_event,
+        )
+        if _stopped(stop_event):
+            return
+        _generate_local_pcb_outputs(run, log=log)
+        if _stopped(stop_event):
+            return
+        run.set_stage("complete")
+        log(
+            f"Run {run.run_id} complete in CAD+PCB-only mode "
+            "(AEDT model build and remote HFSS skipped)."
+        )
+        return
+
+    # Hard safety guard: never touch the remote queue or start AEDT for port_count != 2.
+    _assert_remote_hfss_allowed_for_run(run)
 
     # Combinations whose geometry is built but which could not be handed
     # over, because the queue was unreachable at the time.
@@ -302,6 +415,10 @@ def _run_stages(run: Run, queue: "queue_common.QueuePaths", log=logger.info, sto
         block. If it somehow hasn't (a very slow share), waiting for it
         beats deferring a handoff that would have gone through.
         """
+        # Hard guard before touching the remote queue: port_count != 2 and
+        # CAD+PCB-only runs must never reach queue_common.write_task_atomically.
+        model_builder._assert_remote_hfss_allowed(run, combo_id)
+
         if not queue_probe.wait():
             # Offline. The model is built and saved; resuming once the
             # share is back picks up exactly here.
@@ -475,6 +592,10 @@ DEFAULT_ANALYSIS_SETTINGS = {
     # runs (see workflow/companion.py). Which solution type the form or
     # command line picked only matters with this off.
     "run_both": True,
+    # Build only local CAD (SolidWorks STEP), Altium PCB, manufacturing
+    # previews, and layout preview -- skipping AEDT model building and remote
+    # HFSS queueing. Auto-enabled and enforced whenever port_count > 2.
+    "skip_hfss": False,
     "aedt_version": None,
     "student_version": True,
     "graphical": False,
@@ -540,18 +661,29 @@ def create_run(sweep_params, analysis_settings: dict, parameter_defaults=None) -
     # for the command line and the web form, which both come through here.
     parameter_defaults = pin_bare_board_pedestal(
         sweep_params, parameter_defaults, run_manager.equation_file_values())
-    # A solver that draws its own copper never starts Altium, whatever the form says.
-    if not registry.for_settings(analysis_settings).needs_altium:
+    port_counts = run_manager.parameter_values_for("port_count", sweep_params, parameter_defaults)
+    auto_cad_pcb_only = _has_multiport(port_counts)
+    cad_pcb_only = is_cad_pcb_only(analysis_settings) or auto_cad_pcb_only
+    if cad_pcb_only:
+        analysis_settings = {
+            **analysis_settings,
+            "skip_hfss": True,
+            "run_both": False,
+        }
+    elif not registry.for_settings(analysis_settings).needs_altium:
+        # A solver that draws its own copper never starts Altium, whatever the form says.
         analysis_settings = {**analysis_settings, "use_altium": False}
-    # A line-impedance check is its own question, not a half of a pair.
-    both = (analysis_settings.get("run_both")
+    # A line-impedance check is its own question, not a half of a pair;
+    # a CAD+PCB-only run is also a single run, never a pair.
+    both = (not cad_pcb_only
+            and analysis_settings.get("run_both")
             and registry.solution_type_of(analysis_settings) not in registry.standalone_types())
     types = [EIGENMODE, DRIVEN_MODAL] if both else [registry.solution_type_of(analysis_settings)]
-    port_counts = run_manager.parameter_values_for("port_count", sweep_params, parameter_defaults)
-    for solution_type in types:
-        complaint = registry.get(solution_type).validate(port_counts)
-        if complaint:
-            raise ValueError(complaint)
+    if not cad_pcb_only:
+        for solution_type in types:
+            complaint = registry.get(solution_type).validate(port_counts)
+            if complaint:
+                raise ValueError(complaint)
     # The whole run is refused here, before anything is made, when a combination cannot be
     # built: vents in every run (constraints.check_vents), and a pedestal recess the copper
     # cannot close (constraints.check_recess_copper). The recess check is gated on Altium, as
@@ -562,7 +694,26 @@ def create_run(sweep_params, analysis_settings: dict, parameter_defaults=None) -
         raise ValueError(reason)
     if both:
         return companion.create_pair(sweep_params, analysis_settings, parameter_defaults)[1]
-    return Run.create(sweep_params, analysis_settings, parameter_defaults)
+    run = Run.create(sweep_params, analysis_settings, parameter_defaults)
+    if cad_pcb_only:
+        if auto_cad_pcb_only:
+            multi = ", ".join(
+                f"{c:g}" for c in sorted({float(c) for c in port_counts if float(c) > 2.0})
+            )
+            note = (
+                f"CAD+PCB-only mode (no remote HFSS): automatically enabled because "
+                f"port_count = {multi} is greater than 2. Only local SolidWorks CAD, "
+                "Altium PCB, manufacturing files, and layout preview are generated."
+            )
+        else:
+            note = (
+                "CAD+PCB-only mode (no remote HFSS): AEDT model building and remote HFSS "
+                "queueing are skipped. Only local SolidWorks CAD, Altium PCB, "
+                "manufacturing files, and layout preview are generated."
+            )
+        run.config.setdefault("notes", []).append(note)
+        run.save_config()
+    return run
 
 
 def apply_setting_overrides(settings: dict, items) -> dict:
@@ -614,6 +765,7 @@ def build_analysis_settings(args: argparse.Namespace) -> dict:
         **registry.all_defaults(),
         **solver,
         "run_both": getattr(args, "run_both", False),
+        "skip_hfss": getattr(args, "skip_hfss", False),
         "fine_windows": getattr(args, "fine_windows", "auto"),
         "fine_windows_manual": getattr(args, "fine_windows_manual", ""),
         "adapt_at": getattr(args, "adapt_at", "f_stop"),
@@ -715,6 +867,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--no-pair", dest="run_both", action="store_false", default=True,
         help="Solve only --solution-type. By default every combination is solved twice, "
              "as an Eigenmode run and then a Driven Modal run on the same geometry.")
+    parser.add_argument(
+        "--skip-hfss", "--cad-pcb-only", dest="skip_hfss", action="store_true", default=False,
+        help="Run in CAD+PCB-only mode: generate local SolidWorks STEP, Altium PCB, "
+             "manufacturing previews, and layout preview without building an AEDT model "
+             "or queueing to remote HFSS. Automatically enabled whenever port_count > 2.")
     # Shared.
     # The five solver settings a preset sets (the two delta ones are below):
     # None means "not given", so the preset or the solver default fills them in.
@@ -780,7 +937,6 @@ def stop_on_interrupt(stop_event: threading.Event) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s", stream=sys.stdout)
     args = parse_args()
-    queue = resilient_io.queue_from_env("ANSYS_ANALYZE_QUEUE_PATH")
 
     if args.resume:
         run = Run.load(args.resume)
@@ -821,6 +977,11 @@ def main() -> None:
             ", ".join(f"{key}={solver.get(key)}" for key in solver_presets.SOLVER_KEYS),
         )
 
+    if is_cad_pcb_only(run.analysis_settings):
+        queue = None
+    else:
+        queue = resilient_io.queue_from_env("ANSYS_ANALYZE_QUEUE_PATH")
+
     stop_event = threading.Event()
     stop_on_interrupt(stop_event)
     # The web app stops a run it cannot reach in-process by writing the stop
@@ -829,13 +990,15 @@ def main() -> None:
     pipeline_child.clear_stop_request(run)
     threading.Thread(target=pipeline_child.watch_for_stop, args=(run, stop_event), daemon=True).start()
     # Likewise a pause or resume the web app asks for (see workflow/queue_hold.py).
-    threading.Thread(target=pipeline_child.watch_for_queue_requests,
-                     args=(run, queue, stop_event), daemon=True).start()
+    if queue is not None:
+        threading.Thread(target=pipeline_child.watch_for_queue_requests,
+                         args=(run, queue, stop_event), daemon=True).start()
     run_pipeline(run, queue, stop_event=stop_event)
-    try:
-        pipeline_child.apply_queue_request(run, queue)
-    except Exception:
-        logger.exception("Could not apply a pause or resume for run %s", run.run_id)
+    if queue is not None:
+        try:
+            pipeline_child.apply_queue_request(run, queue)
+        except Exception:
+            logger.exception("Could not apply a pause or resume for run %s", run.run_id)
 
 
 if __name__ == "__main__":

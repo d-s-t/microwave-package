@@ -2049,6 +2049,65 @@ def _remember_built_model(run, combo_id, project_path, object_names,
     return object_names
 
 
+def _resolve_combo_port_counts(run, combo_id: str) -> List[float]:
+    """Every `port_count` value known for `combo_id` across run state, config,
+    on-disk `dimensions.txt`, and (when none of those specify it) the shared
+    equations file. Used as a hard safety guard before remote HFSS queueing."""
+    found: List[float] = []
+    combo = (getattr(run, "state", None) or {}).get("combos", {}).get(combo_id) or {}
+    params = combo.get("params") or {}
+    config = getattr(run, "config", None) or {}
+    defaults = config.get("parameter_defaults") or {}
+
+    if "port_count" in params and params["port_count"] is not None:
+        found.append(float(params["port_count"]))
+    elif "port_count" in defaults and defaults["port_count"] is not None:
+        found.append(float(defaults["port_count"]))
+
+    combo_dir = run.combo_dir(combo_id) if hasattr(run, "combo_dir") else None
+    if combo_dir:
+        dim_path = os.path.join(combo_dir, "dimensions.txt")
+        if os.path.isfile(dim_path):
+            try:
+                vals = eq.get_numeric_parameters(eq.read_file(dim_path))
+                if "port_count" in vals:
+                    found.append(float(vals["port_count"]))
+            except (OSError, ValueError):
+                pass
+
+    if not found:
+        try:
+            from .. import paths
+            vals = eq.get_numeric_parameters(eq.read_file(str(paths.DEFAULT_EQUATIONS_FILE)))
+            if "port_count" in vals:
+                found.append(float(vals["port_count"]))
+        except (OSError, ValueError):
+            pass
+
+    return found
+
+
+def _assert_remote_hfss_allowed(run, combo_id: str) -> None:
+    """Hard-block CAD+PCB-only runs and any `port_count != 2` combination from
+    ever reaching the remote HFSS queue."""
+    config = getattr(run, "config", None) or {}
+    analysis_settings = config.get("analysis_settings") or {}
+    if analysis_settings.get("skip_hfss") or analysis_settings.get("local_geometry_only"):
+        raise ValueError(
+            f"Refusing to queue {combo_id} to remote HFSS: run is in CAD+PCB-only mode "
+            "(skip_hfss is enabled)."
+        )
+    port_counts = _resolve_combo_port_counts(run, combo_id)
+    bad = sorted({c for c in port_counts if c != 2.0})
+    if bad:
+        formatted = ", ".join(f"{c:g}" for c in bad)
+        raise ValueError(
+            f"Refusing to queue {combo_id} to remote HFSS: port_count = {formatted} is not "
+            "supported on remote HFSS (only port_count = 2 may be queued). Use CAD+PCB-only "
+            "mode (skip_hfss=True) for multi-port designs."
+        )
+
+
 def queue_model(
     combo_id: str,
     step_paths: Dict[str, str],
@@ -2071,6 +2130,8 @@ def queue_model(
     if run.state["combos"][combo_id].get("task_id"):
         log(f"{combo_id} is already queued -- skipping.")
         return
+
+    _assert_remote_hfss_allowed(run, combo_id)
 
     run.update_combo(combo_id, handoff_status="running")
     combo_dir = run.combo_dir(combo_id)

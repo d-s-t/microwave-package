@@ -291,13 +291,14 @@ class _SolidWorksStage:
     """
 
     def __init__(self, run, original_content, parameter_defaults,
-                 equations_path, part_paths, log) -> None:
+                 equations_path, part_paths, log, *, skip_hfss: bool = False) -> None:
         self._run = run
         self._original = original_content
         self._defaults = parameter_defaults or {}
         self._equations_path = equations_path
         self._part_paths = part_paths
         self._log = log
+        self._skip_hfss = bool(skip_hfss)
         self._session: Optional[step_generation.Session] = None
         self._needed = False
 
@@ -305,7 +306,7 @@ class _SolidWorksStage:
         run = self._run
         combo = run.state["combos"][combo_id]
         if combo.get("step_status") == "done":
-            if combo.get("step_paths") or not _needs_new_step_files(run, combo_id):
+            if combo.get("step_paths") or self._skip_hfss or not _needs_new_step_files(run, combo_id):
                 return True
             # Exported before box and lid_inside became separate files:
             # one assembly STEP, which the model builder can no longer use.
@@ -362,6 +363,10 @@ class _AedtStage:
     def build(self, combo_id: str) -> bool:
         run = self._run
         combo = run.state["combos"][combo_id]
+        if self._settings.get("skip_hfss") or self._settings.get("local_geometry_only"):
+            raise ValueError(
+                f"AEDT stage must not run for {combo_id}: CAD+PCB-only mode (skip_hfss) is enabled."
+            )
         if combo.get("task_id"):
             self._log(f"{combo_id} was already handed over (task {combo['task_id']}).")
             return True
@@ -370,6 +375,13 @@ class _AedtStage:
 
         settings = self._settings
         dimensions = eq.read_file(os.path.join(run.combo_dir(combo_id), "dimensions.txt"))
+        dim_values = eq.get_numeric_parameters(dimensions)
+        if "port_count" in dim_values and float(dim_values["port_count"]) != 2.0:
+            raise ValueError(
+                f"Refusing to build/queue AEDT model for {combo_id}: port_count = "
+                f"{dim_values['port_count']:g} is not supported on remote HFSS "
+                "(only port_count = 2 is allowed)."
+            )
         # The model must be the one this run asked for, checked against what
         # the run pinned and swept as stored on disk. An unpinned bare-board
         # switch counts as off, which is what an unticked form always meant.
@@ -404,13 +416,17 @@ def run_local_stages(
     equations_path: str,
     part_paths: Dict[str, str],
     analysis_settings: dict,
-    handoff: Callable[[str, Dict[str, str]], None],
+    handoff: Optional[Callable[[str, Dict[str, str]], None]] = None,
     parameter_defaults: Optional[Dict[str, float]] = None,
     log: Callable[[str], None] = logger.info,
     stop_event=None,
 ) -> None:
     """Draw, build and model every combination of `run`, three programs
     at a time, handing each finished model over as it lands.
+
+    When `skip_hfss` (or `local_geometry_only`) is enabled in
+    `analysis_settings`, runs only the local CAD (SolidWorks) and PCB
+    (Altium) stages and skips AEDT model building and remote handoff.
 
     Resumable at the granularity of one program and one combination:
     each stage skips what it has already done, so a run picked back up
@@ -421,6 +437,13 @@ def run_local_stages(
     that is the run's error, and it is raised on the caller's thread
     rather than being swallowed on a worker's.
     """
+    skip_hfss = bool(
+        (analysis_settings or {}).get("skip_hfss")
+        or (analysis_settings or {}).get("local_geometry_only")
+    )
+    if not skip_hfss and handoff is None:
+        raise ValueError("handoff callable is required when skip_hfss is False.")
+
     combos = run.state["combos"]
     for combo_id, combo in combos.items():
         if not combo.get("skip_reason"):
@@ -446,7 +469,8 @@ def run_local_stages(
     # step_generation.baseline_for_a_run_without_solidworks). That is how a
     # committed change to default.txt reaches it, the Altium stage included.
     solver = registry.for_settings(analysis_settings)
-    if solver.needs_solid:
+    needs_solid = True if skip_hfss else solver.needs_solid
+    if needs_solid:
         original_content = step_generation.baseline_for_a_run_with_solidworks(
             equations_path, log=log)
     else:
@@ -465,10 +489,10 @@ def run_local_stages(
         log("Altium is off for this run -- building the SolidWorks-only geometry, "
             "with no copper.")
 
-    if solver.needs_solid:
+    if needs_solid:
         solidworks = _SolidWorksStage(
             run, original_content, parameter_defaults, equations_path, part_paths,
-            _prefixed(log, "SolidWorks"),
+            _prefixed(log, "SolidWorks"), skip_hfss=skip_hfss,
         )
         upstream.append(_Lane(
             "SolidWorks", solidworks.build, close=solidworks.close,
@@ -486,6 +510,35 @@ def run_local_stages(
             )
             if combos[combo_id].get("step_status") != "done":
                 run.update_combo(combo_id, step_status="done", step_paths={})
+
+    if skip_hfss:
+        lanes = list(upstream)
+        programs = [lane.program for lane in lanes]
+        if len(programs) > 1:
+            log(f"{len(buildable)} combination(s) to prepare in CAD+PCB-only mode "
+                f"(AEDT and remote HFSS skipped): {', '.join(programs[:-1])} and "
+                f"{programs[-1]} work at the same time.")
+        elif programs:
+            log(f"{len(buildable)} combination(s) to prepare in CAD+PCB-only mode "
+                f"(AEDT and remote HFSS skipped), in {programs[0]}.")
+        for lane in lanes:
+            lane.start()
+        try:
+            for combo_id in buildable:
+                for lane in upstream:
+                    lane.submit(combo_id)
+            for lane in upstream:
+                lane.seal()
+            for lane in upstream:
+                lane.thread.join()
+        finally:
+            for lane in lanes:
+                lane.seal()
+
+        for lane in lanes:
+            if lane.error is not None:
+                raise lane.error
+        return
 
     aedt = _AedtStage(run, analysis_settings, handoff, _prefixed(log, "AEDT"))
     aedt_lane = _Lane("AEDT", aedt.build, stop_event=stop_event, abort=abort)

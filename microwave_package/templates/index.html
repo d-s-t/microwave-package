@@ -475,6 +475,18 @@
     {% if vias_off_ticked %}checked{% endif %}> Vias off (no vias at all)</label>
   {% endif %}
 
+  <h4>CAD + PCB only (skip HFSS)</h4>
+  <p class="muted">Tick to build only local SolidWorks STEP files, Altium PCB layouts,
+    manufacturing/Gerber/fab-drawing previews, and layout previews &mdash; skipping AEDT model building
+    and remote HFSS simulation. Automatically enabled and enforced whenever <code>port_count &gt; 2</code>
+    (e.g. 6-port or 8-port designs), which are not supported on remote HFSS.</p>
+  <label><input type="checkbox" name="skip_hfss" id="skip-hfss" value="1"
+    {% if settings.get('skip_hfss') %}checked{% endif %}> CAD + PCB only (skip AEDT &amp; remote HFSS)</label>
+  <p class="note-box" id="multiport-hfss-note" hidden role="status">
+    <strong>Multi-port mode (<code>port_count &gt; 2</code>):</strong>
+    CAD + PCB only is automatically enabled. Remote HFSS and AEDT model building are disabled for multi-port runs.
+  </p>
+
   {% set materials = settings.materials or {} %}
   {% macro material_field(key, label, options) %}
     {% set current = materials.get(key) or options[0] %}
@@ -694,21 +706,86 @@
     var chosen = document.querySelector('input[name="solution_type"]:checked');
     if (!chosen) { return; }
     var bothBox = document.getElementById('run-both');
+    var skipBox = document.getElementById('skip-hfss');
+    var skipHfss = !!(skipBox && skipBox.checked);
     // A line-impedance check is its own question, not half of a pair.
     var line = {{ standalone_types|tojson }}.indexOf(chosen.value) >= 0;
-    if (bothBox) { bothBox.disabled = line; if (line) { bothBox.checked = false; } }
+    if (bothBox) {
+      bothBox.disabled = line || skipHfss;
+      if (line || skipHfss) { bothBox.checked = false; }
+    }
     var both = bothBox && bothBox.checked;
     panels.forEach(function (panel) {
-      panel.hidden = !both && panel.dataset.solutionType !== chosen.value;
+      panel.hidden = skipHfss || (!both && panel.dataset.solutionType !== chosen.value);
     });
     if (summary) {
-      summary.textContent = summary.textContent.replace(/\(([^,]+)/, '(' + chosen.value);
+      if (skipHfss) {
+        summary.textContent = '(CAD+PCB only, HFSS skipped)';
+      } else {
+        summary.textContent = '(' + chosen.value + ', ' +
+          ({{ 'true' if settings.student_version else 'false' }} ? 'student' : 'commercial') + ' version)';
+      }
     }
   }
 
-  document.querySelectorAll('input[name="solution_type"], #run-both').forEach(function (radio) {
-    radio.addEventListener('change', sync);
+  document.querySelectorAll('input[name="solution_type"], #run-both, #skip-hfss').forEach(function (el) {
+    el.addEventListener('change', sync);
   });
+
+  // Auto-enable and lock CAD+PCB-only mode whenever port_count > 2.
+  (function () {
+    var portInput = document.getElementById('range_port_count');
+    var skipBox = document.getElementById('skip-hfss');
+    var note = document.getElementById('multiport-hfss-note');
+    if (!portInput || !skipBox) { return; }
+    var userChecked = skipBox.checked;
+
+    function parseNumbers(text) {
+      text = (text || '').trim();
+      if (!text) {
+        var ph = Number(portInput.placeholder);
+        return isNaN(ph) ? [] : [ph];
+      }
+      if (text.indexOf(':') !== -1) {
+        var parts = text.split(':').map(Number);
+        if (parts.length < 2 || parts.length > 3 || parts.some(isNaN)) { return []; }
+        var step = parts.length === 3 ? parts[2] : 1;
+        if (!step) { return [parts[0]]; }
+        var out = [];
+        for (var v = parts[0]; step > 0 ? v <= parts[1] + 1e-9 : v >= parts[1] - 1e-9; v += step) {
+          out.push(v);
+          if (out.length > 200) { break; }
+        }
+        return out;
+      }
+      return text.split(',').map(function (s) { return Number(s.trim()); }).filter(function (n) { return !isNaN(n); });
+    }
+
+    function syncMultiport() {
+      var vals = parseNumbers(portInput.value);
+      var multi = vals.some(function (v) { return v > 2; });
+      skipBox.dataset.autoLocked = multi ? '1' : '';
+      if (note) { note.hidden = !multi; }
+      if (multi) {
+        skipBox.checked = true;
+      } else {
+        skipBox.checked = userChecked;
+      }
+      sync();
+    }
+
+    skipBox.addEventListener('change', function () {
+      if (skipBox.dataset.autoLocked === '1') {
+        skipBox.checked = true;
+      } else {
+        userChecked = skipBox.checked;
+      }
+      sync();
+    });
+    portInput.addEventListener('input', syncMultiport);
+    portInput.addEventListener('change', syncMultiport);
+    syncMultiport();
+  })();
   sync();
 })();
 

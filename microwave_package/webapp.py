@@ -92,7 +92,95 @@ def _shown_run(run):
     return run
 
 
-def _stage_display(stage: Optional[str], failed: int = 0) -> dict:
+_HFSS_PHASE_KEYS = frozenset({"model", "upload", "analysis", "download", "results"})
+
+
+def _is_cad_pcb_only(run_or_settings) -> bool:
+    settings = (run_or_settings.analysis_settings
+                if hasattr(run_or_settings, "analysis_settings")
+                else (run_or_settings or {}))
+    return pipeline.is_cad_pcb_only(settings)
+
+
+def _phase_states(run_or_settings, combo: dict) -> dict:
+    settings = (run_or_settings.analysis_settings
+                if hasattr(run_or_settings, "analysis_settings")
+                else (run_or_settings or {}))
+    use_altium = settings.get("use_altium", True)
+    states = run_manager.phase_states(combo, use_altium)
+    if pipeline.is_cad_pcb_only(settings):
+        for key in _HFSS_PHASE_KEYS:
+            states[key] = "skipped"
+    return states
+
+
+def _progress_for(state: dict, analysis_settings: Optional[dict] = None) -> Dict[str, object]:
+    """Run progress, matching `run_manager.progress_of` for normal runs and
+    hiding/skipping the HFSS phases for CAD+PCB-only (`skip_hfss`) runs."""
+    if not pipeline.is_cad_pcb_only(analysis_settings):
+        return run_manager.progress_of(state, analysis_settings)
+
+    combos = state.get("combos", {})
+    use_altium = (analysis_settings or {}).get("use_altium", True)
+    counted = {key: {"done": 0, "running": 0, "waiting": 0, "failed": 0}
+               for key in run_manager.PHASE_KEYS}
+    done = failed = skipped = 0
+
+    for combo in combos.values():
+        states = _phase_states(analysis_settings, combo)
+        overall = run_manager.combo_state(states)
+        if overall == "skipped":
+            skipped += 1
+            continue
+        for key, value in states.items():
+            if value in counted[key]:
+                counted[key][value] += 1
+        if overall == "failed":
+            failed += 1
+        elif overall == "done":
+            done += 1
+
+    grand_total = len(combos)
+    total = grand_total - skipped
+    phases = [
+        {
+            "key": phase["key"], "label": phase["label"], "what": phase["what"],
+            "parallel": bool(phase.get("parallel")), "total": total,
+            **counted[phase["key"]],
+            "pending": total - sum(counted[phase["key"]].values()),
+        }
+        for phase in run_manager.PHASES
+        if phase["key"] not in _HFSS_PHASE_KEYS and (use_altium or phase["key"] != "layout")
+    ]
+    return {
+        "total": total,
+        "done": done,
+        "failed": failed,
+        "skipped": skipped,
+        "pending": total - done - failed,
+        "grand_total": grand_total,
+        "phases": phases,
+    }
+
+
+def _is_complete(run) -> bool:
+    if not _is_cad_pcb_only(run):
+        return run.is_complete
+    combos = run.state.get("combos", {})
+    return bool(combos) and all(
+        run_manager.combo_state(_phase_states(run, combo)) in ("done", "skipped")
+        for combo in combos.values()
+    )
+
+
+def _stage_display(stage: Optional[str], failed: int = 0, *, cad_pcb_only: bool = False) -> dict:
+    if cad_pcb_only:
+        if stage == "complete":
+            if failed:
+                return {"label": f"Complete · CAD+PCB only · {failed} failed", "kind": "busy"}
+            return {"label": "Complete · CAD+PCB only", "kind": "ok"}
+        if stage == "generating_and_queuing":
+            return {"label": "Building CAD & PCB", "kind": "busy"}
     label, kind = _STAGE_DISPLAY.get(
         stage, ((stage or "unknown").replace("_", " ").capitalize(), "muted")
     )
@@ -136,7 +224,7 @@ def _going(run_id: str, stage: Optional[str], elsewhere=_LOOK_UP) -> bool:
 
 
 def _run_stage_display(stage: Optional[str], failed: int, going: bool,
-                       shown: Optional[str] = None) -> dict:
+                       shown: Optional[str] = None, *, cad_pcb_only: bool = False) -> dict:
     """A run's stage pill. A live stage that nothing drives reads "Stalled", with
     the stage it was in; every other stage reads as `_stage_display` says.
 
@@ -148,7 +236,7 @@ def _run_stage_display(stage: Optional[str], failed: int, going: bool,
         shown = stage
     if stage in run_manager.ACTIVE_STAGES and not going:
         return {"label": f"Stalled (was {_STALLED_WORDS[shown]})", "kind": "muted"}
-    return _stage_display(shown, failed)
+    return _stage_display(shown, failed, cad_pcb_only=cad_pcb_only)
 
 
 def _parse_dt(value):
@@ -618,11 +706,25 @@ def _runs_for_display(runs: list) -> list:
         going = _going(r["run_id"], stage)
         stalled = stage in run_manager.ACTIVE_STAGES and not going
         run_dir = Run(r["run_id"]).run_dir
+        cad_pcb_only = False
+        progress_override = None
+        config_path = os.path.join(run_dir, "run_config.json")
+        if os.path.isfile(config_path):
+            try:
+                cfg = Run._read_json(config_path)
+                asettings = cfg.get("analysis_settings") or {}
+                if pipeline.is_cad_pcb_only(asettings):
+                    cad_pcb_only = True
+                    progress_override = _progress_for(Run.load(r["run_id"]).state, asettings)
+            except (OSError, ValueError):
+                pass
+        row_data = {**r, **(progress_override or {})}
         # The run's own combinations: a refined solve has a row of its own (see _part_view).
-        solver = solver_status.run_status(run_dir, may_write=not going)["verdict"]
+        solver = ("unknown" if cad_pcb_only
+                  else solver_status.run_status(run_dir, may_write=not going)["verdict"])
         facets = run_facets.run_facets(
             r.get("facet_inputs") or {}, run_dir,
-            stage="stalled" if stalled else stage, failed=r.get("failed", 0),
+            stage="stalled" if stalled else stage, failed=row_data.get("failed", 0),
             unconverged=solver == "failed")
         facets["search"] = " ".join(
             part for part in dict.fromkeys([name, r["label"], r["run_id"], date_text]) if part).lower()
@@ -635,7 +737,8 @@ def _runs_for_display(runs: list) -> list:
         view.append({
             # the inputs the facets were made from, and the raw parts, stay here:
             # /runs.json carries the parts as _part_view shapes them
-            **{k: v for k, v in r.items() if k not in ("facet_inputs", "parts")},
+            **{k: v for k, v in row_data.items() if k not in ("facet_inputs", "parts")},
+            "cad_pcb_only": cad_pcb_only,
             "open_parts": open_parts,
             "refined_done": sum(1 for part_view in part_views
                                 if part_view["kind"] == "refinement" and part_view["complete"]),
@@ -653,8 +756,9 @@ def _runs_for_display(runs: list) -> list:
             "started_at": started.strftime("%Y-%m-%dT%H:%M:%S") if started else "",
             "date_text": date_text,
             "started_ago": _fmt_ago(started),
-            "stage_display": _run_stage_display(stage, r.get("failed", 0), going,
-                                                shown=r.get("stage_shown")),
+            "stage_display": _run_stage_display(stage, row_data.get("failed", 0), going,
+                                                shown=r.get("stage_shown"),
+                                                cad_pcb_only=cad_pcb_only),
             "swept_text": ", ".join(f'{s["label"]} ×{s["n"]}' for s in r["swept"]),
             "has_results": os.path.isfile(
                 os.path.join(Run(r["run_id"]).plots_dir, plotting.RESULTS_FILENAME)),
@@ -889,6 +993,7 @@ def new_run():
     solve_settings = _solve_settings_from_form(request.form)
     settings = {
         **solve_settings,
+        "skip_hfss": "skip_hfss" in request.form,
         "aedt_version": request.form.get("aedt_version") or None,
         "student_version": "student_version" in request.form,
         "graphical": "graphical" in request.form,
@@ -1024,6 +1129,15 @@ def _apply_queue_action_here(run, action: str):
 
 def _queue_view(run) -> dict:
     """What the run page says about its queued tasks, for the run and its parts."""
+    if _is_cad_pcb_only(run):
+        return {
+            "queue_paused": False,
+            "held_total": 0,
+            "held_ids": [],
+            "held_hidden": 0,
+            "can_pause": False,
+            "request_pending": False,
+        }
     runs = [run, *companion.parts_of(run)]
     held_ids = sorted(cid for cid, combo in run.state["combos"].items()
                       if combo.get("queue_status") == "held")
@@ -1086,7 +1200,7 @@ def _phase_csv(run, combo: dict) -> str:
     on every poll for every combination, and a sweep can have thousands.
     The page splits it and paints one segment per phase.
     """
-    states = run_manager.phase_states(combo, run.analysis_settings.get("use_altium", True))
+    states = _phase_states(run, combo)
     return ",".join(states[key] for key in run_manager.PHASE_KEYS)
 
 
@@ -1119,7 +1233,10 @@ def _aedt_rows(settings: dict) -> list:
     student licence, whether the window is shown, and the solver preset (see
     solver_presets). A run that did not record one says so."""
     recorded = compare.NOT_RECORDED
-    return [
+    rows = []
+    if pipeline.is_cad_pcb_only(settings):
+        rows.append(compare.SettingRow("Solve", "Execution mode", ["CAD+PCB only (no AEDT / remote HFSS)"]))
+    rows.extend([
         compare.SettingRow("Solve", "Student version", [
             _yes_no(settings["student_version"]) if "student_version" in settings else recorded]),
         compare.SettingRow("Solve", "Graphical (AEDT window)", [
@@ -1129,7 +1246,8 @@ def _aedt_rows(settings: dict) -> list:
         compare.SettingRow("Solve", "Settings changed from the preset", [
             (", ".join(settings["solver_overrides"]) or "none")
             if "solver_overrides" in settings else recorded]),
-    ]
+    ])
+    return rows
 
 
 def _settings_sections(run) -> dict:
@@ -1226,7 +1344,9 @@ def run_status(run_id):
     )
 
     stage = run.state.get("stage")
-    progress = shown.progress
+    cad_pcb_only = _is_cad_pcb_only(run)
+    progress = _progress_for(shown.state, shown.analysis_settings)
+    run_is_complete = _is_complete(run)
     started = _run_started(run)
     try:
         updated = _dt.datetime.fromtimestamp(os.path.getmtime(run.state_path))
@@ -1244,19 +1364,31 @@ def run_status(run_id):
         for row in compare.single_run_rows(run) if row.group == "Geometry source"
     ] + run_facets.geometry_rows(inputs, run.run_dir)
 
-    tdr_df = tdr.load_run_tdr(run)
+    tdr_df = pd.DataFrame() if cad_pcb_only else tdr.load_run_tdr(run)
     tdr_ready = not tdr_df.empty
     tdr_combos = tdr.available_combos(tdr_df) if tdr_ready else []
     tdr_ports = tdr.available_ports(tdr_df) if tdr_ready else []
-    tdr_can_generate, _ = tdr_queue.can_generate_tdr(run)
-    tdr_job = tdr_queue.QUEUE.get(run.run_id)
+    tdr_can_generate, _ = (False, None) if cad_pcb_only else tdr_queue.can_generate_tdr(run)
+    tdr_job = None if cad_pcb_only else tdr_queue.QUEUE.get(run.run_id)
+    title_chips = list(run_facets.title_chips(inputs, run.run_dir))
+    if cad_pcb_only:
+        title_chips.append("CAD+PCB only (no HFSS)")
+    layout_previews = [
+        {"combo_id": cid, "url": url_for("combo_layout_image", run_id=run.run_id, combo_id=cid)}
+        for cid, combo in shown.state.get("combos", {}).items()
+        if not combo.get("skip_reason")
+        and os.path.isfile(os.path.join(shown.combo_path(cid), "layout.png"))
+    ]
 
     return render_template(
         "run_status.html",
         run=run,
+        cad_pcb_only=cad_pcb_only,
+        run_is_complete=run_is_complete,
+        layout_previews=layout_previews,
         compare_tags=saved_compares.tags_by_run().get(run.run_id, []),
         run_name=_run_name(run),
-        title_chips=run_facets.title_chips(inputs, run.run_dir),
+        title_chips=title_chips,
         settings=_settings_sections(run),
         solver=_solver_view(solver_status.run_status(run.run_dir, may_write=not going)),
         geometry=geometry,
@@ -1282,14 +1414,15 @@ def run_status(run_id):
         tdr_job=tdr_job,
         progress=progress,
         stage_display=_run_stage_display(stage, progress["failed"], going,
-                                         shown=run_manager.displayed_stage(stage, run.state.get("combos"))),
+                                         shown=run_manager.displayed_stage(stage, run.state.get("combos")),
+                                         cad_pcb_only=cad_pcb_only),
         started_text=_fmt_dt(started),
         updated_text=_fmt_ago(updated),
         duration_text=_fmt_dur(duration),
         meta=parameter_meta,
         has_common_dimensions=os.path.exists(os.path.join(run.run_dir, "common_dimensions.txt")),
         axis_options=options,
-        smith_options=_smith_options(df),
+        smith_options=[] if cad_pcb_only else _smith_options(df),
         default_x=axes["x"],
         default_y=axes["y"],
         default_color=axes["color"] or "",
@@ -1300,7 +1433,7 @@ def run_status(run_id):
         # A finished run's combination table is a record rather than
         # something to watch, so it starts folded away -- with hundreds of
         # rows it otherwise buries the results underneath it.
-        combos_open=not run.is_complete,
+        combos_open=not run_is_complete,
         queue=_queue_view(run),
     )
 
@@ -1360,7 +1493,7 @@ def _refine_panel(run) -> Optional[dict]:
     nothing to refine: it must be a driven run with some finished
     combinations. Also lists the refinements already made from it -- they
     belong to this run, so they are listed here, not in the run list."""
-    if registry.solution_type_of(run.analysis_settings) != "DrivenModal":
+    if _is_cad_pcb_only(run) or registry.solution_type_of(run.analysis_settings) != "DrivenModal":
         return None
     children = []
     for child in companion.refinements_of(run):
@@ -1388,7 +1521,7 @@ def _eigen_panel(run) -> Optional[dict]:
     """What the run page's "Eigenmodes of this model" section needs, or None for a run
     that is not a driven one. Lists the eigenmode parts made from it with their modes
     (frequency and Q, read from each part's own results); opens while one is going."""
-    if registry.solution_type_of(run.analysis_settings) != "DrivenModal":
+    if _is_cad_pcb_only(run) or registry.solution_type_of(run.analysis_settings) != "DrivenModal":
         return None
     settings = run.analysis_settings
     parts, opened = [], False
@@ -1423,7 +1556,7 @@ def _field_panel(run) -> Optional[dict]:
     parts already made from it, each with its pictures, or the worker's error for
     an export that did not come out. The section opens by itself while a part is
     going, or has finished in the last few days."""
-    if registry.solution_type_of(run.analysis_settings) != "DrivenModal":
+    if _is_cad_pcb_only(run) or registry.solution_type_of(run.analysis_settings) != "DrivenModal":
         return None
     now = _dt.datetime.now().timestamp()
     parts, opened = [], False
@@ -1468,6 +1601,11 @@ def refine_run(run_id):
     """Start a refinement: re-solve chosen combinations of this driven run
     over finer frequency ranges, as a new run linked to this one."""
     run = Run.load(run_id)
+    if _is_cad_pcb_only(run):
+        return redirect(url_for(
+            "run_status", run_id=run_id,
+            error="Remote HFSS refinement is disabled for CAD+PCB-only runs.",
+        ))
     try:
         child = companion.create_refinement(
             run, request.form.get("ranges", ""), request.form.getlist("combo"))
@@ -1482,6 +1620,11 @@ def field_images_run(run_id):
     """Start a field image part: solve chosen combinations of this driven run at
     one frequency, and draw their fields from what the worker exports."""
     run = Run.load(run_id)
+    if _is_cad_pcb_only(run):
+        return redirect(url_for(
+            "run_status", run_id=run_id,
+            error="Remote HFSS field images are disabled for CAD+PCB-only runs.",
+        ))
     try:
         child = companion.create_field_images(
             run, request.form.get("frequency", ""), request.form.getlist("combo"),
@@ -1497,6 +1640,11 @@ def eigenmodes_run(run_id):
     """Start an eigenmode part: the same model as this driven run, solved for its modes
     with the ports' load put back as terminations."""
     run = Run.load(run_id)
+    if _is_cad_pcb_only(run):
+        return redirect(url_for(
+            "run_status", run_id=run_id,
+            error="Remote HFSS eigenmode solves are disabled for CAD+PCB-only runs.",
+        ))
     try:
         child = companion.create_eigenmode_part(
             run, request.form.getlist("combo"), request.form.get("modes", companion.MAX_EIGEN_MODES),
@@ -1643,23 +1791,28 @@ def delete_run(run_id):
 
     # anything of this run's still sitting in the queue goes too, so
     # deleting a run really does leave nothing behind
-    # Lazily, so deleting a run still works with the share down: the
-    # per-task removals below already tolerate failing individually.
-    queue = resilient_io.queue_from_env("ANSYS_ANALYZE_QUEUE_PATH")
+    # Lazily, so deleting a run still works with the share down (or for a
+    # CAD+PCB-only run with no queue configured): the per-task removals below
+    # already tolerate failing individually.
+    try:
+        queue = resilient_io.queue_from_env("ANSYS_ANALYZE_QUEUE_PATH")
+    except EnvironmentError:
+        queue = None
     # Its eigenmode run and refinements are parts of it and go with it.
     for each in [*companion.parts_of(run), run]:
-        for combo in each.state.get("combos", {}).values():
-            task_id = combo.get("task_id")
-            if not task_id:
-                continue
+        if queue is not None:
+            for combo in each.state.get("combos", {}).values():
+                task_id = combo.get("task_id")
+                if not task_id:
+                    continue
+                try:
+                    _clear_queued_task(queue, task_id)
+                except OSError as exc:
+                    logger.warning("Could not clear queue files for task %s: %s", task_id, exc)
             try:
-                _clear_queued_task(queue, task_id)
+                queue_hold.remove_held(queue, each.run_id)
             except OSError as exc:
-                logger.warning("Could not clear queue files for task %s: %s", task_id, exc)
-        try:
-            queue_hold.remove_held(queue, each.run_id)
-        except OSError as exc:
-            logger.warning("Could not clear the held tasks of run %s: %s", each.run_id, exc)
+                logger.warning("Could not clear the held tasks of run %s: %s", each.run_id, exc)
         shutil.rmtree(each.run_dir, ignore_errors=True)
     logger.info("Deleted run %s", run_id)
     return redirect(url_for("index"))
@@ -1686,14 +1839,17 @@ def run_status_json(run_id):
         run = Run.load(run.parent_id)
         run_id = run.run_id
     shown = _shown_run(run)
-    prog = shown.progress
+    cad_pcb_only = _is_cad_pcb_only(run)
+    prog = _progress_for(shown.state, shown.analysis_settings)
     elsewhere = _driven_elsewhere(run_id)
     stage = run.state.get("stage")
     return jsonify({
         "run_id": run.run_id,
+        "cad_pcb_only": cad_pcb_only,
         "stage": stage,
         "stage_display": _run_stage_display(stage, prog["failed"], _going(run_id, stage, elsewhere),
-                                            shown=run_manager.displayed_stage(stage, run.state.get("combos"))),
+                                            shown=run_manager.displayed_stage(stage, run.state.get("combos")),
+                                            cad_pcb_only=cad_pcb_only),
         "progress": prog,
         "error": run.state.get("error"),
         "is_running": _is_running(run_id) or bool(elsewhere),
@@ -1701,8 +1857,8 @@ def run_status_json(run_id):
         "driven_elsewhere": elsewhere,
         # so the page can reload itself once, when the plot first appears
         "plot_ready": os.path.exists(os.path.join(run.plots_dir, plotting.PLOT_FILENAME)),
-        "tdr_ready": tdr.has_tdr(run),
-        "tdr_job": tdr_queue.QUEUE.get(run.run_id),
+        "tdr_ready": False if cad_pcb_only else tdr.has_tdr(run),
+        "tdr_job": None if cad_pcb_only else tdr_queue.QUEUE.get(run.run_id),
         "combos": {
             combo_id: _phase_csv(shown, combo)
             for combo_id, combo in shown.state["combos"].items()
@@ -2125,6 +2281,21 @@ def combo_manufacturing_file(run_id, combo_id, key):
                      download_name=manufacturing.download_name(run, combo_id, key))
 
 
+@app.route("/runs/<run_id>/combos/<combo_id>/layout.png")
+def combo_layout_image(run_id, combo_id):
+    """The top-view PCB layout preview PNG rendered for a combination, if present."""
+    try:
+        run = Run.load(run_id)
+    except (OSError, ValueError):
+        return Response("run not found", status=404)
+    if combo_id not in run.state.get("combos", {}):
+        return Response("unknown combination", status=404)
+    folder = run.combo_path(combo_id)
+    if not os.path.isfile(os.path.join(folder, "layout.png")):
+        return Response("no layout preview for this combination", status=404)
+    return send_from_directory(folder, "layout.png", mimetype="image/png")
+
+
 @app.route("/runs/<run_id>/combos/<combo_id>/details.json")
 def combo_details(run_id, combo_id):
     """Everything the run page's combination window shows.
@@ -2164,7 +2335,8 @@ def combo_details(run_id, combo_id):
                             "values": values})
 
     has_project = _combo_project_file(run, combo_id) is not None
-    states = run_manager.phase_states(combo, run.analysis_settings.get("use_altium", True))
+    has_layout = os.path.isfile(os.path.join(run.combo_path(combo_id), "layout.png"))
+    states = _phase_states(run, combo)
     return jsonify({
         "combo_id": combo_id,
         "swept": described(combo.get("params", {})),
@@ -2185,6 +2357,8 @@ def combo_details(run_id, combo_id):
         "actions": {
             "parts_url": (url_for("combo_parts", run_id=run_id, combo_id=combo_id)
                           if _step_viewer_available() and combo.get("step_status") == "done" else None),
+            "layout_url": (url_for("combo_layout_image", run_id=run_id, combo_id=combo_id)
+                           if has_layout else None),
             "aedt_url": (url_for("open_combo_in_aedt", run_id=run_id, combo_id=combo_id)
                          if has_project else None),
             "start_url": url_for("index", from_run=run_id, combo=combo_id),
@@ -2230,6 +2404,12 @@ def generate_tdr(run_id):
         if _wants_json():
             return jsonify(ok=False, error="run not found"), 404
         return redirect(url_for("index", error=f"Run {run_id} was not found."))
+
+    if _is_cad_pcb_only(run):
+        msg = "TDR extraction is disabled for CAD+PCB-only runs (no HFSS solve)."
+        if _wants_json():
+            return jsonify(ok=False, error=msg), 409
+        return redirect(url_for("run_status", run_id=run_id, error=msg))
 
     if _is_running(run_id) or _driven_elsewhere(run_id):
         msg = "This run is currently running a pipeline build; try again once it finishes."
