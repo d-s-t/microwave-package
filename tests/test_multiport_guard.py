@@ -369,6 +369,38 @@ class TestPipelineExecutionAndGuards(_RunsRootCase):
             build_model.assert_not_called()
             handoff.assert_not_called()
 
+    def test_pipeline_child_runs_cad_pcb_only_without_queue_env(self):
+        """Web-launched CAD+PCB-only runs must succeed in pipeline_child.main
+        even when ANSYS_ANALYZE_QUEUE_PATH is unset."""
+        from microwave_package import pipeline_child
+
+        run = pipeline.create_run(
+            [SweepParameter(name="pedestal_depth", values=[0.0])],
+            _settings(solution_type=EIGENMODE, run_both=True),
+            {"port_count": 6.0},
+        )
+        saved_env = os.environ.pop("ANSYS_ANALYZE_QUEUE_PATH", None)
+        try:
+            seen_queues = []
+
+            def fake_run_pipeline(loaded_run, queue, log=None, stop_event=None):
+                seen_queues.append(queue)
+                loaded_run.set_stage("complete")
+
+            with mock.patch.object(pipeline, "run_pipeline", side_effect=fake_run_pipeline), \
+                    mock.patch.object(pipeline_child, "watch_for_queue_requests") as watch_q, \
+                    mock.patch.object(pipeline_child, "apply_queue_request") as apply_q:
+                rc = pipeline_child.main(run.run_id)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_queues, [None])
+            watch_q.assert_not_called()
+            apply_q.assert_not_called()
+            self.assertEqual(Run.load(run.run_id).state["stage"], "complete")
+        finally:
+            if saved_env is not None:
+                os.environ["ANSYS_ANALYZE_QUEUE_PATH"] = saved_env
+
 
 class TestWebappCadPcbOnlyAndMultiport(_RunsRootCase):
     def setUp(self):
