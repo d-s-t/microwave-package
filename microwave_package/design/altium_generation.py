@@ -46,14 +46,16 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import psutil
 
@@ -682,7 +684,944 @@ def build_params(
                 out[f"chip_taper_g{i}"] = gap
     out["target_z0"] = target_z0
     out.update(cavity.as_parameters(cavity.plan(values)))
+    if _get_port_count(values) > 2:
+        out["port_pitch"] = _get_port_pitch(values)
     return out
+
+
+# --- multi-port layout sidecar (`ports.txt`) --------------------------
+#
+# For `port_count == 2` the DelphiScript builds the classic 2-half-plane
+# board untouched. For 4-sided multi-port boards (`port_count` in (6, 8)),
+# Python computes the exact per-port launches, straight + 45 deg mitered
+# CPW traces, hole-free single-contour top ground polygons, chip launch
+# stubs, and via-fence / stitching candidates from `design.smp.port_layout`
+# and hands them to `GenerateFromParams.pas` in a flat pipe-delimited
+# `ports.txt` file beside `bonds.txt`. That keeps DelphiScript free of
+# fragile 2D polygon/fanout math and guarantees every top-ground region
+# has a single exterior contour (lossless through `ExportCopper.pas`'s
+# `GetMainContour`).
+
+SUPPORTED_PORT_COUNTS = (2, 6, 8)
+DEFAULT_PORT_PITCH = 8.0
+VOID_STEPS = 32
+CHIP_STUB_LENGTH = 0.8
+_GAP_TOLERANCE = 0.001
+_SCREW_BLOCK_MARGIN = 0.5
+
+
+@dataclass(frozen=True)
+class _FallbackPortSpec:
+    """Matches `design.smp.PortSpec` when running standalone before merge."""
+    port_id: int
+    designator: str
+    side: str
+    x: float
+    y: float
+    angle_deg: float
+    inboard_dir: Tuple[float, float]
+    launch_x: float
+    launch_y: float
+    inner_x: float
+    inner_y: float
+    finger_x: float
+    finger_y: float
+    chip_pad_x: float
+    chip_pad_y: float
+    chip_edge_x: float
+    chip_edge_y: float
+    fanout_waypoints: Tuple[Tuple[float, float], ...]
+
+
+def _get_port_count(values: Dict[str, float]) -> int:
+    from . import smp
+
+    if hasattr(smp, "port_count_of"):
+        return int(smp.port_count_of(values))
+    return int(round(values.get("port_count", 2)))
+
+
+def _get_port_pitch(values: Dict[str, float]) -> float:
+    from . import smp
+
+    if hasattr(smp, "port_pitch_of"):
+        return float(smp.port_pitch_of(values))
+    return float(values.get("port_pitch", DEFAULT_PORT_PITCH))
+
+
+def _fallback_port_layout(values: Dict[str, float]) -> List[_FallbackPortSpec]:
+    """4-sided port layout matching the `design.smp.port_layout` contract."""
+    from . import constraints, smp
+
+    port_count = int(round(values.get("port_count", 2)))
+    if port_count not in SUPPORTED_PORT_COUNTS:
+        raise ValueError(
+            f"unsupported port_count={port_count}; expected one of {SUPPORTED_PORT_COUNTS}"
+        )
+    pitch = float(values.get("port_pitch", DEFAULT_PORT_PITCH))
+    half_l = float(values.get("pcb_length", 50.0)) / 2.0
+    half_s = float(values.get("pcb_side", 25.0)) / 2.0
+    port_space = float(values.get("port_space", 6.0))
+    chip_l = float(values.get("chip_length", 6.3))
+    chip_s = float(values.get("chip_side", 6.3))
+    chip_half_l = chip_l / 2.0
+    chip_half_s = chip_s / 2.0
+    bonding_clr = float(values.get("bonding_clearence", 0.6))
+    cav_clr = float(values.get("cavity_clearance", 0.1))
+    launch_clr = constraints.launch_clearance(values)
+    bond_pad_l = float(values.get("bond_pad_length", 0.3))
+    no_chip = values.get("no_chip", 0.0) > 0.5
+    f_offset = constraints.finger_offset(bonding_clr, cav_clr)
+    taper_on = constraints.chip_taper_on(values)
+    sig_pad_l = constraints.chip_signal_pad_length(values)
+
+    if port_count == 2:
+        placements = [
+            ("-x", 0.0, False),
+            ("+x", 0.0, False),
+        ]
+    elif port_count == 6:
+        placements = [
+            ("-x", 0.0, False),
+            ("+x", 0.0, False),
+            ("-y", -pitch / 2.0, True),
+            ("-y", +pitch / 2.0, True),
+            ("+y", -pitch / 2.0, True),
+            ("+y", +pitch / 2.0, True),
+        ]
+    else:  # 8
+        placements = [
+            ("-x", -pitch / 2.0, True),
+            ("-x", +pitch / 2.0, True),
+            ("+x", -pitch / 2.0, True),
+            ("+x", +pitch / 2.0, True),
+            ("-y", -pitch / 2.0, True),
+            ("-y", +pitch / 2.0, True),
+            ("+y", -pitch / 2.0, True),
+            ("+y", +pitch / 2.0, True),
+        ]
+
+    side_meta = {
+        "-x": (90.0, (+1.0, 0.0), half_l, chip_half_l, chip_s),
+        "+x": (270.0, (-1.0, 0.0), half_l, chip_half_l, chip_s),
+        "-y": (180.0, (0.0, +1.0), half_s, chip_half_s, chip_l),
+        "+y": (0.0, (0.0, -1.0), half_s, chip_half_s, chip_l),
+    }
+
+    def to_xy(side: str, n: float, t: float) -> Tuple[float, float]:
+        if side == "-x":
+            return (-n, t)
+        if side == "+x":
+            return (n, t)
+        if side == "-y":
+            return (t, -n)
+        return (t, n)
+
+    ports: List[_FallbackPortSpec] = []
+    for idx, (side, t_launch, is_paired) in enumerate(placements, start=1):
+        angle_deg, inboard_dir, h_n, chip_half_n, chip_tang_span = side_meta[side]
+        n_origin = h_n - port_space + smp.OUTER_V
+        n_launch = n_origin - smp.SIGNAL_V
+        n_inner = n_origin - smp.INNER_V
+        n_finger = chip_half_n + f_offset
+        n_chip_edge = chip_half_n - constraints.CHIP_COPPER_INSET
+        n_chip_pad = (
+            n_chip_edge - sig_pad_l / 2.0 if taper_on else chip_half_n - bond_pad_l
+        )
+
+        if is_paired:
+            t_mag = min(pitch / 2.0, chip_tang_span / 4.0)
+            t_chip = -t_mag if t_launch < 0.0 else +t_mag
+        else:
+            t_chip = 0.0
+
+        if no_chip:
+            n_end = 0.0 if port_count == 2 else chip_half_n
+        else:
+            n_end = chip_half_n + cav_clr
+
+        n_hi = n_inner - launch_clr
+        n_lo = chip_half_n + bonding_clr
+        dt = abs(t_launch - t_chip)
+        available = n_hi - n_lo
+
+        if dt < 1e-9:
+            nt_pts = [(n_launch, t_launch), (n_end, t_chip)]
+        elif available >= dt - 1e-9:
+            n_mid = (n_hi + n_lo) / 2.0
+            nt_pts = [
+                (n_launch, t_launch),
+                (n_mid + dt / 2.0, t_launch),
+                (n_mid - dt / 2.0, t_chip),
+                (n_end, t_chip),
+            ]
+        elif available > 1e-9:
+            m = available / 2.0
+            n_mid = (n_hi + n_lo) / 2.0
+            step_sign = 1.0 if t_chip > t_launch else -1.0
+            nt_pts = [
+                (n_launch, t_launch),
+                (n_hi, t_launch),
+                (n_mid, t_launch + step_sign * m),
+                (n_mid, t_chip - step_sign * m),
+                (n_lo, t_chip),
+                (n_end, t_chip),
+            ]
+        else:
+            n_mid = (n_hi + n_lo) / 2.0
+            nt_pts = [
+                (n_launch, t_launch),
+                (n_mid, t_launch),
+                (n_mid, t_chip),
+                (n_end, t_chip),
+            ]
+
+        ox, oy = to_xy(side, n_origin, t_launch)
+        lx, ly = to_xy(side, n_launch, t_launch)
+        ix_p, iy_p = to_xy(side, n_inner, t_launch)
+        fx, fy = to_xy(side, n_finger, t_chip)
+        cpx, cpy = to_xy(side, n_chip_pad, t_chip)
+        cex, cey = to_xy(side, n_chip_edge, t_chip)
+        waypoints = tuple(to_xy(side, n_val, t_val) for n_val, t_val in nt_pts)
+
+        ports.append(_FallbackPortSpec(
+            port_id=idx,
+            designator=f"J{idx}",
+            side=side,
+            x=ox,
+            y=oy,
+            angle_deg=angle_deg,
+            inboard_dir=inboard_dir,
+            launch_x=lx,
+            launch_y=ly,
+            inner_x=ix_p,
+            inner_y=iy_p,
+            finger_x=fx,
+            finger_y=fy,
+            chip_pad_x=cpx,
+            chip_pad_y=cpy,
+            chip_edge_x=cex,
+            chip_edge_y=cey,
+            fanout_waypoints=waypoints,
+        ))
+    return ports
+
+
+def _get_port_layout(values: Dict[str, float]) -> Sequence[Any]:
+    from . import smp
+
+    if hasattr(smp, "port_layout"):
+        return list(smp.port_layout(values))
+    return _fallback_port_layout(values)
+
+
+def _dedup_points(points: Sequence[Tuple[float, float]],
+                  closed: bool = True,
+                  tol: float = 1e-5) -> List[Tuple[float, float]]:
+    out: List[Tuple[float, float]] = []
+    for pt in points:
+        if not out or math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) > tol:
+            out.append((float(pt[0]), float(pt[1])))
+    if closed:
+        while len(out) > 2 and math.hypot(out[0][0] - out[-1][0], out[0][1] - out[-1][1]) <= tol:
+            out.pop()
+    return out
+
+
+def _signed_area(points: Sequence[Tuple[float, float]]) -> float:
+    n = len(points)
+    if n < 3:
+        return 0.0
+    area = 0.0
+    for i in range(n):
+        x1, y1 = points[i]
+        x2, y2 = points[(i + 1) % n]
+        area += x1 * y2 - x2 * y1
+    return 0.5 * area
+
+
+def _offset_polyline(
+    waypoints: Sequence[Tuple[float, float]],
+    offset: float,
+    side_sign: float,
+) -> List[Tuple[float, float]]:
+    """Exact mitered parallel offset of a polyline.
+
+    `side_sign > 0` offsets to the RIGHT of the directed polyline (`(dy, -dx)`);
+    `side_sign < 0` offsets to the LEFT (`(-dy, dx)`).
+    """
+    pts = _dedup_points(waypoints, closed=False, tol=1e-9)
+    if len(pts) < 2:
+        return list(pts)
+
+    normals: List[Tuple[float, float]] = []
+    for i in range(len(pts) - 1):
+        dx = pts[i + 1][0] - pts[i][0]
+        dy = pts[i + 1][1] - pts[i][1]
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-12:
+            normals.append((0.0, 0.0))
+        elif side_sign > 0.0:
+            normals.append((dy / seg_len, -dx / seg_len))
+        else:
+            normals.append((-dy / seg_len, dx / seg_len))
+
+    out: List[Tuple[float, float]] = [
+        (pts[0][0] + offset * normals[0][0], pts[0][1] + offset * normals[0][1])
+    ]
+    for i in range(1, len(pts) - 1):
+        u0 = normals[i - 1]
+        u1 = normals[i]
+        denom = 1.0 + u0[0] * u1[0] + u0[1] * u1[1]
+        if denom < 1e-6:
+            out.append((pts[i][0] + offset * u0[0], pts[i][1] + offset * u0[1]))
+            out.append((pts[i][0] + offset * u1[0], pts[i][1] + offset * u1[1]))
+        else:
+            mx = offset * (u0[0] + u1[0]) / denom
+            my = offset * (u0[1] + u1[1]) / denom
+            out.append((pts[i][0] + mx, pts[i][1] + my))
+    out.append((pts[-1][0] + offset * normals[-1][0], pts[-1][1] + offset * normals[-1][1]))
+    return out
+
+
+def _board_corner_points(
+    cx: float,
+    cy: float,
+    arrive_horizontal: bool,
+    half_l: float,
+    half_s: float,
+    pcb_r: float,
+    screw_u: float,
+    screw_v: float,
+    screw_block_s: float,
+) -> List[Tuple[float, float]]:
+    """Exact match for `AddPlaneCorner` / `AddCorner` in GenerateFromParams.pas."""
+    sx = 1.0 if cx > 0.0 else -1.0
+    sy = 1.0 if cy > 0.0 else -1.0
+    if screw_block_s > 0.0 and abs(abs(cx) - half_l) < 1e-4 and abs(abs(cy) - half_s) < 1e-4:
+        xn = sx * (abs(screw_u) - screw_block_s)
+        yn = sy * (abs(screw_v) - screw_block_s)
+        if arrive_horizontal:
+            return [(xn, cy), (xn, yn), (cx, yn)]
+        return [(cx, yn), (xn, yn), (xn, cy)]
+    if pcb_r > 0.0 and abs(abs(cx) - half_l) < 1e-4 and abs(abs(cy) - half_s) < 1e-4:
+        cu = cx - sx * pcb_r
+        cv = cy - sy * pcb_r
+        pts: List[Tuple[float, float]] = []
+        for k in range(9):
+            theta = (math.pi / 2.0) * (k if arrive_horizontal else (8 - k)) / 8.0
+            pts.append((cu + sx * pcb_r * math.sin(theta), cv + sy * pcb_r * math.cos(theta)))
+        return pts
+    return [(cx, cy)]
+
+
+def _perimeter_coord(port: Any, half_l: float, half_s: float) -> float:
+    """CCW perimeter coordinate from `(-half_l, -half_s)`."""
+    if port.side == "-y":
+        return port.x + half_l
+    if port.side == "+x":
+        return 2.0 * half_l + (port.y + half_s)
+    if port.side == "+y":
+        return 2.0 * half_l + 2.0 * half_s + (half_l - port.x)
+    return 4.0 * half_l + 2.0 * half_s + (half_s - port.y)
+
+
+def _port_board_point(port: Any, half_l: float, half_s: float) -> Tuple[float, float]:
+    if port.side == "-x":
+        return (-half_l, port.y)
+    if port.side == "+x":
+        return (half_l, port.y)
+    if port.side == "-y":
+        return (port.x, -half_s)
+    return (port.x, half_s)
+
+
+def _port_edge_chain(
+    port: Any,
+    side_sign: float,
+    half_l: float,
+    half_s: float,
+    gnd_inner: float,
+    void_r: float,
+    slot_half: float,
+    land_half: float,
+    pull_edge: float,
+    pull_reach: float,
+) -> List[Tuple[float, float]]:
+    """Boundary chain along one side of a port from the board edge to the inner end.
+
+    `side_sign = +1.0` follows the RIGHT side looking inboard (port A's side
+    facing the next port CCW); `side_sign = -1.0` follows the LEFT side (port B's
+    side facing the previous port CW).
+    """
+    ox, oy = float(port.x), float(port.y)
+    ix, iy = float(port.inboard_dir[0]), float(port.inboard_dir[1])
+    if side_sign > 0.0:
+        sx, sy = iy, -ix
+    else:
+        sx, sy = -iy, ix
+
+    def to_world(n_loc: float, t_loc: float) -> Tuple[float, float]:
+        return (ox + n_loc * ix + t_loc * sx, oy + n_loc * iy + t_loc * sy)
+
+    def to_local(wx: float, wy: float) -> Tuple[float, float]:
+        dx, dy = wx - ox, wy - oy
+        return (dx * ix + dy * iy, dx * sx + dy * sy)
+
+    chain: List[Tuple[float, float]] = [_port_board_point(port, half_l, half_s)]
+
+    # Anti-pad circular arc from back of void (theta = pi) to escape slot mouth.
+    x_slot = math.sqrt(max(0.0, void_r * void_r - slot_half * slot_half))
+    theta_slot = math.atan2(slot_half, x_slot)
+    for i in range(VOID_STEPS + 1):
+        theta = math.pi + (theta_slot - math.pi) * i / VOID_STEPS
+        chain.append(to_world(void_r * math.cos(theta), void_r * math.sin(theta)))
+
+    chain.append(to_world(land_half, slot_half))
+
+    has_pull = (
+        pull_edge > gnd_inner
+        and pull_edge < slot_half
+        and pull_reach > land_half
+    )
+    n_start = pull_reach if has_pull else land_half
+
+    # Compute exact mitered offset of the fanout polyline on this side.
+    raw_offset = _offset_polyline(port.fanout_waypoints, gnd_inner, side_sign)
+    local_offset = [to_local(px, py) for px, py in raw_offset]
+
+    # Join launch keep-out cleanly to the offset polyline without backtracking
+    # if an inside 45 deg miter pulls O_1 slightly outboard of n_start.
+    if len(local_offset) >= 2 and local_offset[1][0] < n_start - 1e-6 and len(local_offset) >= 3:
+        n1, t1 = local_offset[1]
+        n2, t2 = local_offset[2]
+        dn = n2 - n1
+        dt = t2 - t1
+        if abs(dn) > 1e-9:
+            t_at_start = t1 + dt * (n_start - n1) / dn
+            if has_pull:
+                if t_at_start <= pull_edge + 1e-9:
+                    chain.append(to_world(land_half, pull_edge))
+                    chain.append(to_world(pull_reach, pull_edge))
+                    chain.append(to_world(n_start, max(t_at_start, gnd_inner)))
+                elif abs(dt) > 1e-9:
+                    n_at_pull = n1 + dn * (pull_edge - t1) / dt
+                    if n_at_pull >= land_half - 1e-9:
+                        chain.append(to_world(land_half, pull_edge))
+                        chain.append(to_world(max(n_at_pull, land_half), pull_edge))
+                    else:
+                        t_at_land = t1 + dt * (land_half - n1) / dn
+                        chain.append(to_world(land_half, max(t_at_land, pull_edge)))
+                else:
+                    chain.append(to_world(land_half, pull_edge))
+                    chain.append(to_world(pull_reach, pull_edge))
+            else:
+                if t_at_start <= slot_half + 1e-9:
+                    chain.append(to_world(land_half, max(t_at_start, gnd_inner)))
+                elif abs(dt) > 1e-9:
+                    n_at_slot = n1 + dn * (slot_half - t1) / dt
+                    chain.append(to_world(max(n_at_slot, land_half), slot_half))
+            for px, py in raw_offset[2:]:
+                chain.append((px, py))
+            return _dedup_points(chain, closed=False)
+
+    if has_pull:
+        chain.append(to_world(land_half, pull_edge))
+        chain.append(to_world(pull_reach, pull_edge))
+        chain.append(to_world(pull_reach, gnd_inner))
+    else:
+        chain.append(to_world(land_half, gnd_inner))
+
+    for (n_val, _t_val), (px, py) in zip(local_offset[1:], raw_offset[1:]):
+        if n_val >= n_start - 1e-6:
+            chain.append((px, py))
+    return _dedup_points(chain, closed=False)
+
+
+def _point_to_segment_dist(
+    px: float, py: float, x1: float, y1: float, x2: float, y2: float,
+) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    seg_sq = dx * dx + dy * dy
+    if seg_sq < 1e-18:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / seg_sq))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _build_package_regions(
+    ports: Sequence[Any],
+    half_l: float,
+    half_s: float,
+    inner_half_l: float,
+    inner_half_s: float,
+    pcb_r: float,
+    screw_u: float,
+    screw_v: float,
+    screw_block_s: float,
+    gnd_inner: float,
+    void_r: float,
+    slot_half: float,
+    land_half: float,
+    pull_edge: float,
+    pull_reach: float,
+    no_chip: bool,
+) -> List[List[Tuple[float, float]]]:
+    """Decompose the 4-sided top ground plane into N hole-free CCW sectors."""
+    ordered = sorted(ports, key=lambda p: _perimeter_coord(p, half_l, half_s))
+    n_ports = len(ordered)
+    corner_between = {
+        ("-y", "+x"): (+half_l, -half_s, True, +inner_half_l, -inner_half_s),
+        ("+x", "+y"): (+half_l, +half_s, False, +inner_half_l, +inner_half_s),
+        ("+y", "-x"): (-half_l, +half_s, True, -inner_half_l, +inner_half_s),
+        ("-x", "-y"): (-half_l, -half_s, False, -inner_half_l, -inner_half_s),
+    }
+
+    regions: List[List[Tuple[float, float]]] = []
+    for i in range(n_ports):
+        port_a = ordered[i]
+        port_b = ordered[(i + 1) % n_ports]
+        chain_a = _port_edge_chain(
+            port_a, +1.0, half_l, half_s, gnd_inner, void_r, slot_half,
+            land_half, pull_edge, pull_reach,
+        )
+        chain_b = _port_edge_chain(
+            port_b, -1.0, half_l, half_s, gnd_inner, void_r, slot_half,
+            land_half, pull_edge, pull_reach,
+        )
+
+        poly: List[Tuple[float, float]] = [chain_a[0]]
+        if port_a.side != port_b.side:
+            cx, cy, arrive_h, icx, icy = corner_between[(port_a.side, port_b.side)]
+            poly.extend(_board_corner_points(
+                cx, cy, arrive_h, half_l, half_s, pcb_r, screw_u, screw_v, screw_block_s,
+            ))
+        poly.extend(chain_b)
+        if port_a.side != port_b.side:
+            _cx, _cy, _ah, icx, icy = corner_between[(port_a.side, port_b.side)]
+            poly.append((icx, icy))
+        poly.extend(reversed(chain_a[1:]))
+        poly = _dedup_points(poly, closed=True)
+        if _signed_area(poly) < 0.0:
+            poly.reverse()
+        regions.append(poly)
+
+    if no_chip and inner_half_l > gnd_inner + 0.05 and inner_half_s > gnd_inner + 0.05:
+        il = inner_half_l - gnd_inner
+        is_ = inner_half_s - gnd_inner
+        regions.append([(-il, -is_), (il, -is_), (il, is_), (-il, is_)])
+
+    return regions
+
+
+def _build_chip_copper(
+    ports: Sequence[Any],
+    chip_half_l: float,
+    chip_half_s: float,
+    chip_trace: float,
+    chip_gap: float,
+) -> Tuple[List[Tuple[float, float, float, float, float]], List[List[Tuple[float, float]]]]:
+    """4-sided die launch stubs and single-contour notched coplanar ground."""
+    from . import constraints
+
+    copper_l = chip_half_l - constraints.CHIP_COPPER_INSET
+    copper_s = chip_half_s - constraints.CHIP_COPPER_INSET
+    gnd_inner = chip_trace / 2.0 + chip_gap
+
+    # Cap stub length so perpendicular notches near corners never collide.
+    max_t_x = max((abs(p.chip_edge_y) for p in ports if p.side in ("-x", "+x")), default=0.0)
+    max_t_y = max((abs(p.chip_edge_x) for p in ports if p.side in ("-y", "+y")), default=0.0)
+    safe_stub_x = copper_l - (max_t_y + 2.0 * gnd_inner + 0.05) if max_t_y > 0 else copper_l * 0.4
+    safe_stub_y = copper_s - (max_t_x + 2.0 * gnd_inner + 0.05) if max_t_x > 0 else copper_s * 0.4
+    stub_len = min(CHIP_STUB_LENGTH, 0.35 * min(copper_l, copper_s), safe_stub_x, safe_stub_y)
+    stub_len = max(0.35, stub_len)
+    notch_depth = stub_len + gnd_inner
+
+    traces: List[Tuple[float, float, float, float, float]] = []
+    for p in ports:
+        ix, iy = float(p.inboard_dir[0]), float(p.inboard_dir[1])
+        x1, y1 = float(p.chip_edge_x), float(p.chip_edge_y)
+        x2, y2 = x1 + stub_len * ix, y1 + stub_len * iy
+        traces.append((x1, y1, x2, y2, chip_trace))
+
+    # Build one single hole-free CCW polygon around the die copper perimeter
+    # with rectangular CPW clearance notches bitten out at every launch stub.
+    poly: List[Tuple[float, float]] = []
+
+    # Bottom edge (-y): x from -copper_l to +copper_l
+    poly.append((-copper_l, -copper_s))
+    for p in sorted((p for p in ports if p.side == "-y"), key=lambda p: p.chip_edge_x):
+        tx = float(p.chip_edge_x)
+        poly.extend([
+            (tx - gnd_inner, -copper_s),
+            (tx - gnd_inner, -copper_s + notch_depth),
+            (tx + gnd_inner, -copper_s + notch_depth),
+            (tx + gnd_inner, -copper_s),
+        ])
+
+    # Right edge (+x): y from -copper_s to +copper_s
+    poly.append((copper_l, -copper_s))
+    for p in sorted((p for p in ports if p.side == "+x"), key=lambda p: p.chip_edge_y):
+        ty = float(p.chip_edge_y)
+        poly.extend([
+            (copper_l, ty - gnd_inner),
+            (copper_l - notch_depth, ty - gnd_inner),
+            (copper_l - notch_depth, ty + gnd_inner),
+            (copper_l, ty + gnd_inner),
+        ])
+
+    # Top edge (+y): x from +copper_l down to -copper_l
+    poly.append((copper_l, copper_s))
+    for p in sorted((p for p in ports if p.side == "+y"), key=lambda p: -p.chip_edge_x):
+        tx = float(p.chip_edge_x)
+        poly.extend([
+            (tx + gnd_inner, copper_s),
+            (tx + gnd_inner, copper_s - notch_depth),
+            (tx - gnd_inner, copper_s - notch_depth),
+            (tx - gnd_inner, copper_s),
+        ])
+
+    # Left edge (-x): y from +copper_s down to -copper_s
+    poly.append((-copper_l, copper_s))
+    for p in sorted((p for p in ports if p.side == "-x"), key=lambda p: -p.chip_edge_y):
+        ty = float(p.chip_edge_y)
+        poly.extend([
+            (-copper_l, ty + gnd_inner),
+            (-copper_l + notch_depth, ty + gnd_inner),
+            (-copper_l + notch_depth, ty - gnd_inner),
+            (-copper_l, ty - gnd_inner),
+        ])
+
+    poly = _dedup_points(poly, closed=True)
+    return traces, [poly]
+
+
+def _build_multiport_vias(
+    ports: Sequence[Any],
+    package_traces: Sequence[Tuple[float, float, float, float, float]],
+    params: Dict[str, float],
+) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
+    """Flanking via fences along all N CPW traces + symmetric 2D ground stitching."""
+    from . import constraints, smp
+
+    if params.get("vias_off", 0.0) > 0.5:
+        return [], []
+
+    via_dia = float(params.get("via_diameter", 0.3))
+    via_step = float(params.get("via_max_spacing", 0.8))
+    via_clear = float(params.get("via_gnd_clearance", 0.15))
+    via_min_gap = float(params.get("via_min_spacing", 0.2))
+    if via_step <= 0.0:
+        return [], []
+
+    half_l = float(params.get("pcb_length", 50.0)) / 2.0
+    half_s = float(params.get("pcb_side", 25.0)) / 2.0
+    pcb_r = float(params.get("pcb_corner_radius", 0.0))
+    trace = float(params.get("cpw_trace_width", 0.2))
+    gap = float(params.get("pcb_cpw_gap", 0.27))
+    corridor = trace / 2.0 + gap + via_clear
+    fence_offset = corridor + via_dia / 2.0
+
+    no_chip = params.get("no_chip", 0.0) > 0.5
+    cav_half_l = 0.0 if no_chip else float(params.get("cavity_length", params.get("chip_length", 6.3))) / 2.0
+    cav_half_s = 0.0 if no_chip else float(params.get("cavity_side", params.get("chip_side", 6.3))) / 2.0
+
+    screws_on = params.get("screws_on", 0.0) > 0.5
+    screw_inset = float(params.get("screw_inset", 3.5))
+    screw_u = half_l - screw_inset
+    screw_v = half_s - screw_inset
+    screw_keep_r = float(params.get("screw_keepout_diameter", 3.0)) / 2.0 if screws_on else 0.0
+
+    void_r = float(params.get("smp_void_r", smp.VOID_RADIUS))
+    land_half = float(params.get("smp_land_half", smp.GROUND_LAND_HALF))
+    slot_half = float(params.get("smp_slot_half", smp.SLOT_HALF_U))
+    launch_clr = float(params.get("launch_clearance", constraints.DEFAULT_LAUNCH_CLEARANCE))
+    sig_half_w = float(params.get("smp_sig_half_w", smp.SIGNAL_HALF_W))
+    sig_v = float(params.get("smp_sig_v", smp.SIGNAL_V))
+    sig_half_l = float(params.get("smp_sig_half_l", smp.SIGNAL_HALF_L))
+    pull_edge = sig_half_w + launch_clr if sig_half_w > 0.0 else 0.0
+    pull_reach = sig_v + sig_half_l + launch_clr if sig_half_w > 0.0 else 0.0
+
+    edge_pad = via_dia / 2.0 + via_min_gap - _GAP_TOLERANCE
+    trace_reach = corridor + via_dia / 2.0 - _GAP_TOLERANCE
+    void_reach = void_r + edge_pad
+    screw_reach = screw_keep_r + edge_pad
+    via_box = via_dia + via_min_gap - _GAP_TOLERANCE
+    cell_size = max(via_box, 1e-3)
+    buckets: Dict[Tuple[int, int], List[Tuple[float, float]]] = {}
+
+    def record_via(x: float, y: float) -> None:
+        key = (int(math.floor(x / cell_size)), int(math.floor(y / cell_size)))
+        buckets.setdefault(key, []).append((x, y))
+
+    def clear_of_edge(pos: float, half: float) -> bool:
+        return abs(pos) + edge_pad <= half
+
+    def site_ok(x: float, y: float) -> bool:
+        if not (clear_of_edge(x, half_l) and clear_of_edge(y, half_s)):
+            return False
+        if pcb_r > 0.0 and abs(x) > half_l - pcb_r and abs(y) > half_s - pcb_r:
+            reach = math.hypot(abs(x) - (half_l - pcb_r), abs(y) - (half_s - pcb_r))
+            if reach + edge_pad > pcb_r:
+                return False
+        if (cav_half_l > 0.0 or cav_half_s > 0.0):
+            if abs(x) < cav_half_l + edge_pad and abs(y) < cav_half_s + edge_pad:
+                return False
+        if screw_keep_r > 0.0:
+            if math.hypot(abs(x) - screw_u, abs(y) - screw_v) < screw_reach:
+                return False
+        for x1, y1, x2, y2, _w in package_traces:
+            if _point_to_segment_dist(x, y, x1, y1, x2, y2) < trace_reach:
+                return False
+        for p in ports:
+            dx, dy = x - p.x, y - p.y
+            if dx * dx + dy * dy < void_reach * void_reach:
+                return False
+            ix, iy = p.inboard_dir
+            n_loc = dx * ix + dy * iy
+            t_loc = abs(-dx * iy + dy * ix)
+            if n_loc >= 0.0:
+                if n_loc < land_half + edge_pad and t_loc < slot_half + edge_pad:
+                    return False
+                if pull_edge > 0.0 and n_loc < pull_reach + edge_pad and t_loc < pull_edge + edge_pad:
+                    return False
+        cx = int(math.floor(x / cell_size))
+        cy = int(math.floor(y / cell_size))
+        for dx_c in (-1, 0, 1):
+            for dy_c in (-1, 0, 1):
+                for px, py in buckets.get((cx + dx_c, cy + dy_c), ()):
+                    if abs(x - px) <= via_box and abs(y - py) <= via_box:
+                        return False
+        return True
+
+    # Pass 1: flanking via fences along both sides of every port's CPW polyline.
+    shield_vias: List[Tuple[float, float]] = []
+    for p in ports:
+        for side_sign in (+1.0, -1.0):
+            fence_line = _offset_polyline(p.fanout_waypoints, fence_offset, side_sign)
+            accum = 0.0
+            for i in range(len(fence_line) - 1):
+                x1, y1 = fence_line[i]
+                x2, y2 = fence_line[i + 1]
+                seg_len = math.hypot(x2 - x1, y2 - y1)
+                if seg_len < 1e-9:
+                    continue
+                ux, uy = (x2 - x1) / seg_len, (y2 - y1) / seg_len
+                s = 0.0 if accum == 0.0 else (via_step - accum)
+                while s <= seg_len + 1e-9:
+                    vx = x1 + ux * min(s, seg_len)
+                    vy = y1 + uy * min(s, seg_len)
+                    if site_ok(vx, vy):
+                        record_via(vx, vy)
+                        shield_vias.append((vx, vy))
+                    s += via_step
+                accum = (accum + seg_len) % via_step
+
+    # Pass 2: symmetric 2D staggered ground-plane stitching lattice.
+    stitch_vias: List[Tuple[float, float]] = []
+    k = 0
+    while True:
+        row_y = k * via_step
+        if not clear_of_edge(row_y, half_s):
+            break
+        row_shift = (via_step / 2.0) if (k % 2 == 1) else 0.0
+        col_x = row_shift
+        while clear_of_edge(col_x, half_l):
+            xs = (col_x,) if col_x == 0.0 else (col_x, -col_x)
+            ys = (row_y,) if row_y == 0.0 else (row_y, -row_y)
+            for vx in xs:
+                for vy in ys:
+                    if site_ok(vx, vy):
+                        record_via(vx, vy)
+                        stitch_vias.append((vx, vy))
+            col_x += via_step
+        k += 1
+
+    return shield_vias, stitch_vias
+
+
+def build_ports_plan(values: Dict[str, float], params: Dict[str, float]) -> Dict[str, Any]:
+    """Complete precomputed geometry for a 4-sided multi-port board."""
+    from . import constraints, smp
+
+    ports = list(_get_port_layout(values))
+    port_count = len(ports)
+    half_l = float(params.get("pcb_length", values.get("pcb_length", 50.0))) / 2.0
+    half_s = float(params.get("pcb_side", values.get("pcb_side", 25.0))) / 2.0
+    pcb_r = float(params.get("pcb_corner_radius", 0.0))
+    trace = float(params.get("cpw_trace_width", values.get("cpw_trace_width", 0.2)))
+    gap = float(params["pcb_cpw_gap"])
+    gnd_inner = trace / 2.0 + gap
+
+    no_chip = params.get("no_chip", values.get("no_chip", 0.0)) > 0.5
+    chip_half_l = float(params.get("chip_length", values.get("chip_length", 6.3))) / 2.0
+    chip_half_s = float(params.get("chip_side", values.get("chip_side", 6.3))) / 2.0
+    if no_chip:
+        inner_half_l, inner_half_s = chip_half_l, chip_half_s
+    else:
+        inner_half_l = float(params.get("cavity_length", chip_half_l * 2.0)) / 2.0
+        inner_half_s = float(params.get("cavity_side", chip_half_s * 2.0)) / 2.0
+
+    screws_on = params.get("screws_on", values.get("screws_on", 0.0)) > 0.5
+    screw_inset = float(params.get("screw_inset", values.get("screw_inset", 3.5)))
+    screw_u = half_l - screw_inset
+    screw_v = half_s - screw_inset
+    screw_keep_r = float(params.get("screw_keepout_diameter", 3.0)) / 2.0 if screws_on else 0.0
+    screw_block_s = screw_keep_r + _SCREW_BLOCK_MARGIN if screws_on else 0.0
+
+    void_r = float(params.get("smp_void_r", smp.VOID_RADIUS))
+    slot_half = float(params.get("smp_slot_half", smp.SLOT_HALF_U))
+    land_half = float(params.get("smp_land_half", smp.GROUND_LAND_HALF))
+    launch_clr = float(params.get("launch_clearance", constraints.DEFAULT_LAUNCH_CLEARANCE))
+    sig_half_w = float(params.get("smp_sig_half_w", smp.SIGNAL_HALF_W))
+    sig_v = float(params.get("smp_sig_v", smp.SIGNAL_V))
+    sig_half_l = float(params.get("smp_sig_half_l", smp.SIGNAL_HALF_L))
+    pull_edge = sig_half_w + launch_clr if sig_half_w > 0.0 else 0.0
+    pull_reach = sig_v + sig_half_l + launch_clr if sig_half_w > 0.0 else 0.0
+
+    package_traces: List[Tuple[float, float, float, float, float]] = []
+    for p in ports:
+        wps = p.fanout_waypoints
+        for i in range(len(wps) - 1):
+            x1, y1 = wps[i]
+            x2, y2 = wps[i + 1]
+            if math.hypot(x2 - x1, y2 - y1) > 1e-9:
+                package_traces.append((float(x1), float(y1), float(x2), float(y2), trace))
+
+    package_regions = _build_package_regions(
+        ports, half_l, half_s, inner_half_l, inner_half_s, pcb_r,
+        screw_u, screw_v, screw_block_s, gnd_inner, void_r, slot_half,
+        land_half, pull_edge, pull_reach, no_chip,
+    )
+
+    if no_chip:
+        chip_traces: List[Tuple[float, float, float, float, float]] = []
+        chip_regions: List[List[Tuple[float, float]]] = []
+    else:
+        chip_trace = float(params.get("chip_trace_width", trace))
+        chip_gap = float(params["chip_cpw_gap"])
+        chip_traces, chip_regions = _build_chip_copper(
+            ports, chip_half_l, chip_half_s, chip_trace, chip_gap,
+        )
+
+    shield_vias, stitch_vias = _build_multiport_vias(ports, package_traces, params)
+
+    return {
+        "port_count": port_count,
+        "ports": ports,
+        "package_traces": package_traces,
+        "package_regions": package_regions,
+        "chip_traces": chip_traces,
+        "chip_regions": chip_regions,
+        "shield_vias": shield_vias,
+        "stitch_vias": stitch_vias,
+    }
+
+
+def _fmt_mm(val: float) -> str:
+    return f"{val:.6f}"
+
+
+def format_ports_file(plan: Dict[str, Any]) -> str:
+    """Serialize a multi-port plan into the flat pipe-delimited `ports.txt` format."""
+    lines = [
+        "# multi-port PCB layout, millimetres, relative to board centre",
+        "# port|designator|side|origin_x|origin_y|rotation_deg|inboard_dx|inboard_dy|launch_x|launch_y",
+        "# trace|board|x1|y1|x2|y2|width",
+        "# region|board|x1,y1,x2,y2,...",
+        "# via|kind|x|y",
+    ]
+    for p in plan["ports"]:
+        lines.append(
+            f"port|{p.designator}|{p.side}|{_fmt_mm(p.x)}|{_fmt_mm(p.y)}|"
+            f"{_fmt_mm(p.angle_deg)}|{_fmt_mm(p.inboard_dir[0])}|{_fmt_mm(p.inboard_dir[1])}|"
+            f"{_fmt_mm(p.launch_x)}|{_fmt_mm(p.launch_y)}"
+        )
+    for x1, y1, x2, y2, w in plan["package_traces"]:
+        lines.append(
+            f"trace|package|{_fmt_mm(x1)}|{_fmt_mm(y1)}|{_fmt_mm(x2)}|{_fmt_mm(y2)}|{_fmt_mm(w)}"
+        )
+    for poly in plan["package_regions"]:
+        coords = ",".join(f"{_fmt_mm(x)},{_fmt_mm(y)}" for x, y in poly)
+        lines.append(f"region|package|{coords}")
+    for x1, y1, x2, y2, w in plan["chip_traces"]:
+        lines.append(
+            f"trace|chip|{_fmt_mm(x1)}|{_fmt_mm(y1)}|{_fmt_mm(x2)}|{_fmt_mm(y2)}|{_fmt_mm(w)}"
+        )
+    for poly in plan["chip_regions"]:
+        coords = ",".join(f"{_fmt_mm(x)},{_fmt_mm(y)}" for x, y in poly)
+        lines.append(f"region|chip|{coords}")
+    for vx, vy in plan["shield_vias"]:
+        lines.append(f"via|shield|{_fmt_mm(vx)}|{_fmt_mm(vy)}")
+    for vx, vy in plan["stitch_vias"]:
+        lines.append(f"via|stitch|{_fmt_mm(vx)}|{_fmt_mm(vy)}")
+    return "\n".join(lines) + "\n"
+
+
+def write_ports_file(path: str, plan: Dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(format_ports_file(plan))
+
+
+def read_ports_file(path: str) -> Dict[str, Any]:
+    """Parse a `ports.txt` sidecar written by `write_ports_file`."""
+    ports: List[Dict[str, Any]] = []
+    package_traces: List[Tuple[float, float, float, float, float]] = []
+    package_regions: List[List[Tuple[float, float]]] = []
+    chip_traces: List[Tuple[float, float, float, float, float]] = []
+    chip_regions: List[List[Tuple[float, float]]] = []
+    shield_vias: List[Tuple[float, float]] = []
+    stitch_vias: List[Tuple[float, float]] = []
+
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split("|")
+            kind = fields[0]
+            if kind == "port":
+                ports.append({
+                    "designator": fields[1],
+                    "side": fields[2],
+                    "x": float(fields[3]),
+                    "y": float(fields[4]),
+                    "angle_deg": float(fields[5]),
+                    "inboard_dir": (float(fields[6]), float(fields[7])),
+                    "launch_x": float(fields[8]),
+                    "launch_y": float(fields[9]),
+                })
+            elif kind == "trace":
+                rec = (float(fields[2]), float(fields[3]), float(fields[4]),
+                       float(fields[5]), float(fields[6]))
+                if fields[1] == "package":
+                    package_traces.append(rec)
+                elif fields[1] == "chip":
+                    chip_traces.append(rec)
+            elif kind == "region":
+                nums = [float(v) for v in fields[2].split(",") if v != ""]
+                poly = [(nums[i], nums[i + 1]) for i in range(0, len(nums), 2)]
+                if fields[1] == "package":
+                    package_regions.append(poly)
+                elif fields[1] == "chip":
+                    chip_regions.append(poly)
+            elif kind == "via":
+                pt = (float(fields[2]), float(fields[3]))
+                if fields[1] == "shield":
+                    shield_vias.append(pt)
+                elif fields[1] == "stitch":
+                    stitch_vias.append(pt)
+    return {
+        "port_count": len(ports),
+        "ports": ports,
+        "package_traces": package_traces,
+        "package_regions": package_regions,
+        "chip_traces": chip_traces,
+        "chip_regions": chip_regions,
+        "shield_vias": shield_vias,
+        "stitch_vias": stitch_vias,
+    }
 
 
 # --- measuring the connector footprint --------------------------------
@@ -827,6 +1766,14 @@ def generate_for_combo(
                                params.get("chip_pad_gap")),
         )
 
+        ports_file = paths.ALTIUM_OUT_DIR / "ports.txt"
+        if _get_port_count(values) > 2:
+            write_ports_file(str(ports_file), build_ports_plan(values, params))
+        else:
+            with contextlib.suppress(OSError):
+                if ports_file.is_file():
+                    ports_file.unlink()
+
         ok, report = run_script(
             str(paths.ALTIUM_GENERATOR), "GenerateFromParams",
             str(paths.ALTIUM_GENERATE_REPORT), log=log,
@@ -851,7 +1798,11 @@ def generate_for_combo(
 
         os.makedirs(combo_dir, exist_ok=True)
         _keep_board(combo_dir)
-        for name, path in (("copper.txt", source), ("bonds.txt", paths.ALTIUM_BONDS_FILE)):
+        for name, path in (
+            ("copper.txt", source),
+            ("bonds.txt", paths.ALTIUM_BONDS_FILE),
+            ("ports.txt", ports_file),
+        ):
             if not os.path.isfile(path):
                 continue
             with open(path, "r", encoding="utf-8") as src:
@@ -934,6 +1885,12 @@ def board_fingerprint(values: Dict[str, float],
         "footprint": [str(paths.ALTIUM_SMP_LIBRARY), smp.FOOTPRINT],
         "scripts": [_file_digest(paths.ALTIUM_GENERATOR), _file_digest(paths.ALTIUM_COPPER_EXPORTER)],
     }
+    if _get_port_count(values) > 2:
+        ports = _get_port_layout(values)
+        identity["ports"] = [
+            [p.designator, p.side, p.x, p.y, p.angle_deg, list(p.fanout_waypoints)]
+            for p in ports
+        ]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -962,7 +1919,7 @@ def copy_layout(source_dir: str, combo_dir: str) -> bool:
     board = os.path.join(source_dir, "package.PcbDoc")
     if os.path.isfile(board):
         shutil.copyfile(board, os.path.join(combo_dir, "package.PcbDoc"))
-    for name in ("copper.txt", "bonds.txt"):
+    for name in ("copper.txt", "bonds.txt", "ports.txt"):
         source = os.path.join(source_dir, name)
         if os.path.isfile(source):
             with open(source, "r", encoding="utf-8") as src:
@@ -994,9 +1951,12 @@ def _missing_features(report: Dict[str, str]) -> str:
     """
     problems = []
 
-    if report.get("package_ports") == "NO_LAUNCH_PLACED":
+    ports_report = report.get("package_ports")
+    if ports_report == "NO_LAUNCH_PLACED":
         why = report.get("smp_library") or report.get("smp_footprint") or "unknown"
         problems.append(f"no connector was placed ({why})")
+    elif ports_report in ("FAIL", "NO_PORTS_FILE", "0"):
+        problems.append(f"the connectors failed ({ports_report})")
 
     # A bare board (no_chip) deliberately has no die, opening or bonds:
     # the script reports those as "skipped", and only the board is held

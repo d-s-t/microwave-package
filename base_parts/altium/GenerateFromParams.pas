@@ -189,6 +189,13 @@ Var
     SmpIter : IPCB_LibraryIterator;
     SmpComp : IPCB_LibComponent;
 
+    { Multi-port layout (port_count > 2), loaded from ports.txt beside
+      bonds.txt. When MultiPortOn is False (the default 2-port board),
+      every routine executes its original 2-port code path untouched. }
+    MultiPortOn   : Boolean;
+    MultiPortChip : Boolean;
+    PortsData     : TStringList;
+
 Procedure Say(S : String);
 Begin
     Rpt.Add(S);
@@ -455,6 +462,94 @@ Begin
         Rgn.Layer := eTopLayer;
         Board.AddPCBObject(Rgn);
         Announce(Board, Rgn);
+    End;
+End;
+
+{ A single-contour copper polygon from a comma-separated coordinate list
+  (x1,y1,x2,y2,...), in millimetres relative to board centre. Used by
+  multi-port layouts (port_count > 2), where Python precomputes hole-free
+  top-ground sectors with all N anti-pad arcs, escape slots, pull-backs,
+  45-degree CPW gaps, cavity cutouts, rounded corners and screw notches. }
+Procedure AddPolygonRegion(Board : IPCB_Board; Coords : String; Lay : TLayer);
+Var
+    Rgn    : IPCB_Region;
+    C      : IPCB_Contour;
+    Rest   : String;
+    SX, SY : String;
+    P1, P2 : Integer;
+    Count  : Integer;
+Begin
+    Rgn := PCBServer.PCBObjectFactory(eRegionObject, eNoDimension, eCreate_Default);
+    C := PCBServer.PCBContourFactory;
+    Rest := Trim(Coords);
+    Count := 0;
+    While Rest <> '' Do
+    Begin
+        P1 := Pos(',', Rest);
+        If P1 = 0 Then
+            Rest := ''
+        Else
+        Begin
+            SX := Trim(Copy(Rest, 1, P1 - 1));
+            Rest := Copy(Rest, P1 + 1, Length(Rest));
+            P2 := Pos(',', Rest);
+            If P2 = 0 Then
+            Begin
+                SY := Trim(Rest);
+                Rest := '';
+            End
+            Else
+            Begin
+                SY := Trim(Copy(Rest, 1, P2 - 1));
+                Rest := Copy(Rest, P2 + 1, Length(Rest));
+            End;
+            If (SX <> '') And (SY <> '') Then
+            Begin
+                C.AddPoint(MMsToCoord(StrToFloat(SX)), MMsToCoord(StrToFloat(SY)));
+                Count := Count + 1;
+            End;
+        End;
+    End;
+    If Count >= 3 Then
+    Begin
+        Rgn.SetOutlineContour(C);
+        Rgn.Layer := Lay;
+        Board.AddPCBObject(Rgn);
+        Announce(Board, Rgn);
+    End;
+End;
+
+{ Draw the multi-port top copper (CPW traces and hole-free ground polygons)
+  for TargetBoard ('package' or 'chip') from PortsData. }
+Procedure BuildMultiPortCopper(Board : IPCB_Board; TargetBoard : String);
+Var
+    n    : Integer;
+    Line : String;
+    Kind : String;
+    Tag  : String;
+Begin
+    If PortsData = Nil Then Exit;
+    For n := 0 To PortsData.Count - 1 Do
+    Begin
+        Line := Trim(PortsData[n]);
+        If (Line <> '') And (Copy(Line, 1, 1) <> '#') Then
+        Begin
+            Kind := Field(Line, 1);
+            Tag  := Field(Line, 2);
+            If Tag = TargetBoard Then
+            Begin
+                If Kind = 'trace' Then
+                    AddTrack(Board,
+                             StrToFloat(Field(Line, 3)),
+                             StrToFloat(Field(Line, 4)),
+                             StrToFloat(Field(Line, 5)),
+                             StrToFloat(Field(Line, 6)),
+                             StrToFloat(Field(Line, 7)),
+                             eTopLayer)
+                Else If Kind = 'region' Then
+                    AddPolygonRegion(Board, Field(Line, 3), eTopLayer);
+            End;
+        End;
     End;
 End;
 
@@ -1236,6 +1331,104 @@ Begin
     Result := True;
 End;
 
+{ Place a via at (X, Y) for a multi-port board. Python has already filtered
+  candidates against all N CPW trace corridors, launch anti-pads, escape
+  slots and signal-pad pull-backs; this re-checks board edges, rounded
+  corners, cavity, corner screws, and runs ViaObstructed against every
+  real placed primitive (vendor SMP footprints, bond pads, tracks, vias). }
+Function TryViaMultiPort(Board : IPCB_Board; X, Y, Dia, MinGap,
+                         HalfL, HalfS, CavHalfL, CavHalfS : Double) : Boolean;
+Var
+    Reach : Double;
+Begin
+    Result := False;
+    If (Not ClearOfEdge(X, Dia, MinGap, HalfL)) Or
+       (Not ClearOfEdge(Y, Dia, MinGap, HalfS)) Then Exit;
+    If (PcbR > 0.0) And (Abs(X) > PkgHalfL - PcbR) And (Abs(Y) > PkgHalfS - PcbR) Then
+    Begin
+        Reach := Sqrt((Abs(X) - (PkgHalfL - PcbR)) * (Abs(X) - (PkgHalfL - PcbR))
+                      + (Abs(Y) - (PkgHalfS - PcbR)) * (Abs(Y) - (PkgHalfS - PcbR)));
+        If Reach + Dia / 2.0 + MinGap - GapTolerance > PcbR Then Exit;
+    End;
+    If ((CavHalfL > 0.0) Or (CavHalfS > 0.0))
+       And (Abs(X) < CavHalfL + Dia / 2.0 + MinGap - GapTolerance)
+       And (Abs(Y) < CavHalfS + Dia / 2.0 + MinGap - GapTolerance) Then Exit;
+    If ScrewKeepR > 0.0 Then
+    Begin
+        Reach := ScrewKeepR + Dia / 2.0 + MinGap - GapTolerance;
+        If ((Abs(X) - ScrewU) * (Abs(X) - ScrewU) + (Abs(Y) - ScrewV) * (Abs(Y) - ScrewV)
+            < Reach * Reach) Then Exit;
+    End;
+    If ViaObstructed(Board, X, Y, Dia, MinGap) Then Exit;
+    AddVia(Board, X, Y, Dia, Dia / 2.0);
+    Result := True;
+End;
+
+{ Multi-port via placement: flanking via fences along all N CPW traces
+  first ('via|shield'), then the symmetric 2D staggered stitching lattice
+  ('via|stitch'), each filtered through TryViaMultiPort. }
+Procedure AddMultiPortViaLattice(Board : IPCB_Board;
+                                 ViaDia, MinGap, HalfL, HalfS,
+                                 CavHalfL, CavHalfS : Double;
+                                 Var Shielding, ShieldingSkipped,
+                                     Stitching, StitchingSkipped : Integer);
+Var
+    n     : Integer;
+    Line  : String;
+    Kind  : String;
+    VKind : String;
+    VX, VY : Double;
+    Ok    : Boolean;
+Begin
+    Shielding := 0;
+    ShieldingSkipped := 0;
+    Stitching := 0;
+    StitchingSkipped := 0;
+    If PortsData = Nil Then Exit;
+
+    For n := 0 To PortsData.Count - 1 Do
+    Begin
+        Line := Trim(PortsData[n]);
+        If (Line <> '') And (Copy(Line, 1, 1) <> '#') Then
+        Begin
+            Kind := Field(Line, 1);
+            If Kind = 'via' Then
+            Begin
+                VKind := Field(Line, 2);
+                If VKind = 'shield' Then
+                Begin
+                    VX := StrToFloat(Field(Line, 3));
+                    VY := StrToFloat(Field(Line, 4));
+                    Ok := TryViaMultiPort(Board, VX, VY, ViaDia, MinGap,
+                                          HalfL, HalfS, CavHalfL, CavHalfS);
+                    Tally(Ok, Shielding, ShieldingSkipped);
+                End;
+            End;
+        End;
+    End;
+
+    For n := 0 To PortsData.Count - 1 Do
+    Begin
+        Line := Trim(PortsData[n]);
+        If (Line <> '') And (Copy(Line, 1, 1) <> '#') Then
+        Begin
+            Kind := Field(Line, 1);
+            If Kind = 'via' Then
+            Begin
+                VKind := Field(Line, 2);
+                If VKind = 'stitch' Then
+                Begin
+                    VX := StrToFloat(Field(Line, 3));
+                    VY := StrToFloat(Field(Line, 4));
+                    Ok := TryViaMultiPort(Board, VX, VY, ViaDia, MinGap,
+                                          HalfL, HalfS, CavHalfL, CavHalfS);
+                    Tally(Ok, Stitching, StitchingSkipped);
+                End;
+            End;
+        End;
+    End;
+End;
+
 { Counts one TryVia outcome into whichever total it belongs to. Only
   exists to keep AddViaLattice from repeating the same four-line
   If/Else at every candidate site -- it has two. }
@@ -1406,8 +1599,8 @@ End;
 
   Returns how many primitives were copied in, which is the only way to
   tell a placed footprint from an empty component reporting success. }
-Function AddSmpLaunch(Board : IPCB_Board; BoardDoc : IServerDocument;
-                      Designator : String; Sign, Origin : Double) : Integer;
+Function AddSmpLaunchAt(Board : IPCB_Board; BoardDoc : IServerDocument;
+                        Designator : String; PosX, PosY, RotDeg : Double) : Integer;
 Var
     GIter   : IPCB_GroupIterator;
     Comp    : IPCB_Component;
@@ -1422,8 +1615,8 @@ Begin
 
     Comp := PCBServer.PCBObjectFactory(eComponentObject, eNoDimension, eCreate_Default);
     Comp.Layer := eTopLayer;
-    Comp.X := MMsToCoord(Sign * Origin);
-    Comp.Y := MMsToCoord(0.0);
+    Comp.X := MMsToCoord(PosX);
+    Comp.Y := MMsToCoord(PosY);
     Try
         Comp.Pattern := SmpComp.Name;
         Comp.Name.Text := Designator;
@@ -1489,13 +1682,22 @@ Begin
 
     { Rotated only once its children are in, so they turn with it. }
     Try
-        If Sign < 0.0 Then
-            Comp.Rotation := 90.0
-        Else
-            Comp.Rotation := 270.0;
+        Comp.Rotation := RotDeg;
     Except
         Say('smp_rotation=FAIL');
     End;
+End;
+
+Function AddSmpLaunch(Board : IPCB_Board; BoardDoc : IServerDocument;
+                      Designator : String; Sign, Origin : Double) : Integer;
+Var
+    RotDeg : Double;
+Begin
+    If Sign < 0.0 Then
+        RotDeg := 90.0
+    Else
+        RotDeg := 270.0;
+    Result := AddSmpLaunchAt(Board, BoardDoc, Designator, Sign * Origin, 0.0, RotDeg);
 End;
 
 { Bond pads, placed from the shared layout file.
@@ -1534,8 +1736,9 @@ Var
     n     : Integer;
     Line  : String;
     Kind  : String;
+    PcbX, PcbY, ChipX, ChipY : Double;
     X, Y  : Double;
-    UseH, UseW : Double;
+    UseH, UseW, Tmp : Double;
     Ok    : Boolean;
 Begin
     Result := 0;
@@ -1555,16 +1758,20 @@ Begin
             Line := Trim(Lines[n]);
             If (Line <> '') And (Copy(Line, 1, 1) <> '#') Then
             Begin
-                Kind := Field(Line, 1);
+                Kind  := Field(Line, 1);
+                PcbX  := StrToFloat(Field(Line, 2));
+                PcbY  := StrToFloat(Field(Line, 3));
+                ChipX := StrToFloat(Field(Line, 4));
+                ChipY := StrToFloat(Field(Line, 5));
                 If OnChip Then
                 Begin
-                    X := StrToFloat(Field(Line, 4));
-                    Y := StrToFloat(Field(Line, 5));
+                    X := ChipX;
+                    Y := ChipY;
                 End
                 Else
                 Begin
-                    X := StrToFloat(Field(Line, 2));
-                    Y := StrToFloat(Field(Line, 3));
+                    X := PcbX;
+                    Y := PcbY;
                 End;
                 If Kind = 'signal' Then
                 Begin
@@ -1575,6 +1782,14 @@ Begin
                 Begin
                     UseH := PadH;
                     UseW := PadW;
+                End;
+                { On 4-sided multi-port boards, bonds on +-y edges run along Y,
+                  so swap pad X/Y dimensions so bond_pad_length runs along Y. }
+                If MultiPortOn And (Abs(PcbY - ChipY) > Abs(PcbX - ChipX)) Then
+                Begin
+                    Tmp  := UseW;
+                    UseW := UseH;
+                    UseH := Tmp;
                 End;
                 AddPad(Board, X, Y, UseW, UseH, eTopLayer);
                 Result := Result + 1;
@@ -1679,6 +1894,15 @@ Var
     RowY, RowShift, ColX, X, Y : Double;
     Stagger, OnFence, Ok : Boolean;
 Begin
+    If MultiPortOn Then
+    Begin
+        AddMultiPortViaLattice(Board, ViaDia, MinGap, HalfL, HalfS,
+                               CavHalfL, CavHalfS,
+                               Shielding, ShieldingSkipped,
+                               Stitching, StitchingSkipped);
+        Exit;
+    End;
+
     Shielding := 0;
     ShieldingSkipped := 0;
     Stitching := 0;
@@ -1785,64 +2009,74 @@ Var
 Begin
     SetOutline(Board, HalfL, HalfS, PcbR);
 
-    { The centre conductor stops at the launch (or, on the die, at the
-      copper inset) rather than running to the physical edge. Running it
-      to the edge is what let the connector land bridge the signal into
-      both coplanar grounds, and separately let the die's trace meet the
-      PCB's copper with no gap between them.
-
-      It also stops at the die's opening and picks up again on the far
-      side: the line does not cross the pocket, the bond wires do. A
-      track drawn straight through would be a strip of copper spanning a
-      hole on the real board, and in the model it would short the two
-      ends together in parallel with the wires it is there to represent
-      -- which reads as a perfectly good line right up until you notice
-      the bonds make no difference to the result. }
-    If (CavHalfL > 0.0) And (CavHalfL < TraceHalfL) Then
+    If MultiPortOn Then
     Begin
-        AddTrack(Board, -TraceHalfL, 0.0, -CavHalfL, 0.0, Trace, eTopLayer);
-        AddTrack(Board,  CavHalfL,   0.0,  TraceHalfL, 0.0, Trace, eTopLayer);
+        If MultiPortChip Then
+            BuildMultiPortCopper(Board, 'chip')
+        Else
+            BuildMultiPortCopper(Board, 'package');
     End
     Else
-        AddTrack(Board, -TraceHalfL, 0.0, TraceHalfL, 0.0, Trace, eTopLayer);
-
-    If TaperOn And (CavHalfL <= 0.0) Then
-        AddTaperCopper(Board, TraceHalfL);
-
-    { The coplanar grounds. Not plain rectangles on the package: each
-      carries the connector's circular anti-pad cut out of its inner
-      edge, and the die's opening out of its middle. See AddGroundPlane. }
-    GndInner := Trace / 2.0 + Gap;
-    AddGroundPlane(Board,  1.0, CopperHalfL, CopperHalfS, GndInner,
-                   LaunchX, VoidR, SlotHalf, LandHalf, CavHalfL, CavHalfS);
-    AddGroundPlane(Board, -1.0, CopperHalfL, CopperHalfS, GndInner,
-                   LaunchX, VoidR, SlotHalf, LandHalf, CavHalfL, CavHalfS);
-
-    { Ground BEHIND each launch -- between the connector's outermost
-      ground land and the board edge, and nowhere else.
-
-      The connector's footprint is a U of ground lands open toward the
-      die, with the signal land sitting inside the opening. That inside
-      is deliberately clear: it is the launch, and its shape is the
-      vendor's, not ours to fill in. The two arms already sit within the
-      coplanar ground planes and the strap already bridges them across
-      the corridor, so the footprint is connected to ground all round
-      without any help. What was genuinely missing was metal in the
-      corridor BEHIND the strap, where the ground otherwise just stops
-      short of the board edge.
-
-      FillHalfL therefore comes from the strap, not from the trace and
-      not from the via fence. Both earlier attempts reached inboard of
-      it and into live signal: from the fence's outer bound the fill
-      landed 0.7 mm inside the trace, and from the trace's end it still
-      overlapped the connector's own signal land by 0.45 mm. Everything
-      on this layer is united into one body, so either is a dead short
-      from signal to ground -- and the union leaves no seam, so nothing
-      in the tree shows it. }
-    If FillHalfL < CopperHalfL Then
     Begin
-        AddRect(Board, -CopperHalfL, -GndInner, -FillHalfL, GndInner, eTopLayer);
-        AddRect(Board,  FillHalfL, -GndInner, CopperHalfL,  GndInner, eTopLayer);
+        { The centre conductor stops at the launch (or, on the die, at the
+          copper inset) rather than running to the physical edge. Running it
+          to the edge is what let the connector land bridge the signal into
+          both coplanar grounds, and separately let the die's trace meet the
+          PCB's copper with no gap between them.
+
+          It also stops at the die's opening and picks up again on the far
+          side: the line does not cross the pocket, the bond wires do. A
+          track drawn straight through would be a strip of copper spanning a
+          hole on the real board, and in the model it would short the two
+          ends together in parallel with the wires it is there to represent
+          -- which reads as a perfectly good line right up until you notice
+          the bonds make no difference to the result. }
+        If (CavHalfL > 0.0) And (CavHalfL < TraceHalfL) Then
+        Begin
+            AddTrack(Board, -TraceHalfL, 0.0, -CavHalfL, 0.0, Trace, eTopLayer);
+            AddTrack(Board,  CavHalfL,   0.0,  TraceHalfL, 0.0, Trace, eTopLayer);
+        End
+        Else
+            AddTrack(Board, -TraceHalfL, 0.0, TraceHalfL, 0.0, Trace, eTopLayer);
+
+        If TaperOn And (CavHalfL <= 0.0) Then
+            AddTaperCopper(Board, TraceHalfL);
+
+        { The coplanar grounds. Not plain rectangles on the package: each
+          carries the connector's circular anti-pad cut out of its inner
+          edge, and the die's opening out of its middle. See AddGroundPlane. }
+        GndInner := Trace / 2.0 + Gap;
+        AddGroundPlane(Board,  1.0, CopperHalfL, CopperHalfS, GndInner,
+                       LaunchX, VoidR, SlotHalf, LandHalf, CavHalfL, CavHalfS);
+        AddGroundPlane(Board, -1.0, CopperHalfL, CopperHalfS, GndInner,
+                       LaunchX, VoidR, SlotHalf, LandHalf, CavHalfL, CavHalfS);
+
+        { Ground BEHIND each launch -- between the connector's outermost
+          ground land and the board edge, and nowhere else.
+
+          The connector's footprint is a U of ground lands open toward the
+          die, with the signal land sitting inside the opening. That inside
+          is deliberately clear: it is the launch, and its shape is the
+          vendor's, not ours to fill in. The two arms already sit within the
+          coplanar ground planes and the strap already bridges them across
+          the corridor, so the footprint is connected to ground all round
+          without any help. What was genuinely missing was metal in the
+          corridor BEHIND the strap, where the ground otherwise just stops
+          short of the board edge.
+
+          FillHalfL therefore comes from the strap, not from the trace and
+          not from the via fence. Both earlier attempts reached inboard of
+          it and into live signal: from the fence's outer bound the fill
+          landed 0.7 mm inside the trace, and from the trace's end it still
+          overlapped the connector's own signal land by 0.45 mm. Everything
+          on this layer is united into one body, so either is a dead short
+          from signal to ground -- and the union leaves no seam, so nothing
+          in the tree shows it. }
+        If FillHalfL < CopperHalfL Then
+        Begin
+            AddRect(Board, -CopperHalfL, -GndInner, -FillHalfL, GndInner, eTopLayer);
+            AddRect(Board,  FillHalfL, -GndInner, CopperHalfL,  GndInner, eTopLayer);
+        End;
     End;
 
     { The die carries metal on ONE face. Giving it a back plane would
@@ -1901,17 +2135,19 @@ Var
     Board        : IPCB_Board;
     OutDir       : String;
     BondPath     : String;
+    PortsPath    : String;
+    Line         : String;
     HalfL, HalfS, Trace, Gap : Double;
     ChipHalfL, ChipHalfS, ChipGap, ChipTrace, ChipPadTrace, ChipSignalW : Double;
     ViaDia, ViaMaxSpacing, ViaClear, ViaMinSpacing, Corridor, FenceY, TraceHalfL : Double;
     VoidR, LaunchClear : Double;
     PadW, PadH : Double;
-    PortCount, PortSpace : Double;
+    PortCount, PortSpace, PortPitch : Double;
     SmpOrigin, BondSpan : Double;
     CavHalfL, CavHalfS, CavDepth : Double;
     CavThrough : Boolean;
-    NoChip : Boolean;
-    nStitch, nStitchSkip, nShield, nShieldSkip, nBonds, nLaunch, i : Integer;
+    NoChip, PortsOk : Boolean;
+    nStitch, nStitchSkip, nShield, nShieldSkip, nBonds, nLaunch, nPortsPlaced, i : Integer;
 Begin
     Rpt := TStringList.Create;
     Rpt.Add('stage=start');
@@ -1963,6 +2199,7 @@ Begin
     PadH      := ParamOf(P, 'bond_pad_width', 0.15);
     PortCount := ParamOf(P, 'port_count', 2);
     PortSpace := ParamOf(P, 'port_space', 1.5);
+    PortPitch := ParamOf(P, 'port_pitch', 8.0);
     BondSpan    := ParamOf(P, 'bonding_clearence', 0.4);
     VoidR     := ParamOf(P, 'smp_void_r', 2.25);
     { Default MUST MATCH constraints.DEFAULT_LAUNCH_CLEARANCE. }
@@ -1977,6 +2214,43 @@ Begin
     End;
     OutDir    := P.Values['out_dir'];
     BondPath  := OutDir + '\bonds.txt';
+    PortsPath := OutDir + '\ports.txt';
+
+    MultiPortOn   := Round(PortCount) > 2;
+    MultiPortChip := False;
+    PortsData     := Nil;
+    If MultiPortOn Then
+    Begin
+        PortsData := TStringList.Create;
+        PortsOk := True;
+        Try
+            PortsData.LoadFromFile(PortsPath);
+        Except
+            PortsOk := False;
+        End;
+        nPortsPlaced := 0;
+        If PortsOk Then
+        Begin
+            For i := 0 To PortsData.Count - 1 Do
+            Begin
+                Line := Trim(PortsData[i]);
+                If (Line <> '') And (Copy(Line, 1, 1) <> '#') And (Field(Line, 1) = 'port') Then
+                    nPortsPlaced := nPortsPlaced + 1;
+            End;
+        End;
+        If (Not PortsOk) Or (nPortsPlaced <> Round(PortCount)) Then
+        Begin
+            Say('package_ports=NO_PORTS_FILE');
+            Say('package_body=FAIL');
+            Say('ok=0');
+            Say('error=missing or incomplete ports.txt for multi-port board');
+            Say('stage=end');
+            PortsData.Free;
+            PortsData := Nil;
+            Exit;
+        End;
+        Say('port_pitch_mm=' + FloatToStr(PortPitch));
+    End;
 
     { The die's opening. Already decided in Python -- size, depth and
       through-or-blind -- so nothing here re-derives it from the chip
@@ -2188,14 +2462,36 @@ Begin
         PCBServer.PreProcess;
         Try
             nLaunch := 0;
-            For i := 0 To Round(PortCount) - 1 Do
+            If MultiPortOn Then
             Begin
-                If i = 0 Then
-                    nLaunch := nLaunch + AddSmpLaunch(Board, Doc, 'J1', -1.0, SmpOrigin)
-                Else
-                    nLaunch := nLaunch + AddSmpLaunch(Board, Doc, 'J2',  1.0, SmpOrigin);
+                nPortsPlaced := 0;
+                For i := 0 To PortsData.Count - 1 Do
+                Begin
+                    Line := Trim(PortsData[i]);
+                    If (Line <> '') And (Copy(Line, 1, 1) <> '#') And (Field(Line, 1) = 'port') Then
+                    Begin
+                        nLaunch := nLaunch + AddSmpLaunchAt(
+                            Board, Doc,
+                            Field(Line, 2),
+                            StrToFloat(Field(Line, 4)),
+                            StrToFloat(Field(Line, 5)),
+                            StrToFloat(Field(Line, 6)));
+                        nPortsPlaced := nPortsPlaced + 1;
+                    End;
+                End;
+                Say('package_ports=' + IntToStr(nPortsPlaced));
+            End
+            Else
+            Begin
+                For i := 0 To Round(PortCount) - 1 Do
+                Begin
+                    If i = 0 Then
+                        nLaunch := nLaunch + AddSmpLaunch(Board, Doc, 'J1', -1.0, SmpOrigin)
+                    Else
+                        nLaunch := nLaunch + AddSmpLaunch(Board, Doc, 'J2',  1.0, SmpOrigin);
+                End;
+                Say('package_ports=' + IntToStr(Round(PortCount)));
             End;
-            Say('package_ports=' + IntToStr(Round(PortCount)));
             Say('package_launch_primitives=' + IntToStr(nLaunch));
         Except
             Say('package_ports=FAIL');
@@ -2293,6 +2589,11 @@ Begin
 
     If NoChip Then
     Begin
+        If PortsData <> Nil Then
+        Begin
+            PortsData.Free;
+            PortsData := Nil;
+        End;
         Say('chip_body=skipped');
         Say('chip_bond_pads=skipped');
         Say('ok=1');
@@ -2319,6 +2620,7 @@ Begin
               no connector to put metal behind, and any value not less
               than its copper extent leaves the fill unbuilt. }
             TaperOn := TaperN >= 2;
+            MultiPortChip := MultiPortOn;
             BuildBoard(Board, ChipHalfL, ChipHalfS,
                        ChipHalfL - ChipCopperInset, ChipHalfS - ChipCopperInset,
                        ChipTrace, ChipGap,
@@ -2329,9 +2631,11 @@ Begin
                        { and no opening: the die is what goes IN one }
                        0.0, 0.0,
                        False);
+            MultiPortChip := False;
             TaperOn := False;
             Say('chip_body=ok');
         Except
+            MultiPortChip := False;
             Say('chip_body=FAIL');
         End;
         PCBServer.PostProcess;
@@ -2365,6 +2669,11 @@ Begin
         End;
     End;
 
+    If PortsData <> Nil Then
+    Begin
+        PortsData.Free;
+        PortsData := Nil;
+    End;
     Say('ok=1');
     Say('stage=end');
 End;
