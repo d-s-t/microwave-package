@@ -63,15 +63,20 @@ VOLUME_TOL = 1e-2          # mm^3
 
 # Features added by this script (in tree order).
 Y_FEATURES = ("SMP_Windows_Y", "Relief_End_Y", "Relief_Y")
+X26_FEATURES = ("SMP_Windows_X26", "Relief_End_X26", "Relief_X26")
 X8_FEATURES = ("SMP_Windows_X8", "Relief_End_X8", "Relief_X8")
-ALL_NEW_FEATURES = Y_FEATURES + X8_FEATURES
+ALL_NEW_FEATURES = Y_FEATURES + X26_FEATURES + X8_FEATURES
 
 # Existing 2-port features on +/-x (parent before child: lid depends on the cuts).
+# Permanently suppressed (same pattern as add_pedestal_shapes.py suppressing Cut-Extrude3)
+# because the legacy `lid` elliptical CurvePattern fails on square boards and does not
+# auto-unsuppress reliably after suppression. Replaced by X26_FEATURES for 2- and 6-port.
 LEGACY_2PORT_FEATURES = ("Cut-Extrude9", "Cut-Extrude13", "Cut-Extrude10", "lid")
 
 SUPPRESS_Y = 'IIF ( "port_count" > 5 , 0 , 1 )'
+SUPPRESS_X26 = 'IIF ( "port_count" < 7 , 0 , 1 )'
 SUPPRESS_X8 = 'IIF ( "port_count" > 7 , 0 , 1 )'
-SUPPRESS_LEGACY_2PORT = 'IIF ( "port_count" > 7 , 1 , 0 )'
+SUPPRESS_LEGACY_2PORT = '1'
 
 
 def null():
@@ -204,6 +209,24 @@ def expected_delta_2_to_6(v):
     return -(win_vol + relief_vol + end_vol)
 
 
+def expected_delta_blank_to_6(v):
+    """Exact volume change (mm^3) from a port-free blank lid to port_count=6."""
+    t = v["lid_width"]
+    extra = v["smp_window_extra"]
+    r = v["smp_window_radius"]
+    lw = v["port_length"] + 2.0 * extra
+    ww = v["port_width"] + 2.0 * extra
+    a_win = lw * ww - (4.0 - math.pi) * r ** 2
+    xi_x = v["pcb_length"] / 2.0 - v["port_space"] - v["port_length"] - extra
+    cp_x = v["chip_length"] / 2.0 + v["bonding_clearence"]
+    rw = v["route_width"]
+    d_ch = v["route_clearence"]
+    x6_vol = (2.0 * a_win * t
+              + 2.0 * rw * (xi_x - cp_x) * d_ch
+              + 2.0 * LAUNCH_STEP_LEN * rw * max(0.0, LAUNCH_STEP_DEPTH - d_ch))
+    return expected_delta_2_to_6(v) - x6_vol
+
+
 def expected_delta_6_to_8(v):
     """Exact volume change (mm^3) from port_count=6 to port_count=8 at the same board size."""
     t = v["lid_width"]
@@ -240,7 +263,7 @@ class LidBuilder:
         self.em = model.GetEquationMgr
 
     def equation(self, text):
-        self.em.Add2(-1, text, True)
+        self.em.Add2(-1, text, False)
 
     def new_sketch_on_top(self):
         before = feature_names(self.m)
@@ -376,7 +399,16 @@ def build_multiport_features(m, b):
     eq_rw_far_x = guard_eq(cx, '"port_pitch" / 2 + "route_width" / 2', 4.6)
     eq_cp_x = guard_eq(cx, '"chip_length" / 2 + "bonding_clearence"', 3.75)
 
+    cx26 = '"port_count" < 7'
+    eq_win_hw_x26 = guard_eq(cx26, '"port_width" / 2 + "smp_window_extra"', 2.8)
+    eq_xi_x26 = guard_eq(cx26, '"pcb_length" / 2 - "port_space" - "port_length" - "smp_window_extra"', 8.65)
+    eq_xo_x26 = guard_eq(cx26, '"pcb_length" / 2 - "port_space" + "smp_window_extra"', 14.25)
+    eq_end_in_x26 = guard_eq(cx26, '"pcb_length" / 2 - "port_space" - "port_length" - "smp_window_extra" - 1', 7.65)
+    eq_rw_half_x26 = guard_eq(cx26, '"route_width" / 2', 0.6)
+    eq_cp_x26 = guard_eq(cx26, '"chip_length" / 2 + "bonding_clearence"', 3.75)
+
     # --- 1. SMP_Windows_Y (4 windows on +/-y, R = smp_window_radius) ---
+    print("building SMP_Windows_Y...", flush=True)
     before = b.new_sketch_on_top()
     for sx in (-1, 1):
         for sy in (-1, 1):
@@ -390,6 +422,7 @@ def build_multiport_features(m, b):
     b.cut_from_top(sk_win_y, "SMP_Windows_Y", 1.5, '"lid_width"', SUPPRESS_Y)
 
     # --- 2. Relief_End_Y (4 launch steps 1.0 x route_width x 0.4 mm, cut BEFORE Relief_Y) ---
+    print("building Relief_End_Y...", flush=True)
     before = b.new_sketch_on_top()
     for sx in (-1, 1):
         for sy in (-1, 1):
@@ -402,6 +435,7 @@ def build_multiport_features(m, b):
     b.cut_from_top(sk_end_y, "Relief_End_Y", LAUNCH_STEP_DEPTH, None, SUPPRESS_Y)
 
     # --- 3. Relief_Y (2 fanout relief pockets on +/-y, depth = route_clearence) ---
+    print("building Relief_Y...", flush=True)
     before = b.new_sketch_on_top()
     for sy in (-1, 1):
         y1, y2 = sorted((sy * 3.75, sy * 8.65))
@@ -410,7 +444,39 @@ def build_multiport_features(m, b):
     sk_rel_y = b.leave_sketch(before)
     b.cut_from_top(sk_rel_y, "Relief_Y", 0.3, '"route_clearence"', SUPPRESS_Y)
 
+    # --- 3b. SMP_Windows_X26 (2 windows on +/-x for 2-port & 6-port, R = smp_window_radius) ---
+    print("building SMP_Windows_X26...", flush=True)
+    before = b.new_sketch_on_top()
+    for sx in (-1, 1):
+        x1, x2 = sorted((sx * 8.65, sx * 14.25))
+        el, er = (eq_xi_x26, eq_xo_x26) if sx > 0 else (eq_xo_x26, eq_xi_x26)
+        b.add_rectangle(x1, -2.8, x2, 2.8, el, er, eq_win_hw_x26, eq_win_hw_x26, fillet_r=CREATE_RADIUS)
+    sk_win_x26 = b.leave_sketch(before)
+    link_fillet_radii(m, b, sk_win_x26, expected_count=8)
+    b.cut_from_top(sk_win_x26, "SMP_Windows_X26", 1.5, '"lid_width"', SUPPRESS_X26)
+
+    # --- 3c. Relief_End_X26 (2 launch steps 1.0 x route_width x 0.4 mm on +/-x for 2-port & 6-port) ---
+    print("building Relief_End_X26...", flush=True)
+    before = b.new_sketch_on_top()
+    for sx in (-1, 1):
+        x1, x2 = sorted((sx * 7.65, sx * 8.65))
+        el, er = (eq_end_in_x26, eq_xi_x26) if sx > 0 else (eq_xi_x26, eq_end_in_x26)
+        b.add_rectangle(x1, -0.6, x2, 0.6, el, er, eq_rw_half_x26, eq_rw_half_x26)
+    sk_end_x26 = b.leave_sketch(before)
+    b.cut_from_top(sk_end_x26, "Relief_End_X26", LAUNCH_STEP_DEPTH, None, SUPPRESS_X26)
+
+    # --- 3d. Relief_X26 (2 straight route_width channels on +/-x for 2-port & 6-port) ---
+    print("building Relief_X26...", flush=True)
+    before = b.new_sketch_on_top()
+    for sx in (-1, 1):
+        x1, x2 = sorted((sx * 3.75, sx * 8.65))
+        el, er = (eq_cp_x26, eq_xi_x26) if sx > 0 else (eq_xi_x26, eq_cp_x26)
+        b.add_rectangle(x1, -0.6, x2, 0.6, el, er, eq_rw_half_x26, eq_rw_half_x26)
+    sk_rel_x26 = b.leave_sketch(before)
+    b.cut_from_top(sk_rel_x26, "Relief_X26", 0.3, '"route_clearence"', SUPPRESS_X26)
+
     # --- 4. SMP_Windows_X8 (4 windows on +/-x for 8-port, R = smp_window_radius) ---
+    print("building SMP_Windows_X8...", flush=True)
     before = b.new_sketch_on_top()
     for sx in (-1, 1):
         for sy in (-1, 1):
@@ -424,6 +490,7 @@ def build_multiport_features(m, b):
     b.cut_from_top(sk_win_x, "SMP_Windows_X8", 1.5, '"lid_width"', SUPPRESS_X8)
 
     # --- 5. Relief_End_X8 (4 launch steps 1.0 x route_width x 0.4 mm on +/-x) ---
+    print("building Relief_End_X8...", flush=True)
     before = b.new_sketch_on_top()
     for sx in (-1, 1):
         for sy in (-1, 1):
@@ -436,6 +503,7 @@ def build_multiport_features(m, b):
     b.cut_from_top(sk_end_x, "Relief_End_X8", LAUNCH_STEP_DEPTH, None, SUPPRESS_X8)
 
     # --- 6. Relief_X8 (2 fanout relief pockets on +/-x, depth = route_clearence) ---
+    print("building Relief_X8...", flush=True)
     before = b.new_sketch_on_top()
     for sx in (-1, 1):
         x1, x2 = sorted((sx * 3.75, sx * 8.65))
@@ -443,6 +511,8 @@ def build_multiport_features(m, b):
         b.add_rectangle(x1, -4.6, x2, 4.6, el, er, eq_rw_far_x, eq_rw_far_x)
     sk_rel_x = b.leave_sketch(before)
     b.cut_from_top(sk_rel_x, "Relief_X8", 0.3, '"route_clearence"', SUPPRESS_X8)
+    _ = b.em.EvaluateAll
+    print("all 9 multi-port features built; evaluating equations...", flush=True)
 
 
 def verify_case(m, em, base_default, tmp_dir, base_vals, label, overrides, expected_delta=None, ref_vol=None):
@@ -465,8 +535,15 @@ def verify_case(m, em, base_default, tmp_dir, base_vals, label, overrides, expec
         if not ok or nb != 1 or err > VOLUME_TOL:
             raise RuntimeError(f"verification failed for {label}: rebuild={ok}, bodies={nb}, err={err:.4f} mm3")
     else:
-        print(msg)
+        print(msg, flush=True)
         if not ok or nb != 1:
+            f = m.FirstFeature
+            while f is not None:
+                w = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False)
+                err_c = f.GetErrorCode2(w)
+                if err_c:
+                    print(f"    FEATURE ERROR: {f.Name} ({f.GetTypeName2}) err={err_c} warn={w.value}", flush=True)
+                f = f.GetNextFeature
             raise RuntimeError(f"verification failed for {label}: rebuild={ok}, bodies={nb}")
     return vol
 
@@ -509,6 +586,13 @@ def main():
         if not ok0 or nb0 != 1:
             sys.exit("baseline lid_inside.SLDPRT failed rebuild -- nothing was changed")
 
+        # Lock CurvePattern D1@lid = 2 BEFORE ever changing port_count away from 2
+        # (otherwise D1@lid = port_count tries to pattern 8 times around the ellipse!).
+        set_or_add_equation(em, "D1@lid", '"D1@lid"= 2')
+        for feat in LEGACY_2PORT_FEATURES:
+            set_or_add_equation(em, feat, f'"{feat}"= {SUPPRESS_LEGACY_2PORT}')
+        _ = em.EvaluateAll
+
         # Relink through a temp file containing port_pitch so SolidWorks imports it as a linked variable.
         eq_build = os.path.join(tmp_dir, "build_40x40_8p.txt")
         write_temp_equations(
@@ -524,13 +608,8 @@ def main():
         if sum(e.startswith('"port_pitch"=') for e in have) != 1:
             sys.exit("port_pitch did not import exactly once -- nothing was changed")
 
-        # Lock CurvePattern D1@lid = 2 (never pattern 6 or 8 around the ellipse!)
-        # and suppress legacy 2-port +/-x cuts when port_count == 8.
-        set_or_add_equation(em, "D1@lid", '"D1@lid"= 2')
-        for feat in LEGACY_2PORT_FEATURES:
-            set_or_add_equation(em, feat, f'"{feat}"= {SUPPRESS_LEGACY_2PORT}')
         ok_blank, v_blank, nb_blank = volume_and_bodies(m)
-        print(f"40x40 with legacy 2-port suppressed: rebuild={ok_blank} bodies={nb_blank} vol={v_blank:.4f} mm3")
+        print(f"40x40 with legacy 2-port suppressed: rebuild={ok_blank} bodies={nb_blank} vol={v_blank:.4f} mm3", flush=True)
         if not ok_blank or nb_blank != 1:
             sys.exit("failed to suppress legacy 2-port cuts on 40x40 -- nothing was changed")
 
@@ -539,7 +618,7 @@ def main():
         build_multiport_features(m, b)
 
         # Verify every combination against exact analytical volume deltas!
-        print("\n=== VERIFICATION MATRIX ===")
+        print("\n=== VERIFICATION MATRIX ===", flush=True)
         for label_sz, L, S in (("40x40", 40.0, 40.0), ("36x36", 36.0, 36.0), ("50x36", 50.0, 36.0)):
             vals = {**base_vals, "pcb_length": L, "pcb_side": S, "port_pitch": DEFAULT_PORT_PITCH}
             v2 = verify_case(m, em, default_eq, tmp_dir, base_vals,
@@ -551,7 +630,7 @@ def main():
                         f"{label_sz} 8-port", {"pcb_length": L, "pcb_side": S, "port_count": 8},
                         expected_delta=expected_delta_6_to_8(vals), ref_vol=v6)
 
-        # Dynamic port_pitch sweep check (40x40, 8-port, port_pitch=10.0)
+        # Dynamic port_pitch sweep check (40x40, 2/6/8-port, port_pitch=10.0)
         vals_p10 = {**base_vals, "pcb_length": 40.0, "pcb_side": 40.0, "port_pitch": 10.0}
         v2_p10 = verify_case(m, em, default_eq, tmp_dir, base_vals,
                              "40x40 2-port pitch=10", {"pcb_length": 40.0, "pcb_side": 40.0, "port_count": 2, "port_pitch": 10.0})
