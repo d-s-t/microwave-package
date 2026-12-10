@@ -141,7 +141,8 @@ class TheHomePage(RunsOnDisk):
     def test_the_run_list_json_carries_the_words_and_no_inputs(self):
         write_run(self.root, "run_20261025_142208", {
             "label": "C1 bare", "parameter_defaults": {"no_chip": 1.0}, "analysis_settings": analysis()})
-        entries = self.client.get("/runs.json").get_json()
+        payload = self.client.get("/runs.json").get_json()
+        entries = payload["runs"]
         self.assertEqual(len(entries), 1)
         entry = entries[0]
         self.assertEqual(entry["facets"]["chip"], "bare")

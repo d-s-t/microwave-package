@@ -108,7 +108,7 @@ class StalledRuns(unittest.TestCase):
                       state_of("complete", [done_combo()]))
 
     def entry(self, run_id):
-        return next(e for e in self.client.get("/runs.json").get_json() if e["run_id"] == run_id)
+        return next(e for e in self.client.get("/runs.json").get_json()["runs"] if e["run_id"] == run_id)
 
     def live_thread_for(self, run_id):
         """A pipeline thread that is alive in this process, registered as the web app's."""

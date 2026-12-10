@@ -108,7 +108,7 @@ class SolverPages(unittest.TestCase):
         return self.client.get("/").get_data(as_text=True)
 
     def entry(self, run_id):
-        return next(e for e in self.client.get("/runs.json").get_json() if e["run_id"] == run_id)
+        return next(e for e in self.client.get("/runs.json").get_json()["runs"] if e["run_id"] == run_id)
 
 
 class TheRunList(SolverPages):
