@@ -2462,7 +2462,12 @@ def compare_saved_delete(compare_id):
 
 def _cutline_payload():
     if request.is_json:
-        return request.get_json(silent=True) or {}
+        data = request.get_json(silent=True)
+        if data is not None:
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object.")
+            return data
+        return {}
     return request.form
 
 
@@ -2477,8 +2482,8 @@ def cutlines_list():
 
 @app.route("/cutlines", methods=["POST"])
 def cutlines_create():
-    body = _cutline_payload()
     try:
+        body = _cutline_payload()
         record = cutlines.create_cutline(body.get("message"), at=body.get("at"))
     except ValueError as error:
         if _wants_html_redirect():
@@ -2491,13 +2496,13 @@ def cutlines_create():
 
 @app.route("/cutlines/<cutline_id>", methods=["POST", "PATCH", "PUT"])
 def cutlines_update(cutline_id):
-    body = _cutline_payload()
-    kwargs = {}
-    if "message" in body:
-        kwargs["message"] = body.get("message")
-    if "at" in body:
-        kwargs["at"] = body.get("at")
     try:
+        body = _cutline_payload()
+        kwargs = {}
+        if "message" in body:
+            kwargs["message"] = body.get("message")
+        if "at" in body:
+            kwargs["at"] = body.get("at")
         record = cutlines.update_cutline(cutline_id, **kwargs)
     except ValueError as error:
         if _wants_html_redirect():

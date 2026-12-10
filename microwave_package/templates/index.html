@@ -1279,6 +1279,7 @@
     if (sig !== lastCutlineSig) {
       lastCutlineSig = sig;
       var emptyRow = document.getElementById('filter-empty');
+      var targets = [];
       var rIdx = 0;
       cutlines.forEach(function (c) {
         var cRow = existing[c.id];
@@ -1288,10 +1289,25 @@
           if (!runAt || runAt <= c.at) { break; }
           rIdx++;
         }
-        var anchor = rIdx < runRows.length ? runRows[rIdx] : emptyRow;
-        if (anchor) { tbody.insertBefore(cRow, anchor); }
-        else { tbody.appendChild(cRow); }
+        targets.push({ row: cRow, anchor: rIdx < runRows.length ? runRows[rIdx] : emptyRow });
       });
+      var prevAnchor = undefined;
+      var expectedNext = null;
+      for (var t = targets.length - 1; t >= 0; t--) {
+        var item = targets[t];
+        if (item.anchor !== prevAnchor) {
+          prevAnchor = item.anchor;
+          expectedNext = item.anchor;
+        }
+        if (expectedNext) {
+          if (item.row.nextSibling !== expectedNext) {
+            tbody.insertBefore(item.row, expectedNext);
+          }
+        } else if (item.row !== tbody.lastChild) {
+          tbody.appendChild(item.row);
+        }
+        expectedNext = item.row;
+      }
     }
   }
   window.syncCutlines = syncCutlines;

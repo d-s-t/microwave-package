@@ -55,7 +55,9 @@ for name, rows in (("bare", bare), ("chip", chip)):
     print(f"{name}: lowest S21 in 6.8-7.0 GHz: {low['s21_db']:.2f} dB at {low['freq_ghz']:.3f} GHz (neighbours {[round(r['s21_db'], 1) for r in near]})")
 try:
     with urllib.request.urlopen("http://127.0.0.1:5000/runs.json", timeout=30) as response:
-        for r in json.load(response):
+        payload = json.load(response)
+        run_entries = payload.get("runs", []) if isinstance(payload, dict) else payload
+        for r in run_entries:
             if r["run_id"] in (BARE_RUN, CHIP_RUN):
                 print(r["run_id"], "solver status:", r.get("solver_status"))
 except Exception as exc:  # noqa: BLE001

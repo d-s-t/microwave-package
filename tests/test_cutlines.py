@@ -157,7 +157,10 @@ class CutlinesWebappTests(unittest.TestCase):
         # Validation 400 and missing 404
         self.assertEqual(self.client.post("/cutlines", json={"message": "   "}).status_code, 400)
         self.assertEqual(self.client.post("/cutlines", json={"message": "ok", "at": "nope"}).status_code, 400)
+        self.assertEqual(self.client.post("/cutlines", json=["not", "an", "object"]).status_code, 400)
+        self.assertEqual(self.client.post("/cutlines", json="just a string").status_code, 400)
         self.assertEqual(self.client.post(f"/cutlines/{cid}", json={"message": ""}).status_code, 400)
+        self.assertEqual(self.client.patch(f"/cutlines/{cid}", json=["not", "an", "object"]).status_code, 400)
         self.assertEqual(self.client.post("/cutlines/cut_000000000000", json={"message": "ok"}).status_code, 404)
         self.assertEqual(self.client.post("/cutlines/cut_000000000000/delete").status_code, 404)
         self.assertEqual(self.client.delete("/cutlines/cut_000000000000").status_code, 404)
