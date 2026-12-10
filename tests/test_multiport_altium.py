@@ -568,6 +568,12 @@ class TestDelphiScriptMultiPort(unittest.TestCase):
         self.assertIn("_ports_ok=0", self.ver_code)
         self.assertIn("NoChip", self.ver_code)
 
+    def test_tally_declared_before_multiport_via_lattice(self):
+        # DelphiScript resolves procedures top-down; Tally must precede AddMultiPortViaLattice.
+        tally_pos = self.gen_code.index("Procedure Tally(")
+        lattice_pos = self.gen_code.index("Procedure AddMultiPortViaLattice(")
+        self.assertLess(tally_pos, lattice_pos)
+
 
 if __name__ == "__main__":
     unittest.main()

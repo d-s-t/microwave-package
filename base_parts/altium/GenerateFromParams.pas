@@ -1364,6 +1364,18 @@ Begin
     Result := True;
 End;
 
+{ Counts one TryVia outcome into whichever total it belongs to. Only
+  exists to keep AddViaLattice and AddMultiPortViaLattice from repeating
+  the same four-line If/Else at every candidate site. Declared before
+  AddMultiPortViaLattice because DelphiScript resolves procedures top-down. }
+Procedure Tally(Ok : Boolean; Var Placed, Skipped : Integer);
+Begin
+    If Ok Then
+        Placed := Placed + 1
+    Else
+        Skipped := Skipped + 1;
+End;
+
 { Multi-port via placement: flanking via fences along all N CPW traces
   first ('via|shield'), then the symmetric 2D staggered stitching lattice
   ('via|stitch'), each filtered through TryViaMultiPort. }
@@ -1427,17 +1439,6 @@ Begin
             End;
         End;
     End;
-End;
-
-{ Counts one TryVia outcome into whichever total it belongs to. Only
-  exists to keep AddViaLattice from repeating the same four-line
-  If/Else at every candidate site -- it has two. }
-Procedure Tally(Ok : Boolean; Var Placed, Skipped : Integer);
-Begin
-    If Ok Then
-        Placed := Placed + 1
-    Else
-        Skipped := Skipped + 1;
 End;
 
 Procedure AddPad(Board : IPCB_Board; X, Y, W, H : Double; Lay : TLayer);
