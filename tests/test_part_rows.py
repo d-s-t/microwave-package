@@ -251,7 +251,7 @@ class PartsOnTheRunList(unittest.TestCase):
         self.assertNotIn("hidden", run_row_tag(html, PARENT))
 
     def test_the_run_list_json_carries_each_part_under_its_run(self):
-        entries = {entry["run_id"]: entry for entry in self.client.get("/runs.json").get_json()}
+        entries = {entry["run_id"]: entry for entry in self.client.get("/runs.json").get_json()["runs"]}
         parent = entries[PARENT]
         self.assertEqual(parent["refined_done"], 1)
         open_parts = {part["run_id"]: part for part in parent["open_parts"]}
@@ -273,7 +273,7 @@ class PartsOnTheRunList(unittest.TestCase):
         html = self.client.get("/").get_data(as_text=True)
         self.assertNotIn(f'data-run-id="{FINE[2]}"', html)
         self.assertNotIn(f'data-run-id="{EIGEN}"', html)
-        listed = {entry["run_id"] for entry in self.client.get("/runs.json").get_json()}
+        listed = {entry["run_id"] for entry in self.client.get("/runs.json").get_json()["runs"]}
         self.assertNotIn(FINE[2], listed)
         self.assertNotIn(EIGEN, listed)
 
@@ -478,7 +478,7 @@ class RunsShownByDefault(RunsOnDisk):
         html = self.client.get("/").get_data(as_text=True)
         self.assertNotIn("hidden", run_row_tag(html, "run_20261005_120000"))
         self.assertIn('id="runs-more">Show 1 more</button>', html)
-        active = {entry["run_id"]: entry["active"] for entry in self.client.get("/runs.json").get_json()}
+        active = {entry["run_id"]: entry["active"] for entry in self.client.get("/runs.json").get_json()["runs"]}
         self.assertTrue(active["run_20261005_120000"])
         self.assertFalse(active["run_20261003_120000"])
 
