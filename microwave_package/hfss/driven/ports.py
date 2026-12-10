@@ -72,7 +72,7 @@ import logging
 import math
 from typing import Any, Dict, List
 
-from ...design import bonds, constraints, parameter_meta, smp
+from ...design import bonds, constraints, cpw, parameter_meta, smp
 from ..registry import PortPlacementError
 
 
@@ -98,12 +98,11 @@ REFERENCE_PLANES = [
     },
     {
         "value": REFERENCE_PLANE_LAUNCH,
-        "label": "Launch -- lumped port at the CPW",
-        "help": "The port sits under the CPW trace, through the substrate to "
-                "the backing ground plane, just inboard of the launch. The "
-                "connectors are terminated in the port impedance; the line "
-                "runs on past each port to them, so each port is a tap and "
-                "even a perfect line reads S11 = S21 = -6 dB at low frequency.",
+        "label": "Launch -- CPW wave port inboard of the connector",
+        "help": "Defaults to a PEC-backed CPW wave port 0.2 mm inboard of "
+                "the launch (12.6 mm on the 50 mm board), which isolates the "
+                "CPW + cavity + bonds without a lumped tap discontinuity. "
+                "Can also be switched to a lumped tap via Launch port style.",
     },
     {
         "value": REFERENCE_PLANE_BONDS,
@@ -227,7 +226,7 @@ def place_ports(hfss, layout, analysis_settings: Dict[str, Any], log=logger.info
     if plane == REFERENCE_PLANE_CONNECTOR:
         names = _connector_wave_ports(hfss, impedance, log=log)
     elif plane == REFERENCE_PLANE_LAUNCH:
-        names = _launch_lumped_ports(hfss, layout, impedance, log=log)
+        names = _launch_ports(hfss, layout, impedance, analysis_settings, log=log)
     elif plane == REFERENCE_PLANE_BONDS:
         names = _bond_finger_ports(hfss, layout, impedance, log=log)
     elif plane == REFERENCE_PLANE_CHIP:
@@ -580,6 +579,191 @@ def terminate_lumped_plane(hfss, layout, analysis_settings: Dict[str, Any], log=
 
 
 # --- the launch reference plane ---------------------------------------
+
+LAUNCH_STYLE_WAVE_12P6 = "wave_12p6"
+LAUNCH_STYLE_LUMPED = "lumped"
+LAUNCH_STYLE_LUMPED_12P0_CUT = "lumped_12p0_cut"
+LAUNCH_STYLE_LUMPED_12P8_CUT = "lumped_12p8_cut"
+
+DEFAULT_LAUNCH_PORT_STYLE = LAUNCH_STYLE_WAVE_12P6
+
+# Table of launch-plane port configurations:
+#   kind: "lumped" or "wave"
+#   x_mm: fixed distance from board centre (None = derive from smp.launch_inner_edge)
+#   inboard_mm: offset inboard from smp.launch_inner_edge when x_mm is None
+#   cut_outboard_mm: length of signal trace to cut outboard of the port (0 = leave unbroken)
+LAUNCH_PORT_SPECS: Dict[str, Dict[str, Any]] = {
+    LAUNCH_STYLE_WAVE_12P6: {"kind": "wave", "x_mm": None, "inboard_mm": 0.2, "cut_outboard_mm": 0.0},
+    LAUNCH_STYLE_LUMPED: {"kind": "lumped", "x_mm": None, "inboard_mm": 0.0, "cut_outboard_mm": 0.0},
+    LAUNCH_STYLE_LUMPED_12P0_CUT: {"kind": "lumped", "x_mm": 12.0, "inboard_mm": 0.0, "cut_outboard_mm": 0.5},
+    LAUNCH_STYLE_LUMPED_12P8_CUT: {"kind": "lumped", "x_mm": None, "inboard_mm": 0.0, "cut_outboard_mm": 1.6},
+}
+
+LAUNCH_PORT_STYLES = [
+    {"value": LAUNCH_STYLE_WAVE_12P6, "label": "PEC-backed CPW wave port at 12.6 mm (default)"},
+    {"value": LAUNCH_STYLE_LUMPED, "label": "Lumped tap at launch"},
+    {"value": LAUNCH_STYLE_LUMPED_12P0_CUT, "label": "Lumped port at 12.0 mm (via plane, stub cut)"},
+    {"value": LAUNCH_STYLE_LUMPED_12P8_CUT, "label": "Lumped port at launch (12.8 mm, stub cut)"},
+]
+
+WAVE_PORT_HALF_WIDTH_MM = 1.5
+WAVE_PORT_CAP_THICKNESS_MM = 0.4
+WAVE_PORT_LID_EMBED_MM = 0.1
+
+
+def _launch_ports(hfss, layout, impedance: float, analysis_settings: Dict[str, Any],
+                  log, as_rlc: bool = False) -> List[str]:
+    """Place the launch-plane ports according to `launch_port_style`."""
+    style = analysis_settings.get("launch_port_style") or DEFAULT_LAUNCH_PORT_STYLE
+    spec = LAUNCH_PORT_SPECS.get(style)
+    if spec is None:
+        raise PortPlacementError(
+            f"Unknown launch_port_style {style!r}. Known: {list(LAUNCH_PORT_SPECS)}."
+        )
+    half_length = layout.values.get("pcb_length", 26.0) / 2.0
+    port_space = layout.values.get("port_space", 1.5)
+    inner_edge = (
+        spec["x_mm"]
+        if spec["x_mm"] is not None
+        else smp.launch_inner_edge(half_length, port_space) - spec["inboard_mm"]
+    )
+
+    if spec["kind"] == "wave":
+        if as_rlc:
+            raise PortPlacementError("Eigenmode termination cannot use a wave-port launch style.")
+        return _launch_wave_ports(hfss, layout, impedance, inner_edge, analysis_settings, log=log)
+
+    if spec["cut_outboard_mm"] > 0 and not as_rlc:
+        _cut_outboard_trace(hfss, layout, inner_edge, spec["cut_outboard_mm"], log=log)
+    return _lumped_ports(
+        hfss, layout, impedance, inner_edge,
+        layout.stack.pcb_bottom, layout.stack.pcb_top, log=log, as_rlc=as_rlc,
+    )
+
+
+def _cut_outboard_trace(hfss, layout, inner_edge: float, cut_length: float, log) -> None:
+    """Cut a short gap in `pcb_copper_top` immediately outboard of `inner_edge`
+    so a lumped port ends the trace instead of leaving an open-circuited stub."""
+    if "pcb_copper_top" not in hfss.modeler.object_names:
+        return
+    frame, stack = layout.frame, layout.stack
+    trace_width = layout.values.get("cpw_trace_width", 0.2)
+    cut_half_v = trace_width / 2.0 + 0.06  # clears 0.48 mm trace without touching +/-0.363 mm ground
+    count = int(layout.values.get("port_count", 2))
+    y_lo = stack.pcb_top - 0.01
+    y_hi = stack.pcb_copper_top + 0.01
+    tools = []
+    for index in range(count):
+        sign = -1.0 if index == 0 else 1.0
+        x_a = frame.x_offset + sign * inner_edge
+        x_b = frame.x_offset + sign * (inner_edge + cut_length)
+        x_lo, x_hi = min(x_a, x_b), max(x_a, x_b)
+        name = f"_launch_stub_cut_{index + 1}"
+        box = hfss.modeler.create_box(
+            origin=[x_lo, y_lo, frame.z_offset - cut_half_v],
+            sizes=[x_hi - x_lo, y_hi - y_lo, 2.0 * cut_half_v],
+            name=name,
+        )
+        if box:
+            tools.append(name)
+    if tools:
+        hfss.modeler.subtract("pcb_copper_top", tools, keep_originals=False)
+        log(f"Cut {cut_length:g} mm of signal trace outboard of u=+-{inner_edge:.2f} mm.")
+
+
+def _pcb_cpw_gap(layout, analysis_settings: Dict[str, Any]) -> float:
+    """Solve the PCB's 50 ohm CPW gap for positioning the wave port's integration line."""
+    materials = analysis_settings.get("materials") or {}
+    mat_pcb = materials.get("mat_pcb", "Rogers RO3003 (tm)")
+    eps_r = cpw.permittivity_of(mat_pcb)
+    values = layout.values
+    trace = values.get("cpw_trace_width", 0.48)
+    height = values.get("pcb_width", layout.stack.pcb_top - layout.stack.pcb_bottom)
+    metal = values.get("copper_thickness", layout.stack.copper_thickness)
+    return cpw.solve_gap_for_z0(
+        trace_width=trace, substrate_height=height, eps_r=eps_r,
+        z0=float(analysis_settings.get("port_impedance_ohm", 50.0)),
+        conductor_thickness=metal, **constraints.lid_cover(values),
+    )
+
+
+def _launch_wave_ports(hfss, layout, impedance: float, inner_edge: float,
+                       analysis_settings: Dict[str, Any], log) -> List[str]:
+    """PEC-backed internal CPW wave ports at `+-inner_edge` along the line."""
+    frame, stack, values = layout.frame, layout.stack, layout.values
+    trace = values.get("cpw_trace_width", 0.48)
+    gap = _pcb_cpw_gap(layout, analysis_settings)
+    half_w = WAVE_PORT_HALF_WIDTH_MM
+    relief = values.get("route_clearence", 0.3)
+    y_lo = stack.pcb_bottom - stack.copper_thickness
+    y_hi = stack.pcb_copper_top + relief + WAVE_PORT_LID_EMBED_MM
+    y_mid = (stack.pcb_top + stack.pcb_copper_top) / 2.0
+    z_lo = frame.z_offset - half_w
+    count = int(values.get("port_count", 2))
+
+    caps: List[str] = []
+    names: List[str] = []
+    for index in range(count):
+        sign = -1.0 if index == 0 else 1.0
+        port_name = f"port_{index + 1}"
+        x_port = frame.x_offset + sign * inner_edge
+        x_cap_lo = x_port - WAVE_PORT_CAP_THICKNESS_MM if sign < 0 else x_port
+        cap = hfss.modeler.create_box(
+            origin=[x_cap_lo, y_lo, z_lo],
+            sizes=[WAVE_PORT_CAP_THICKNESS_MM, y_hi - y_lo, 2.0 * half_w],
+            name=f"{port_name}_cap",
+            material="pec",
+        )
+        if not cap:
+            raise PortPlacementError(f"Could not create PEC backing block for {port_name}.")
+        cap.solve_inside = False
+        caps.append(cap.name)
+
+    for target in ("vacuum", "pcb_substrate"):
+        if caps and target in hfss.modeler.object_names:
+            hfss.modeler.subtract(target, caps, keep_originals=True)
+
+    # Subtract surrounding metal bodies from each PEC cap so HFSS never sees
+    # conductor-on-conductor solid intersections (material override only handles
+    # metal-in-dielectric).
+    conductors = [
+        name for name in ("pcb_copper_top", "pcb_copper_bottom", "pcb_vias", "lid_inside", "box")
+        if name in hfss.modeler.object_names
+    ]
+    if conductors:
+        for cap_name in caps:
+            hfss.modeler.subtract(cap_name, conductors, keep_originals=True)
+
+    for index in range(count):
+        sign = -1.0 if index == 0 else 1.0
+        port_name = f"port_{index + 1}"
+        x_port = frame.x_offset + sign * inner_edge
+        sheet = hfss.modeler.create_rectangle(
+            orientation="YZ",
+            origin=[x_port, y_lo, z_lo],
+            sizes=[y_hi - y_lo, 2.0 * half_w],
+            name=f"{port_name}_sheet",
+        )
+        if not sheet:
+            raise PortPlacementError(f"Could not create wave port sheet for {port_name}.")
+        start = frame.point(sign * inner_edge, trace / 2.0 + gap, y_mid)
+        stop = frame.point(sign * inner_edge, trace / 2.0, y_mid)
+        try:
+            made = hfss.wave_port(
+                assignment=sheet.name, integration_line=[start, stop],
+                modes=1, impedance=impedance, name=port_name, renormalize=True,
+            )
+        except Exception as exc:
+            raise PortPlacementError(f"Could not create wave port {port_name} at u={sign * inner_edge:.3f} mm: {exc}") from exc
+        if not made:
+            raise PortPlacementError(f"HFSS refused wave port {port_name} at u={sign * inner_edge:.3f} mm.")
+        log(
+            f"CPW wave port {port_name} at u={sign * inner_edge:.3f} mm: "
+            f"{2 * half_w:g} mm wide, PEC-backed, renormalised to {impedance:g} ohm."
+        )
+        names.append(port_name)
+    return names
+
 
 def _launch_lumped_ports(hfss, layout, impedance: float, log, as_rlc: bool = False) -> List[str]:
     """A lumped port under the trace at each end of the CPW.
