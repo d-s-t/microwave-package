@@ -489,8 +489,9 @@ class TestWebappCadPcbOnlyAndMultiport(_RunsRootCase):
         )
         self.assertEqual(status_data["combos"][combo_id], "done,done,skipped,skipped,skipped,skipped,skipped")
 
-        # /runs.json reports 1/1 done and CAD+PCB-only pill.
-        runs_data = self.client.get("/runs.json").get_json()
+        # /runs.json reports 1/1 done and CAD+PCB-only pill (and preserves PR #160 payload shape).
+        runs_payload = self.client.get("/runs.json").get_json()
+        runs_data = runs_payload["runs"] if isinstance(runs_payload, dict) else runs_payload
         entry = next(r for r in runs_data if r["run_id"] == run.run_id)
         self.assertEqual(entry["done"], 1)
         self.assertEqual(entry["total"], 1)
