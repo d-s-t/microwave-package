@@ -1220,80 +1220,14 @@ def _build_chip_copper(
     chip_half_s: float,
     chip_trace: float,
     chip_gap: float,
+    chip_connections: Optional[str] = None,
 ) -> Tuple[List[Tuple[float, float, float, float, float]], List[List[Tuple[float, float]]]]:
-    """4-sided die launch stubs and single-contour notched coplanar ground."""
-    from . import constraints
+    """4-sided die CPW routing (connected pairs + stubs) and hole-free ground."""
+    from . import chip_routing
 
-    copper_l = chip_half_l - constraints.CHIP_COPPER_INSET
-    copper_s = chip_half_s - constraints.CHIP_COPPER_INSET
-    gnd_inner = chip_trace / 2.0 + chip_gap
-
-    # Cap stub length so perpendicular notches near corners never collide.
-    max_t_x = max((abs(p.chip_edge_y) for p in ports if p.side in ("-x", "+x")), default=0.0)
-    max_t_y = max((abs(p.chip_edge_x) for p in ports if p.side in ("-y", "+y")), default=0.0)
-    safe_stub_x = copper_l - (max_t_y + 2.0 * gnd_inner + 0.05) if max_t_y > 0 else copper_l * 0.4
-    safe_stub_y = copper_s - (max_t_x + 2.0 * gnd_inner + 0.05) if max_t_x > 0 else copper_s * 0.4
-    stub_len = min(CHIP_STUB_LENGTH, 0.35 * min(copper_l, copper_s), safe_stub_x, safe_stub_y)
-    stub_len = max(0.35, stub_len)
-    notch_depth = stub_len + gnd_inner
-
-    traces: List[Tuple[float, float, float, float, float]] = []
-    for p in ports:
-        ix, iy = float(p.inboard_dir[0]), float(p.inboard_dir[1])
-        x1, y1 = float(p.chip_edge_x), float(p.chip_edge_y)
-        x2, y2 = x1 + stub_len * ix, y1 + stub_len * iy
-        traces.append((x1, y1, x2, y2, chip_trace))
-
-    # Build one single hole-free CCW polygon around the die copper perimeter
-    # with rectangular CPW clearance notches bitten out at every launch stub.
-    poly: List[Tuple[float, float]] = []
-
-    # Bottom edge (-y): x from -copper_l to +copper_l
-    poly.append((-copper_l, -copper_s))
-    for p in sorted((p for p in ports if p.side == "-y"), key=lambda p: p.chip_edge_x):
-        tx = float(p.chip_edge_x)
-        poly.extend([
-            (tx - gnd_inner, -copper_s),
-            (tx - gnd_inner, -copper_s + notch_depth),
-            (tx + gnd_inner, -copper_s + notch_depth),
-            (tx + gnd_inner, -copper_s),
-        ])
-
-    # Right edge (+x): y from -copper_s to +copper_s
-    poly.append((copper_l, -copper_s))
-    for p in sorted((p for p in ports if p.side == "+x"), key=lambda p: p.chip_edge_y):
-        ty = float(p.chip_edge_y)
-        poly.extend([
-            (copper_l, ty - gnd_inner),
-            (copper_l - notch_depth, ty - gnd_inner),
-            (copper_l - notch_depth, ty + gnd_inner),
-            (copper_l, ty + gnd_inner),
-        ])
-
-    # Top edge (+y): x from +copper_l down to -copper_l
-    poly.append((copper_l, copper_s))
-    for p in sorted((p for p in ports if p.side == "+y"), key=lambda p: -p.chip_edge_x):
-        tx = float(p.chip_edge_x)
-        poly.extend([
-            (tx + gnd_inner, copper_s),
-            (tx + gnd_inner, copper_s - notch_depth),
-            (tx - gnd_inner, copper_s - notch_depth),
-            (tx - gnd_inner, copper_s),
-        ])
-
-    # Left edge (-x): y from +copper_s down to -copper_s
-    poly.append((-copper_l, copper_s))
-    for p in sorted((p for p in ports if p.side == "-x"), key=lambda p: -p.chip_edge_y):
-        ty = float(p.chip_edge_y)
-        poly.extend([
-            (-copper_l, ty + gnd_inner),
-            (-copper_l + notch_depth, ty + gnd_inner),
-            (-copper_l + notch_depth, ty - gnd_inner),
-            (-copper_l, ty - gnd_inner),
-        ])
-
-    poly = _dedup_points(poly, closed=True)
-    return traces, [poly]
+    return chip_routing.route_chip_copper(
+        ports, chip_half_l, chip_half_s, chip_trace, chip_gap, chip_connections,
+    )
 
 
 def _build_multiport_vias(
@@ -1440,12 +1374,17 @@ def _build_multiport_vias(
     return shield_vias, stitch_vias
 
 
-def build_ports_plan(values: Dict[str, float], params: Dict[str, float]) -> Dict[str, Any]:
+def build_ports_plan(
+    values: Dict[str, float],
+    params: Dict[str, float],
+    chip_connections: Optional[str] = None,
+) -> Dict[str, Any]:
     """Complete precomputed geometry for a 4-sided multi-port board."""
-    from . import constraints, smp
+    from . import chip_routing, constraints, smp
 
     ports = list(_get_port_layout(values))
     port_count = len(ports)
+    parsed_connections = chip_routing.parse_chip_connections(chip_connections, port_count)
     half_l = float(params.get("pcb_length", values.get("pcb_length", 50.0))) / 2.0
     half_s = float(params.get("pcb_side", values.get("pcb_side", 25.0))) / 2.0
     pcb_r = float(params.get("pcb_corner_radius", 0.0))
@@ -1502,6 +1441,7 @@ def build_ports_plan(values: Dict[str, float], params: Dict[str, float]) -> Dict
         chip_gap = float(params["chip_cpw_gap"])
         chip_traces, chip_regions = _build_chip_copper(
             ports, chip_half_l, chip_half_s, chip_trace, chip_gap,
+            chip_connections=chip_connections,
         )
 
     shield_vias, stitch_vias = _build_multiport_vias(ports, package_traces, params)
@@ -1509,6 +1449,7 @@ def build_ports_plan(values: Dict[str, float], params: Dict[str, float]) -> Dict
     return {
         "port_count": port_count,
         "ports": ports,
+        "chip_connections": parsed_connections,
         "package_traces": package_traces,
         "package_regions": package_regions,
         "chip_traces": chip_traces,
@@ -1703,6 +1644,7 @@ def generate_for_combo(
     values: Dict[str, float],
     materials: Optional[Dict[str, str]] = None,
     log: Callable[[str], None] = logger.info,
+    chip_connections: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Regenerate the boards for one combination and leave a copper.txt
     in `combo_dir`. Returns (ok, reason).
@@ -1717,7 +1659,7 @@ def generate_for_combo(
     layout cannot be built should be recorded and skipped, exactly as a
     failed STEP already is, not abort the whole sweep.
     """
-    from . import constraints
+    from . import chip_routing, constraints
     from .. import paths
 
     # Cheaper to refuse here than to let Altium build a board that is
@@ -1726,11 +1668,20 @@ def generate_for_combo(
     reason = constraints.check_layout(values, materials.get("mat_pcb"), materials.get("mat_chip"))
     if reason:
         return False, f"layout cannot be built: {reason}"
+    port_count = _get_port_count(values)
+    cc_error = chip_routing.validate_chip_connections(port_count, chip_connections)
+    if cc_error:
+        return False, f"layout cannot be built: {cc_error}"
     try:
         params = build_params(
             values,
             mat_pcb=materials.get("mat_pcb", "Rogers TMM 10i (tm)"),
             mat_chip=materials.get("mat_chip", "silicon"),
+        )
+        ports_plan = (
+            build_ports_plan(values, params, chip_connections=chip_connections)
+            if port_count > 2
+            else None
         )
     except (ValueError, KeyError) as exc:
         # One combination whose gap cannot be solved is that combination's
@@ -1767,8 +1718,8 @@ def generate_for_combo(
         )
 
         ports_file = paths.ALTIUM_OUT_DIR / "ports.txt"
-        if _get_port_count(values) > 2:
-            write_ports_file(str(ports_file), build_ports_plan(values, params))
+        if ports_plan is not None:
+            write_ports_file(str(ports_file), ports_plan)
         else:
             with contextlib.suppress(OSError):
                 if ports_file.is_file():
@@ -1852,7 +1803,8 @@ def _file_digest(path) -> str:
 
 
 def board_fingerprint(values: Dict[str, float],
-                      materials: Optional[Dict[str, str]] = None) -> Optional[str]:
+                      materials: Optional[Dict[str, str]] = None,
+                      chip_connections: Optional[str] = None) -> Optional[str]:
     """What decides this combination's boards, as one string; None if unknown.
 
     The parameters the generator reads, after the same derivation
@@ -1863,7 +1815,7 @@ def board_fingerprint(values: Dict[str, float],
     fingerprint get the same copper.txt and bonds.txt.
     """
     from .. import paths
-    from . import bonds as bond_layout, smp
+    from . import bonds as bond_layout, chip_routing, smp
 
     read = _names_the_generator_reads(str(paths.ALTIUM_GENERATOR))
     if not read:
@@ -1877,6 +1829,8 @@ def board_fingerprint(values: Dict[str, float],
         )
         bond_list = bond_layout.layout(values, params["pcb_cpw_gap"], params["chip_cpw_gap"],
                                params.get("chip_pad_gap"))
+        port_count = _get_port_count(values)
+        parsed_cc = chip_routing.parse_chip_connections(chip_connections, port_count)
     except Exception:
         return None
     identity = {
@@ -1885,12 +1839,15 @@ def board_fingerprint(values: Dict[str, float],
         "footprint": [str(paths.ALTIUM_SMP_LIBRARY), smp.FOOTPRINT],
         "scripts": [_file_digest(paths.ALTIUM_GENERATOR), _file_digest(paths.ALTIUM_COPPER_EXPORTER)],
     }
-    if _get_port_count(values) > 2:
+    if port_count > 2:
         ports = _get_port_layout(values)
         identity["ports"] = [
             [p.designator, p.side, p.x, p.y, p.angle_deg, list(p.fanout_waypoints)]
             for p in ports
         ]
+        identity["chip_connections"] = [list(pair) for pair in parsed_cc]
+    elif parsed_cc != [(1, 2)]:
+        identity["chip_connections"] = [list(pair) for pair in parsed_cc]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
 
 
