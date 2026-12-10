@@ -1120,8 +1120,10 @@ Function ViaObstructed(Board : IPCB_Board; X, Y, Dia, MinGap : Double) : Boolean
 Var
     It       : IPCB_SpatialIterator;
     Prim     : IPCB_Primitive;
+    Trk      : IPCB_Track;
     Cx, Cy, Half : TCoord;
     Relevant : Boolean;
+    TX1, TY1, TX2, TY2, TDX, TDY, TLen2, TT, TDist, TrackLim : Double;
 Begin
     Result := False;
     Cx   := MMsToCoord(X);
@@ -1208,10 +1210,38 @@ Begin
 
         If Relevant Then
         Begin
-            If (Cx + Half >= Prim.BoundingRectangle.Left)   And
-               (Cx - Half <= Prim.BoundingRectangle.Right)  And
-               (Cy + Half >= Prim.BoundingRectangle.Bottom) And
-               (Cy - Half <= Prim.BoundingRectangle.Top) Then
+            If Prim.ObjectId = eTrackObject Then
+            Begin
+                { True point-to-segment distance for tracks: a 45-degree fanout
+                  segment has a large axis-aligned BoundingRectangle that would
+                  otherwise wipe out its entire flanking shield-via fence and
+                  nearby stitching vias. }
+                Trk := Prim;
+                TX1 := CoordToMMs(Trk.X1);
+                TY1 := CoordToMMs(Trk.Y1);
+                TX2 := CoordToMMs(Trk.X2);
+                TY2 := CoordToMMs(Trk.Y2);
+                TDX := TX2 - TX1;
+                TDY := TY2 - TY1;
+                TLen2 := TDX * TDX + TDY * TDY;
+                If TLen2 > 1e-12 Then
+                Begin
+                    TT := ((X - TX1) * TDX + (Y - TY1) * TDY) / TLen2;
+                    If TT < 0.0 Then TT := 0.0
+                    Else If TT > 1.0 Then TT := 1.0;
+                End
+                Else
+                    TT := 0.0;
+                TDist := Sqrt((X - (TX1 + TT * TDX)) * (X - (TX1 + TT * TDX))
+                              + (Y - (TY1 + TT * TDY)) * (Y - (TY1 + TT * TDY)));
+                TrackLim := CoordToMMs(Trk.Width) / 2.0 + Dia / 2.0 + MinGap - GapTolerance;
+                If TDist < TrackLim Then
+                    Result := True;
+            End
+            Else If (Cx + Half >= Prim.BoundingRectangle.Left)   And
+                    (Cx - Half <= Prim.BoundingRectangle.Right)  And
+                    (Cy + Half >= Prim.BoundingRectangle.Bottom) And
+                    (Cy - Half <= Prim.BoundingRectangle.Top) Then
                 Result := True;
         End;
         Prim := It.NextPCBObject;

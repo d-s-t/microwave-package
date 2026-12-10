@@ -574,6 +574,15 @@ class TestDelphiScriptMultiPort(unittest.TestCase):
         lattice_pos = self.gen_code.index("Procedure AddMultiPortViaLattice(")
         self.assertLess(tally_pos, lattice_pos)
 
+    def test_via_obstructed_uses_segment_distance_for_tracks(self):
+        # 45-degree fanout tracks must not use axis-aligned BoundingRectangle in ViaObstructed.
+        via_fn_start = self.gen_code.index("Function ViaObstructed(")
+        via_fn_end = self.gen_code.index("Function TryVia(", via_fn_start)
+        via_fn = self.gen_code[via_fn_start:via_fn_end]
+        self.assertIn("If Prim.ObjectId = eTrackObject Then", via_fn)
+        self.assertIn("CoordToMMs(Trk.X1)", via_fn)
+        self.assertIn("CoordToMMs(Trk.Width)", via_fn)
+
 
 if __name__ == "__main__":
     unittest.main()
