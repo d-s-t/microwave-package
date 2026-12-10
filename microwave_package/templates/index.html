@@ -475,17 +475,22 @@
     {% if vias_off_ticked %}checked{% endif %}> Vias off (no vias at all)</label>
   {% endif %}
 
+  <h4>On-chip port connections</h4>
+  <p class="muted">Optional comma-separated port pairs routed across the die (e.g.
+    <code>1-2,3-4,5-6</code> for 6-port, <code>1-2,6-8</code> for 8-port, or <code>none</code> for
+    open pads). Leave blank for the default (<code>1-2</code> on 2-port boards; open pads on 6/8-port
+    boards). Crossing routes are rejected before anything is built.</p>
+  <label>Chip connections
+    <input type="text" name="chip_connections" id="chip-connections"
+           placeholder="e.g. 1-2,3-4,5-6 or none"
+           value="{{ settings.get('chip_connections') or '' }}"></label>
+
   <h4>CAD + PCB only (skip HFSS)</h4>
   <p class="muted">Tick to build only local SolidWorks STEP files, Altium PCB layouts,
     manufacturing/Gerber/fab-drawing previews, and layout previews &mdash; skipping AEDT model building
-    and remote HFSS simulation. Automatically enabled and enforced whenever <code>port_count &gt; 2</code>
-    (e.g. 6-port or 8-port designs), which are not supported on remote HFSS.</p>
+    and remote HFSS simulation. Opt-in for any supported port count (2, 6, or 8 ports).</p>
   <label><input type="checkbox" name="skip_hfss" id="skip-hfss" value="1"
     {% if settings.get('skip_hfss') %}checked{% endif %}> CAD + PCB only (skip AEDT &amp; remote HFSS)</label>
-  <p class="note-box" id="multiport-hfss-note" hidden role="status">
-    <strong>Multi-port mode (<code>port_count &gt; 2</code>):</strong>
-    CAD + PCB only is automatically enabled. Remote HFSS and AEDT model building are disabled for multi-port runs.
-  </p>
 
   {% set materials = settings.materials or {} %}
   {% macro material_field(key, label, options) %}
@@ -546,7 +551,7 @@
     <p class="muted setting-note">Every combination is solved as an Eigenmode run first and then a
       Driven Modal run (two runs, linked on their pages -- an HFSS design has one solution type).
       The driven sweep gets fine frequency windows around each eigenmode, and the S21 plot shows the
-      eigenmodes as markers. Untick to solve just the type picked below. Needs port_count = 2.</p>
+      eigenmodes as markers. Untick to solve just the type picked below. Supports port_count = 2, 6, or 8.</p>
     {% for type in solution_types %}
     <label class="solve-choice">
       <input type="radio" name="solution_type" value="{{ type.value }}"
@@ -560,7 +565,7 @@
   <fieldset class="solve-settings" data-solution-type="{{ type.value }}"
             {% if type.value != current_solution_type %}hidden{% endif %}>
     <legend>{{ type.label }} settings</legend>
-    {% for field in solve_fields[type.value] %}{{ solve_field(field) }}{% endfor %}
+    {% for field in solve_fields[type.value] %}{% if field.name != 'chip_connections' %}{{ solve_field(field) }}{% endif %}{% endfor %}
   </fieldset>
   {% endfor %}
 
@@ -731,61 +736,6 @@
   document.querySelectorAll('input[name="solution_type"], #run-both, #skip-hfss').forEach(function (el) {
     el.addEventListener('change', sync);
   });
-
-  // Auto-enable and lock CAD+PCB-only mode whenever port_count > 2.
-  (function () {
-    var portInput = document.getElementById('range_port_count');
-    var skipBox = document.getElementById('skip-hfss');
-    var note = document.getElementById('multiport-hfss-note');
-    if (!portInput || !skipBox) { return; }
-    var userChecked = skipBox.checked;
-
-    function parseNumbers(text) {
-      text = (text || '').trim();
-      if (!text) {
-        var ph = Number(portInput.placeholder);
-        return isNaN(ph) ? [] : [ph];
-      }
-      if (text.indexOf(':') !== -1) {
-        var parts = text.split(':').map(Number);
-        if (parts.length < 2 || parts.length > 3 || parts.some(isNaN)) { return []; }
-        var step = parts.length === 3 ? parts[2] : 1;
-        if (!step) { return [parts[0]]; }
-        var out = [];
-        for (var v = parts[0]; step > 0 ? v <= parts[1] + 1e-9 : v >= parts[1] - 1e-9; v += step) {
-          out.push(v);
-          if (out.length > 200) { break; }
-        }
-        return out;
-      }
-      return text.split(',').map(function (s) { return Number(s.trim()); }).filter(function (n) { return !isNaN(n); });
-    }
-
-    function syncMultiport() {
-      var vals = parseNumbers(portInput.value);
-      var multi = vals.some(function (v) { return v > 2; });
-      skipBox.dataset.autoLocked = multi ? '1' : '';
-      if (note) { note.hidden = !multi; }
-      if (multi) {
-        skipBox.checked = true;
-      } else {
-        skipBox.checked = userChecked;
-      }
-      sync();
-    }
-
-    skipBox.addEventListener('change', function () {
-      if (skipBox.dataset.autoLocked === '1') {
-        skipBox.checked = true;
-      } else {
-        userChecked = skipBox.checked;
-      }
-      sync();
-    });
-    portInput.addEventListener('input', syncMultiport);
-    portInput.addEventListener('change', syncMultiport);
-    syncMultiport();
-  })();
   sync();
 })();
 

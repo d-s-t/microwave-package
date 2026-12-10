@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
+import re
 import signal
 import sys
 import threading
@@ -32,6 +34,7 @@ from typing import Callable, Dict, List, Optional
 from ansys_analyze_common import queue_common
 
 from . import paths, solver_presets
+from .design import smp
 from .design.sweep import (
     SweepParameter, expand_values, pin_bare_board_pedestal, pin_switches, split_swept_and_fixed,
 )
@@ -163,9 +166,80 @@ def _has_multiport(port_counts) -> bool:
     return any(float(c) > 2.0 for c in port_counts)
 
 
+_CHIP_PAIR_RE = re.compile(r"^\s*(\d+)\s*-\s*(\d+)\s*$")
+
+
+def _fallback_validate_chip_connections(port_count: int, spec: Optional[str]) -> Optional[str]:
+    """Validate `chip_connections` syntax, port range, duplicates, self-loops,
+    and planar non-crossing around the die perimeter when `design.chip_routing`
+    is not yet installed."""
+    text = (spec or "").strip()
+    if not text or text.lower() == "none":
+        return None
+    if port_count not in smp.SUPPORTED_PORT_COUNTS:
+        return (
+            f"chip_connections is only supported for port_count in "
+            f"{smp.SUPPORTED_PORT_COUNTS}, not {port_count}."
+        )
+    tokens = text.split(",")
+    pairs: List[tuple] = []
+    used = set()
+    for raw in tokens:
+        match = _CHIP_PAIR_RE.match(raw)
+        if not match:
+            return (
+                f"Invalid chip_connections entry {raw!r} in {spec!r}: expected comma-separated "
+                "port pairs like '1-2,3-4,5-6' or 'none'."
+            )
+        a, b = int(match.group(1)), int(match.group(2))
+        if a < 1 or a > port_count or b < 1 or b > port_count:
+            return (
+                f"chip_connections pair {a}-{b} references a port outside 1..{port_count}."
+            )
+        if a == b:
+            return f"chip_connections pair {a}-{b} cannot connect a port to itself."
+        for port_id in (a, b):
+            if port_id in used:
+                return f"chip_connections uses port {port_id} more than once."
+            used.add(port_id)
+        pairs.append((min(a, b), max(a, b)))
+
+    layout = smp.port_layout({"port_count": float(port_count)})
+    ccw = sorted(layout, key=lambda p: math.atan2(p.chip_edge_y, p.chip_edge_x))
+    pos = {p.port_id: idx for idx, p in enumerate(ccw)}
+    chords = [tuple(sorted((pos[a], pos[b]))) + (a, b) for a, b in pairs]
+    for idx_i in range(len(chords)):
+        u1, v1, a1, b1 = chords[idx_i]
+        for idx_j in range(idx_i + 1, len(chords)):
+            u2, v2, a2, b2 = chords[idx_j]
+            if (u1 < u2 < v1 < v2) or (u2 < u1 < v2 < v1):
+                return (
+                    f"chip_connections pairs {a1}-{b1} and {a2}-{b2} cross on the "
+                    f"{port_count}-port die and cannot be routed on a single layer."
+                )
+    return None
+
+
+def validate_chip_connections(port_count: int, spec: Optional[str]) -> Optional[str]:
+    """Validate an on-chip routing specification against `port_count`.
+
+    Delegates to `design.chip_routing.validate_chip_connections` when available,
+    falling back to the identical local planar chord check otherwise.
+    """
+    try:
+        from .design import chip_routing
+        validator = getattr(chip_routing, "validate_chip_connections", None)
+    except ImportError:
+        validator = None
+    if callable(validator):
+        return validator(port_count, spec)
+    return _fallback_validate_chip_connections(port_count, spec)
+
+
 def _assert_remote_hfss_allowed_for_run(run: Run) -> None:
     """Hard guard before starting any remote-HFSS stages: no buildable combination
-    with port_count != 2 (or a CAD+PCB-only run) may proceed to remote HFSS."""
+    with an unsupported port_count (outside (2, 6, 8)) or a CAD+PCB-only run may
+    proceed to remote HFSS."""
     for combo_id, combo in (run.state.get("combos") or {}).items():
         if combo.get("skip_reason"):
             continue
@@ -383,7 +457,7 @@ def _run_stages(run: Run, queue: Optional["queue_common.QueuePaths"], log=logger
         )
         return
 
-    # Hard safety guard: never touch the remote queue or start AEDT for port_count != 2.
+    # Hard safety guard: never touch the remote queue or start AEDT for unsupported port counts.
     _assert_remote_hfss_allowed_for_run(run)
 
     # Combinations whose geometry is built but which could not be handed
@@ -415,7 +489,7 @@ def _run_stages(run: Run, queue: Optional["queue_common.QueuePaths"], log=logger
         block. If it somehow hasn't (a very slow share), waiting for it
         beats deferring a handoff that would have gone through.
         """
-        # Hard guard before touching the remote queue: port_count != 2 and
+        # Hard guard before touching the remote queue: unsupported port counts and
         # CAD+PCB-only runs must never reach queue_common.write_task_atomically.
         model_builder._assert_remote_hfss_allowed(run, combo_id)
 
@@ -594,7 +668,7 @@ DEFAULT_ANALYSIS_SETTINGS = {
     "run_both": True,
     # Build only local CAD (SolidWorks STEP), Altium PCB, manufacturing
     # previews, and layout preview -- skipping AEDT model building and remote
-    # HFSS queueing. Auto-enabled and enforced whenever port_count > 2.
+    # HFSS queueing. Opt-in for any supported port_count (2, 6, or 8).
     "skip_hfss": False,
     "aedt_version": None,
     "student_version": True,
@@ -662,8 +736,7 @@ def create_run(sweep_params, analysis_settings: dict, parameter_defaults=None) -
     parameter_defaults = pin_bare_board_pedestal(
         sweep_params, parameter_defaults, run_manager.equation_file_values())
     port_counts = run_manager.parameter_values_for("port_count", sweep_params, parameter_defaults)
-    auto_cad_pcb_only = _has_multiport(port_counts)
-    cad_pcb_only = is_cad_pcb_only(analysis_settings) or auto_cad_pcb_only
+    cad_pcb_only = is_cad_pcb_only(analysis_settings)
     if cad_pcb_only:
         analysis_settings = {
             **analysis_settings,
@@ -684,6 +757,14 @@ def create_run(sweep_params, analysis_settings: dict, parameter_defaults=None) -
             complaint = registry.get(solution_type).validate(port_counts)
             if complaint:
                 raise ValueError(complaint)
+    chip_conn_spec = str(analysis_settings.get("chip_connections") or "").strip()
+    if chip_conn_spec:
+        for pc in port_counts:
+            pc_float = float(pc)
+            if pc_float.is_integer() and int(pc_float) in smp.SUPPORTED_PORT_COUNTS:
+                err = validate_chip_connections(int(pc_float), chip_conn_spec)
+                if err:
+                    raise ValueError(err)
     # The whole run is refused here, before anything is made, when a combination cannot be
     # built: vents in every run (constraints.check_vents), and a pedestal recess the copper
     # cannot close (constraints.check_recess_copper). The recess check is gated on Altium, as
@@ -696,21 +777,11 @@ def create_run(sweep_params, analysis_settings: dict, parameter_defaults=None) -
         return companion.create_pair(sweep_params, analysis_settings, parameter_defaults)[1]
     run = Run.create(sweep_params, analysis_settings, parameter_defaults)
     if cad_pcb_only:
-        if auto_cad_pcb_only:
-            multi = ", ".join(
-                f"{c:g}" for c in sorted({float(c) for c in port_counts if float(c) > 2.0})
-            )
-            note = (
-                f"CAD+PCB-only mode (no remote HFSS): automatically enabled because "
-                f"port_count = {multi} is greater than 2. Only local SolidWorks CAD, "
-                "Altium PCB, manufacturing files, and layout preview are generated."
-            )
-        else:
-            note = (
-                "CAD+PCB-only mode (no remote HFSS): AEDT model building and remote HFSS "
-                "queueing are skipped. Only local SolidWorks CAD, Altium PCB, "
-                "manufacturing files, and layout preview are generated."
-            )
+        note = (
+            "CAD+PCB-only mode (no remote HFSS): AEDT model building and remote HFSS "
+            "queueing are skipped. Only local SolidWorks CAD, Altium PCB, "
+            "manufacturing files, and layout preview are generated."
+        )
         run.config.setdefault("notes", []).append(note)
         run.save_config()
     return run
@@ -777,6 +848,7 @@ def build_analysis_settings(args: argparse.Namespace) -> dict:
         "sweep_points": args.sweep_points,
         "port_impedance_ohm": args.port_impedance_ohm,
         "reference_plane": args.reference_plane,
+        "chip_connections": getattr(args, "chip_connections", ""),
         "aedt_version": args.aedt_version,
         "student_version": args.student_version,
         "graphical": args.graphical,
@@ -868,10 +940,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Solve only --solution-type. By default every combination is solved twice, "
              "as an Eigenmode run and then a Driven Modal run on the same geometry.")
     parser.add_argument(
+        "--chip-connections", default="", metavar="SPEC",
+        help="On-chip port-to-port routing pairs (e.g. '1-2,3-4,5-6' for 6-port, '1-2,6-8' for "
+             "8-port, or 'none' for open pads). Blank uses the default (1-2 for 2-port, open "
+             "pads for 6/8-port).",
+    )
+    parser.add_argument(
         "--skip-hfss", "--cad-pcb-only", dest="skip_hfss", action="store_true", default=False,
         help="Run in CAD+PCB-only mode: generate local SolidWorks STEP, Altium PCB, "
              "manufacturing previews, and layout preview without building an AEDT model "
-             "or queueing to remote HFSS. Automatically enabled whenever port_count > 2.")
+             "or queueing to remote HFSS (opt-in for any port_count).",
+    )
     # Shared.
     # The five solver settings a preset sets (the two delta ones are below):
     # None means "not given", so the preset or the solver default fills them in.

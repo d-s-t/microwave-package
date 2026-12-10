@@ -24,10 +24,10 @@ import plotly.graph_objects as go
 from . import plotting
 
 # The ports whose reflection a Smith chart can show, and their columns in
-# the results table. S21 and S12 are transmission, not reflection, and sit
-# outside the unit circle's meaning, so they are not offered.
-PORTS = {"s11": ("s11_db", "s11_deg"), "s22": ("s22_db", "s22_deg")}
-PORT_LABELS = {"s11": "S11", "s22": "S22"}
+# the results table. Transmissions (S21, S31, ...) sit outside the unit
+# circle's meaning, so only diagonal reflection ports (S11..S88) are offered.
+PORTS = {f"s{i}{i}": (f"s{i}{i}_db", f"s{i}{i}_deg") for i in range(1, 9)}
+PORT_LABELS = {f"s{i}{i}": f"S{i}{i}" for i in range(1, 9)}
 DEFAULT_PORT = "s11"
 
 # The constant-resistance and constant-reactance circles drawn on the grid,

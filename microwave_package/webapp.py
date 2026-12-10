@@ -517,6 +517,10 @@ def _solve_settings_from_form(form) -> dict:
                 "Ignoring %s=%r from the form: not a valid %s. Using %r.",
                 field["name"], raw, field["kind"], field["default"],
             )
+    # On-chip routing pairs apply to the Altium die layout regardless of
+    # solution type (Eigenmode, DrivenModal, or CAD+PCB-only).
+    if "chip_connections" in form:
+        settings["chip_connections"] = form.get("chip_connections", "").strip()
     return settings
 
 
@@ -1907,7 +1911,10 @@ def _smith_options(df) -> list:
     as for an eigenmode-only run."""
     if df is None:
         return []
-    return [{"value": port, "label": smith.PORT_LABELS[port]} for port in smith.available_ports(df)]
+    return [
+        {"value": port, "label": smith.PORT_LABELS.get(port, port.upper())}
+        for port in smith.available_ports(df)
+    ]
 
 
 def _port_impedance_ohm(run) -> float:

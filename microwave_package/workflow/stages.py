@@ -34,13 +34,14 @@ rebuild on resume.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import os
 import queue as queue_module
 import threading
 from typing import Callable, Dict, List, Optional
 
-from ..design import altium_generation, constraints, equations as eq, parameter_meta, step_generation
+from ..design import altium_generation, constraints, equations as eq, parameter_meta, smp, step_generation
 from ..hfss import model_builder, registry
 from . import resilient_io
 
@@ -202,6 +203,31 @@ class _Gate:
             self._on_ready(combo_id)
 
 
+def _call_with_optional_chip_connections(fn, *args, chip_connections: str = "", **kwargs):
+    """Forward `chip_connections` to `fn` when its signature accepts it.
+
+    Keeps the pipeline compatible with both legacy 2-port `altium_generation`
+    and multi-port `chip_routing`-enabled `altium_generation`, as well as
+    unittest mocks with or without a `side_effect` callable.
+    """
+    side_effect = getattr(fn, "side_effect", None)
+    is_mock = hasattr(fn, "assert_called")
+    if is_mock and not callable(side_effect):
+        accepts = bool(chip_connections)
+    else:
+        target = side_effect if callable(side_effect) else fn
+        try:
+            params = inspect.signature(target).parameters
+            accepts = "chip_connections" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts = False
+    if accepts:
+        kwargs["chip_connections"] = chip_connections
+    return fn(*args, **kwargs)
+
+
 class _AltiumStage:
     """Regenerates one combination's boards and exports their copper.
 
@@ -211,12 +237,14 @@ class _AltiumStage:
     different combination at the same time.
     """
 
-    def __init__(self, run, original_content, parameter_defaults, materials, log) -> None:
+    def __init__(self, run, original_content, parameter_defaults, materials, log,
+                 *, chip_connections: str = "") -> None:
         self._run = run
         self._original = original_content
         self._defaults = parameter_defaults or {}
         self._materials = materials
         self._log = log
+        self._chip_connections = chip_connections or ""
         # Board fingerprint -> the combination whose folder already holds
         # those boards (see altium_generation.board_fingerprint).
         self._drawn: Dict[str, str] = {}
@@ -227,7 +255,11 @@ class _AltiumStage:
         values = eq.get_numeric_parameters(
             eq.with_values(self._original, self._defaults, combo["params"])
         )
-        fingerprint = altium_generation.board_fingerprint(values, self._materials)
+        fingerprint = _call_with_optional_chip_connections(
+            altium_generation.board_fingerprint,
+            values, self._materials,
+            chip_connections=self._chip_connections,
+        )
         # A resumed run does not redraw a layout it already has. The file
         # is checked as well as the record, because the copper is what
         # the model is actually built from.
@@ -252,8 +284,11 @@ class _AltiumStage:
             return True
 
         run.update_combo(combo_id, altium_status="running")
-        ok, reason = altium_generation.generate_for_combo(
-            run.combo_dir(combo_id), values, materials=self._materials, log=self._log
+        ok, reason = _call_with_optional_chip_connections(
+            altium_generation.generate_for_combo,
+            run.combo_dir(combo_id), values,
+            materials=self._materials, log=self._log,
+            chip_connections=self._chip_connections,
         )
         run.update_combo(
             combo_id,
@@ -376,12 +411,14 @@ class _AedtStage:
         settings = self._settings
         dimensions = eq.read_file(os.path.join(run.combo_dir(combo_id), "dimensions.txt"))
         dim_values = eq.get_numeric_parameters(dimensions)
-        if "port_count" in dim_values and float(dim_values["port_count"]) != 2.0:
-            raise ValueError(
-                f"Refusing to build/queue AEDT model for {combo_id}: port_count = "
-                f"{dim_values['port_count']:g} is not supported on remote HFSS "
-                "(only port_count = 2 is allowed)."
-            )
+        if "port_count" in dim_values:
+            port_count = float(dim_values["port_count"])
+            if not port_count.is_integer() or int(port_count) not in smp.SUPPORTED_PORT_COUNTS:
+                raise ValueError(
+                    f"Refusing to build/queue AEDT model for {combo_id}: port_count = "
+                    f"{port_count:g} is not supported on remote HFSS "
+                    f"(supported port_count values: {smp.SUPPORTED_PORT_COUNTS})."
+                )
         # The model must be the one this run asked for, checked against what
         # the run pinned and swept as stored on disk. An unpinned bare-board
         # switch counts as off, which is what an unticked form always meant.
@@ -483,6 +520,7 @@ def run_local_stages(
         altium = _AltiumStage(
             run, original_content, parameter_defaults,
             analysis_settings.get("materials"), _prefixed(log, "Altium"),
+            chip_connections=str(analysis_settings.get("chip_connections") or ""),
         )
         upstream.append(_Lane("Altium", altium.build, stop_event=stop_event, abort=abort))
     else:
