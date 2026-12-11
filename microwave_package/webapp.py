@@ -1374,6 +1374,13 @@ def run_status(run_id):
     tdr_ports = tdr.available_ports(tdr_df) if tdr_ready else []
     tdr_can_generate, _ = (False, None) if cad_pcb_only else tdr_queue.can_generate_tdr(run)
     tdr_job = None if cad_pcb_only else tdr_queue.QUEUE.get(run.run_id)
+    smith_options = [] if cad_pcb_only else _smith_options(df)
+    plot_kinds = _run_plot_kinds(plot_exists, smith_options, tdr_ready, tdr_can_generate)
+    tdr_busy = bool(tdr_job and tdr_job.get("state") in ("queued", "running"))
+    default_plot_kind = (
+        "tdr" if (tdr_busy and any(k["value"] == "tdr" for k in plot_kinds))
+        else (plot_kinds[0]["value"] if plot_kinds else "cartesian")
+    )
     title_chips = list(run_facets.title_chips(inputs, run.run_dir))
     if cad_pcb_only:
         title_chips.append("CAD+PCB only (no HFSS)")
@@ -1411,6 +1418,8 @@ def run_status(run_id):
         is_stopping=_is_stopping(run_id),
         driven_elsewhere=elsewhere,
         plot_exists=plot_exists,
+        plot_kinds=plot_kinds,
+        default_plot_kind=default_plot_kind,
         tdr_ready=tdr_ready,
         tdr_combos=tdr_combos,
         tdr_ports=tdr_ports,
@@ -1426,7 +1435,7 @@ def run_status(run_id):
         meta=parameter_meta,
         has_common_dimensions=os.path.exists(os.path.join(run.run_dir, "common_dimensions.txt")),
         axis_options=options,
-        smith_options=[] if cad_pcb_only else _smith_options(df),
+        smith_options=smith_options,
         default_x=axes["x"],
         default_y=axes["y"],
         default_color=axes["color"] or "",
@@ -1917,6 +1926,18 @@ def _smith_options(df) -> list:
     ]
 
 
+def _run_plot_kinds(plot_exists: bool, smith_options: list, tdr_ready: bool, tdr_can_generate: bool) -> list:
+    """Plot modes offered on a run's Results section."""
+    kinds = []
+    if plot_exists:
+        kinds.append({"value": "cartesian", "label": "Cartesian"})
+        if smith_options:
+            kinds.append({"value": "smith", "label": "Smith chart"})
+    if tdr_ready or tdr_can_generate:
+        kinds.append({"value": "tdr", "label": "TDR"})
+    return kinds
+
+
 def _port_impedance_ohm(run) -> float:
     """The reference a run's S-parameters were computed against, for the
     ohm readout of a Smith chart. Matches the solver's own default."""
@@ -1948,6 +1969,9 @@ def run_plot(run_id):
     the whole page (the embedded plotly.js is far and away the largest
     thing on it).
     """
+    if request.args.get("view") == "tdr":
+        return run_tdr_plot(run_id)
+
     run = Run.load(run_id)
     df = _results_frame(run)
     if df is None:
@@ -1979,13 +2003,15 @@ def run_plot(run_id):
             plotlyjs_src=url_for("plotly_js"),
         ), mimetype="text/html")
 
+    solution_type = registry.solution_type_of(run.config.get("analysis_settings", {}))
+    axes = plotting.default_axes(df, run.sweep_param_names, solution_type)
     html = plotting.figure_html(
         df,
         run.sweep_param_names,
-        x=request.args.get("x"),
-        y=request.args.get("y"),
-        color=request.args.get("color") or None,
-        solution_type=registry.solution_type_of(run.config.get("analysis_settings", {})),
+        x=request.args.get("x") or axes["x"],
+        y=request.args.get("y") or axes["y"],
+        color=request.args.get("color", axes["color"]) or None,
+        solution_type=solution_type,
         dark=request.args.get("theme") == "dark",
         plotlyjs_src=url_for("plotly_js"),
         mode_markers=(companion.mode_markers(run, df["combo_id"].unique())

@@ -163,18 +163,21 @@ class TestTdrWebappRoutes(unittest.TestCase):
         self.assertIn('class="tdr-generate"', page)
         self.assertIn("Generate TDR", page)
         self.assertNotIn('id="tdr-frame"', page)
+        self.assertIn('id="plot-frame"', page)
 
         eigen = _make_driven_run("Eigenmode", with_tdr=False)
         eigen_page = self.client.get(f"/runs/{eigen.run_id}").get_data(as_text=True)
         self.assertNotIn('id="tdr-generate-btn"', eigen_page)
 
-    def test_tdr_section_and_routes_when_tdr_exists(self):
+    def test_tdr_integrated_into_main_plot_and_routes_when_tdr_exists(self):
         run = _make_driven_run("DrivenModal", with_tdr=True)
         page = self.client.get(f"/runs/{run.run_id}").get_data(as_text=True)
         self.assertNotIn('id="tdr-generate-btn"', page)
-        self.assertIn('<h2 id="tdr">TDR</h2>', page)
-        self.assertIn('id="tdr-frame"', page)
+        self.assertNotIn('<h2 id="tdr">TDR</h2>', page)
+        self.assertNotIn('id="tdr-frame"', page)
+        self.assertIn('id="plot-frame"', page)
         self.assertIn(f"/runs/{run.run_id}/tdr.csv", page)
+        self.assertIn('data-plot-for="tdr"', page)
 
         plot_resp = self.client.get(f"/runs/{run.run_id}/tdr/plot?theme=dark&port=port_1")
         self.assertEqual(plot_resp.status_code, 200)
@@ -185,10 +188,98 @@ class TestTdrWebappRoutes(unittest.TestCase):
         self.assertIn("port_1", plot_html)
         self.assertNotIn("port_2", plot_html)
 
+        via_main_plot = self.client.get(f"/runs/{run.run_id}/plot?view=tdr&port=port_1")
+        self.assertEqual(via_main_plot.status_code, 200)
+        self.assertIn("port_1", via_main_plot.get_data(as_text=True))
+
         csv_resp = self.client.get(f"/runs/{run.run_id}/tdr.csv")
         self.assertEqual(csv_resp.status_code, 200)
         csv_text = csv_resp.get_data(as_text=True)
         self.assertIn("combo_id,time_ns,tdrz_port_1_ohm,tdrz_port_2_ohm", csv_text)
+
+    def test_driven_run_defaults_to_freq_s21_combo_and_bullet_plot_selector(self):
+        import re
+
+        run = _make_driven_run("DrivenModal", with_tdr=True)
+        os.makedirs(run.plots_dir, exist_ok=True)
+        rows = []
+        for cid in run.state["combos"]:
+            for f in (1.0, 2.0, 3.0):
+                rows.append({
+                    "freq_ghz": f,
+                    "s11_db": -15.0,
+                    "s11_deg": 0.0,
+                    "s21_db": -0.5,
+                    "s21_deg": -20.0,
+                    "s22_db": -16.0,
+                    "s22_deg": 5.0,
+                    "combo_id": cid,
+                    "pedestal_depth": 0.0 if "0" in cid else 0.5,
+                    "solution_type": "DrivenModal",
+                })
+        pd.DataFrame(rows).to_csv(os.path.join(run.plots_dir, "all_results.csv"), index=False)
+        with open(os.path.join(run.plots_dir, "modes_scatter_plot.html"), "w", encoding="utf-8") as handle:
+            handle.write("<html></html>")
+
+        page = self.client.get(f"/runs/{run.run_id}").get_data(as_text=True)
+
+        # Bullet select (radio group) placed just above parameter options.
+        self.assertIn('id="plot-kind-picker"', page)
+        self.assertLess(page.index('id="plot-kind-picker"'), page.index('id="plot-options"'))
+        self.assertRegex(page, r'<input type="radio" name="plot-kind" value="cartesian"[^>]*checked')
+        self.assertIn('<input type="radio" name="plot-kind" value="smith"', page)
+        self.assertIn('<input type="radio" name="plot-kind" value="tdr"', page)
+
+        # Default X=freq_ghz, Y=s21_db, Color=combo_id, with autocomplete=off.
+        x_block = re.search(r'<select id="axis-x"[^>]*>.*?</select>', page, re.S).group(0)
+        y_block = re.search(r'<select id="axis-y"[^>]*>.*?</select>', page, re.S).group(0)
+        c_block = re.search(r'<select id="axis-color"[^>]*>.*?</select>', page, re.S).group(0)
+        self.assertIn('autocomplete="off"', x_block)
+        self.assertIn('autocomplete="off"', y_block)
+        self.assertIn('autocomplete="off"', c_block)
+        self.assertIn('<option value="freq_ghz" selected>', x_block)
+        self.assertIn('<option value="s21_db" selected>', y_block)
+        self.assertIn('<option value="combo_id" selected>', c_block)
+
+        # Relevant options visibility: Cartesian active; Smith & TDR option groups hidden initially.
+        self.assertRegex(page, r'<span class="plot-opt-group" data-plot-for="cartesian"\s*>')
+        self.assertRegex(page, r'<span class="plot-opt-group" data-plot-for="smith"[^>]*hidden')
+        self.assertRegex(page, r'<span class="plot-opt-group" data-plot-for="tdr"[^>]*hidden')
+        self.assertIn('id="smith-port"', page)
+        self.assertIn('<option value="all" selected>All ports</option>', page)
+
+        # Direct /plot with no query args also defaults to freq_ghz, s21_db, combo_id.
+        plot_html = self.client.get(f"/runs/{run.run_id}/plot").get_data(as_text=True)
+        self.assertIn("S21 (dB)", plot_html)
+        self.assertIn("Frequency (GHz)", plot_html)
+
+    def test_compare_page_uses_bullet_plot_selector_and_s21_default(self):
+        import re
+
+        run_a = _make_driven_run("DrivenModal", with_tdr=False)
+        run_b = _make_driven_run("DrivenModal", with_tdr=False)
+        for run in (run_a, run_b):
+            os.makedirs(run.plots_dir, exist_ok=True)
+            pd.DataFrame([
+                {"freq_ghz": 1.0, "s11_db": -15.0, "s11_deg": 0.0, "s21_db": -0.4, "s21_deg": -10.0,
+                 "s22_db": -14.0, "s22_deg": 0.0, "combo_id": "c1", "pedestal_depth": 0.0,
+                 "solution_type": "DrivenModal"},
+                {"freq_ghz": 2.0, "s11_db": -12.0, "s11_deg": 10.0, "s21_db": -0.8, "s21_deg": -20.0,
+                 "s22_db": -11.0, "s22_deg": 5.0, "combo_id": "c1", "pedestal_depth": 0.0,
+                 "solution_type": "DrivenModal"},
+            ]).to_csv(os.path.join(run.plots_dir, "all_results.csv"), index=False)
+
+        page = self.client.get(f"/compare?runs={run_a.run_id},{run_b.run_id}").get_data(as_text=True)
+        self.assertIn('id="plot-kind-picker"', page)
+        self.assertLess(page.index('id="plot-kind-picker"'), page.index('id="plot-options"'))
+        self.assertIn('<input type="radio" name="plot-kind" value="cartesian"', page)
+        self.assertIn('<input type="radio" name="plot-kind" value="smith"', page)
+        self.assertIn('id="smith-port"', page)
+        x_block = re.search(r'<select id="axis-x"[^>]*>.*?</select>', page, re.S).group(0)
+        y_block = re.search(r'<select id="axis-y"[^>]*>.*?</select>', page, re.S).group(0)
+        self.assertIn('<option value="freq_ghz" selected>', x_block)
+        self.assertIn('<option value="s21_db" selected>', y_block)
+        self.assertRegex(page, r'<span class="plot-opt-group" data-plot-for="smith"[^>]*hidden')
 
     def test_generate_tdr_post_and_status_json(self):
         run = _make_driven_run("DrivenModal", with_tdr=False)

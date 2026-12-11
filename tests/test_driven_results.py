@@ -234,8 +234,15 @@ class TestPlottingDrivenResults(unittest.TestCase):
             registry.get("DrivenModal").default_axes(df, ["pedestal_depth"]),
         )
 
-    def test_a_driven_run_opens_on_frequency_against_s11(self):
+    def test_a_driven_run_opens_on_frequency_against_s21(self):
         axes = plotting.default_axes(self._driven_frame(), ["pedestal_depth"])
+        self.assertEqual(axes["x"], "freq_ghz")
+        self.assertEqual(axes["y"], "s21_db")
+        self.assertEqual(axes["color"], "combo_id")
+
+    def test_a_driven_run_falls_back_to_s11_when_s21_is_missing(self):
+        df = self._driven_frame().drop(columns=["s21_db"])
+        axes = plotting.default_axes(df, ["pedestal_depth"], "DrivenModal")
         self.assertEqual(axes["x"], "freq_ghz")
         self.assertEqual(axes["y"], "s11_db")
         self.assertEqual(axes["color"], "combo_id")
@@ -256,7 +263,8 @@ class TestPlottingDrivenResults(unittest.TestCase):
         df = self._driven_frame().drop(columns=["solution_type"])
         axes = plotting.default_axes(df, [], "DrivenModal")
         self.assertEqual(axes["x"], "freq_ghz")
-        self.assertEqual(axes["y"], "s11_db")
+        self.assertEqual(axes["y"], "s21_db")
+        self.assertEqual(axes["color"], "combo_id")
 
     def test_an_eigenmode_run_keeps_the_axes_it_had(self):
         axes = plotting.default_axes(self._eigen_frame(), ["pedestal_depth"])

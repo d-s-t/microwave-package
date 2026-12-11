@@ -265,44 +265,61 @@
 {% endif %}
 
 <h3>Plot</h3>
+{% if smith_options %}
+<div class="plot-kind-picker" id="plot-kind-picker" role="radiogroup" aria-label="Plot">
+  <span class="picker-label">Plot</span>
+  <label class="bullet-option">
+    <input type="radio" name="plot-kind" value="cartesian" autocomplete="off" checked>
+    <span>Cartesian</span>
+  </label>
+  <label class="bullet-option">
+    <input type="radio" name="plot-kind" value="smith" autocomplete="off">
+    <span>Smith chart</span>
+  </label>
+</div>
+{% endif %}
 {% if axis_options %}
-<div class="axis-picker">
-  <label for="axis-x">X</label>
-  <select id="axis-x">
-    {% for option in axis_options %}
-    <option value="{{ option.value }}" {% if option.value == default_x %}selected{% endif %}>{{ option.label }}</option>
-    {% endfor %}
-  </select>
-  <label for="axis-y">Y</label>
-  <select id="axis-y">
-    {% for option in axis_options %}
-    <option value="{{ option.value }}" {% if option.value == default_y %}selected{% endif %}>{{ option.label }}</option>
-    {% endfor %}
-  </select>
-  <label for="axis-color">Colour</label>
-  <select id="axis-color">
-    <option value="" {% if not default_color %}selected{% endif %}>(none)</option>
-    {% for option in axis_options %}
-    <option value="{{ option.value }}" {% if option.value == default_color %}selected{% endif %}>{{ option.label }}</option>
-    {% endfor %}
-  </select>
-  <label for="axis-symbol" title="What the shape of each point stands for -- the dash of each line when the plot is a curve (a frequency sweep)">Shape</label>
-  <select id="axis-symbol">
-    <option value="">(one shape)</option>
-    {% for option in axis_options %}
-    <option value="{{ option.value }}" {% if option.value == (saved_options.symbol if saved_options.symbol is defined else run_column) %}selected{% endif %}>{{ option.label }}</option>
-    {% endfor %}
-  </select>
-  {% if smith_options %}
-  <label for="plot-kind" title="Plot the reflection coefficient on a Smith chart instead of X against Y">Plot</label>
-  <select id="plot-kind">
-    <option value="">Cartesian</option>
-    {% for option in smith_options %}
-    <option value="{{ option.value }}">Smith chart {{ option.label }}</option>
-    {% endfor %}
-  </select>
+<div class="axis-picker" id="plot-options">
+  <span class="plot-opt-group" data-plot-for="cartesian">
+    <label for="axis-x">X</label>
+    <select id="axis-x" autocomplete="off">
+      {% for option in axis_options %}
+      <option value="{{ option.value }}" {% if option.value == default_x %}selected{% endif %}>{{ option.label }}</option>
+      {% endfor %}
+    </select>
+    <label for="axis-y">Y</label>
+    <select id="axis-y" autocomplete="off">
+      {% for option in axis_options %}
+      <option value="{{ option.value }}" {% if option.value == default_y %}selected{% endif %}>{{ option.label }}</option>
+      {% endfor %}
+    </select>
+    <label for="axis-color">Colour</label>
+    <select id="axis-color" autocomplete="off">
+      <option value="" {% if not default_color %}selected{% endif %}>(none)</option>
+      {% for option in axis_options %}
+      <option value="{{ option.value }}" {% if option.value == default_color %}selected{% endif %}>{{ option.label }}</option>
+      {% endfor %}
+    </select>
+    <label for="axis-symbol" title="What the shape of each point stands for -- the dash of each line when the plot is a curve (a frequency sweep)">Shape</label>
+    <select id="axis-symbol" autocomplete="off">
+      <option value="">(one shape)</option>
+      {% for option in axis_options %}
+      <option value="{{ option.value }}" {% if option.value == (saved_options.symbol if saved_options.symbol is defined else run_column) %}selected{% endif %}>{{ option.label }}</option>
+      {% endfor %}
+    </select>
+    <button type="button" id="swap-axes" title="Swap the X and Y axes">&#8646; swap</button>
+  </span>
+  {% if smith_options|length > 1 %}
+  <span class="plot-opt-group" data-plot-for="smith" hidden>
+    <label for="smith-port">Port</label>
+    <select id="smith-port" autocomplete="off">
+      <option value="all" selected>All ports</option>
+      {% for option in smith_options %}
+      <option value="{{ option.value }}">{{ option.label }}</option>
+      {% endfor %}
+    </select>
+  </span>
   {% endif %}
-  <button type="button" id="swap-axes" title="Swap the X and Y axes">&#8646; swap</button>
   <button type="button" id="reset-zoom" title="Forget the zoom (double-clicking the figure does the same)">reset zoom</button>
 </div>
 {% endif %}
@@ -370,9 +387,24 @@
   var x = document.getElementById("axis-x");
   var y = document.getElementById("axis-y");
   var colour = document.getElementById("axis-color");
-  var kind = document.getElementById("plot-kind");
+  var kindPicker = document.getElementById("plot-kind-picker");
+  var optionsBar = document.getElementById("plot-options");
+  var smithPort = document.getElementById("smith-port");
   var symbol = document.getElementById("axis-symbol");
   var base = "{{ url_for('compare_plot') }}";
+
+  function currentPlotKind() {
+    var checked = document.querySelector('input[name="plot-kind"]:checked');
+    return checked ? checked.value : "cartesian";
+  }
+
+  function syncPlotOptions(kind) {
+    if (!optionsBar) { return; }
+    optionsBar.querySelectorAll(".plot-opt-group").forEach(function (el) {
+      var targets = (el.dataset.plotFor || "").split(/\s+/);
+      el.hidden = targets.indexOf(kind) === -1;
+    });
+  }
 
   var zoom = PlotZoom(frame);
 
@@ -413,14 +445,14 @@
   }
 
   function renderPlot(state) {
+    var kind = currentPlotKind();
+    syncPlotOptions(kind);
     var params = new URLSearchParams({ runs: runsParam, order: runsParam, theme: window.themeIsDark() ? "dark" : "light" });
     aliasParams(params);
-    zoom.setKey([x ? x.value : "", y ? y.value : "", kind ? kind.value : ""].join("|"));
+    var sPort = smithPort ? smithPort.value : "all";
+    zoom.setKey([kind, kind === "smith" ? sPort : (x ? x.value : "") + "|" + (y ? y.value : "")].join("|"));
     if (x && y) { params.set("x", x.value); params.set("y", y.value); }
-    // A Smith chart takes its port instead of the axes, which go grey.
-    var smithPort = kind ? kind.value : "";
-    if (x && y) { x.disabled = y.disabled = !!smithPort; }
-    if (smithPort) { params.set("view", "smith"); params.set("port", smithPort); }
+    if (kind === "smith") { params.set("view", "smith"); params.set("port", sPort); }
     // sent even when empty: "(none)" is a choice, and a missing colour
     // means "whatever the comparison opens on"
     if (colour) { params.set("color", colour.value); }
@@ -602,7 +634,8 @@
     if (x) { options.x = x.value; }
     if (y) { options.y = y.value; }
     if (colour) { options.color = colour.value; }
-    if (kind) { options.kind = kind.value; }
+    options.kind = currentPlotKind();
+    if (smithPort) { options.port = smithPort.value; }
     if (symbol) { options.symbol = symbol.value; }
     options.filters = filterState();
     return options;
@@ -648,7 +681,21 @@
         select.value = value;
       }
     }
-    set(x, savedOptions.x); set(y, savedOptions.y); set(colour, savedOptions.color); set(kind, savedOptions.kind); if (savedOptions.symbol !== undefined) { set(symbol, savedOptions.symbol); }
+    set(x, savedOptions.x); set(y, savedOptions.y); set(colour, savedOptions.color);
+    if (savedOptions.symbol !== undefined) { set(symbol, savedOptions.symbol); }
+    var savedKind = savedOptions.kind;
+    var savedPort = savedOptions.port;
+    if (savedKind === "s11" || savedKind === "s22") {
+      savedPort = savedKind;
+      savedKind = "smith";
+    } else if (savedKind === "") {
+      savedKind = "cartesian";
+    }
+    if (savedKind) {
+      var radio = document.querySelector('input[name="plot-kind"][value="' + savedKind + '"]');
+      if (radio) { radio.checked = true; }
+    }
+    set(smithPort, savedPort);
     var filters = savedOptions.filters || {};
     Object.keys(filters).forEach(function (column) {
       boxes(column).forEach(function (b) { b.checked = filters[column].indexOf(b.value) !== -1; });
@@ -674,7 +721,12 @@
       });
     }
   }
-  [x, y, colour, kind, symbol].forEach(function (select) {
+  if (kindPicker) {
+    kindPicker.addEventListener("change", function (event) {
+      if (event.target && event.target.name === "plot-kind") { renderPlot(filterState()); }
+    });
+  }
+  [x, y, colour, smithPort, symbol].forEach(function (select) {
     if (select) { select.addEventListener("change", function () { renderPlot(filterState()); }); }
   });
   var swap = document.getElementById("swap-axes");

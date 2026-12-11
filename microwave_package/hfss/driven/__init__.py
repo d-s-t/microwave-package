@@ -149,21 +149,21 @@ RESULT_FIELDS: Dict[str, str] = {
 def default_axes(df, swept_columns: List[str]) -> Dict[str, Optional[str]]:
     """A driven run reads along the band.
 
-    Frequency across the bottom, S11 up the side (falling back to the first
-    available transmission or reflection S-parameter), one curve per
+    Frequency across the bottom, S21 up the side (falling back to S11 or
+    the first available transmission or reflection S-parameter), one curve per
     combination -- because the shape of the curve IS the result, and
     comparing combinations means overlaying them.
     """
     import re
 
-    y_col = "s11_db"
-    if "s11_db" not in df.columns:
-        if "s21_db" in df.columns:
-            y_col = "s21_db"
-        else:
-            s_db = [c for c in df.columns if re.match(r"^s([1-9])([1-9])_db$", str(c))]
-            trans = [c for c in s_db if c[1] != c[2]]
-            y_col = trans[0] if trans else (s_db[0] if s_db else "s21_db")
+    if "s21_db" in df.columns:
+        y_col = "s21_db"
+    elif "s11_db" in df.columns:
+        y_col = "s11_db"
+    else:
+        s_db = [c for c in df.columns if re.match(r"^s([1-9])([1-9])_db$", str(c))]
+        trans = [c for c in s_db if c[1] != c[2]]
+        y_col = trans[0] if trans else (s_db[0] if s_db else "s21_db")
     return {
         "x": "freq_ghz",
         "y": y_col,
