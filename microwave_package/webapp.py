@@ -50,7 +50,7 @@ from .hfss.driven import windows as fine_windows
 # into that solver directly rather than the registry pretending every
 # solver has a view like it.
 from .hfss.eigenmode import fields as eigenmode_fields
-from .workflow import (compare, companion, saved_compares, field_images, manufacturing, plotting, queue_hold, resilient_io,
+from .workflow import (compare, companion, cutlines, saved_compares, field_images, manufacturing, plotting, queue_hold, resilient_io,
                        run_facets, run_manager, smith, solver_status, tdr_queue)
 from .workflow.run_manager import Run
 
@@ -650,6 +650,7 @@ def _runs_for_display(runs: list) -> list:
             # Whether its sweeps converged, in words: ok, warning, failed or unknown.
             "solver_status": solver,
             "name": name,
+            "started_at": started.strftime("%Y-%m-%dT%H:%M:%S") if started else "",
             "date_text": date_text,
             "started_ago": _fmt_ago(started),
             "stage_display": _run_stage_display(stage, r.get("failed", 0), going,
@@ -677,12 +678,77 @@ def _run_filter_options(runs: list) -> dict:
     }
 
 
+def _cutline_view(record: dict) -> dict:
+    return {**record, "date_text": _fmt_dt(_parse_dt(record.get("at")))}
+
+
+def _cutlines_for_display() -> list:
+    return [_cutline_view(c) for c in cutlines.list_cutlines()]
+
+
+def _interleave_history(runs: list, cutline_rows: list, recent_rows: int = RECENT_ROWS) -> list:
+    """Merge newest-first runs and cutlines chronologically for the run table.
+
+    Each cutline is placed immediately before the first run whose timestamp is
+    older than or equal to the cutline's `at` (and after newer runs); cutlines
+    older than all runs go at the bottom. Any cutline that lands past the last
+    default-visible run when runs are folded behind "Show N more" is marked
+    `extra=True` so it folds away with the older runs.
+    """
+    runs_more = sum(1 for i, run in enumerate(runs) if i >= recent_rows and not run["active"])
+    has_visible_after = [False] * (len(runs) + 1)
+    for i in range(len(runs) - 1, -1, -1):
+        is_visible = i < recent_rows or bool(runs[i]["active"])
+        has_visible_after[i] = is_visible or has_visible_after[i + 1]
+
+    items = []
+    r_idx = 0
+    c_idx = 0
+    while c_idx < len(cutline_rows) and r_idx < len(runs):
+        run = runs[r_idx]
+        cutline = cutline_rows[c_idx]
+        run_at = run.get("started_at") or ""
+        if not run_at or run_at <= cutline["at"]:
+            items.append({
+                "kind": "cutline",
+                "cutline": cutline,
+                "extra": runs_more > 0 and not has_visible_after[r_idx],
+            })
+            c_idx += 1
+        else:
+            items.append({
+                "kind": "run",
+                "run": run,
+                "extra": r_idx >= recent_rows and not run["active"],
+            })
+            r_idx += 1
+    while r_idx < len(runs):
+        run = runs[r_idx]
+        items.append({
+            "kind": "run",
+            "run": run,
+            "extra": r_idx >= recent_rows and not run["active"],
+        })
+        r_idx += 1
+    while c_idx < len(cutline_rows):
+        items.append({
+            "kind": "cutline",
+            "cutline": cutline_rows[c_idx],
+            "extra": runs_more > 0,
+        })
+        c_idx += 1
+    return items
+
+
 @app.route("/runs.json")
 def runs_json():
     """The run list's live data. The index page polls this to keep each
-    run's progress bar, stage and filter words current without reloading
-    the form."""
-    return jsonify(_runs_for_display(Run.list_runs()))
+    run's progress bar, stage, filter words and cutlines current without
+    reloading the form."""
+    return jsonify(
+        runs=_runs_for_display(Run.list_runs()),
+        cutlines=_cutlines_for_display(),
+    )
 
 
 @app.route("/")
@@ -690,6 +756,7 @@ def index():
     content = eq.read_file(str(paths.DEFAULT_EQUATIONS_FILE))
     parameters = eq.get_numeric_parameters(content)
     runs = _runs_for_display(Run.list_runs())
+    cutlines_list = _cutlines_for_display()
     saved_list = saved_compares.listing()
     settings, values, loaded_from = _form_starting_point(
         request.args.get("from_run"), request.args.get("combo")
@@ -702,6 +769,8 @@ def index():
         parameters=parameters,
         groups=parameter_meta.grouped(parameters),
         runs=runs,
+        cutlines=cutlines_list,
+        history_rows=_interleave_history(runs, cutlines_list),
         run_filter=_run_filter_options(runs),
         recent_rows=RECENT_ROWS,
         # What "Show N more" folds away: every run past the newest few, unless it is running.
@@ -2414,6 +2483,75 @@ def compare_saved_rename(compare_id):
 def compare_saved_delete(compare_id):
     if not saved_compares.delete(compare_id):
         return jsonify(error="No such saved comparison."), 404
+    return jsonify(ok=True)
+
+
+def _cutline_payload():
+    if request.is_json:
+        data = request.get_json(silent=True)
+        if data is not None:
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object.")
+            return data
+        return {}
+    return request.form
+
+
+def _wants_html_redirect() -> bool:
+    return not _wants_json() and "text/html" in request.headers.get("Accept", "")
+
+
+@app.route("/cutlines", methods=["GET"])
+def cutlines_list():
+    return jsonify(cutlines=_cutlines_for_display())
+
+
+@app.route("/cutlines", methods=["POST"])
+def cutlines_create():
+    try:
+        body = _cutline_payload()
+        record = cutlines.create_cutline(body.get("message"), at=body.get("at"))
+    except ValueError as error:
+        if _wants_html_redirect():
+            return redirect(url_for("index", error=str(error)) + "#runs")
+        return jsonify(error=str(error)), 400
+    if _wants_html_redirect():
+        return redirect(url_for("index") + "#runs")
+    return jsonify(_cutline_view(record)), 201
+
+
+@app.route("/cutlines/<cutline_id>", methods=["POST", "PATCH", "PUT"])
+def cutlines_update(cutline_id):
+    try:
+        body = _cutline_payload()
+        kwargs = {}
+        if "message" in body:
+            kwargs["message"] = body.get("message")
+        if "at" in body:
+            kwargs["at"] = body.get("at")
+        record = cutlines.update_cutline(cutline_id, **kwargs)
+    except ValueError as error:
+        if _wants_html_redirect():
+            return redirect(url_for("index", error=str(error)) + "#runs")
+        return jsonify(error=str(error)), 400
+    if record is None:
+        if _wants_html_redirect():
+            return redirect(url_for("index", error="No such cutline.") + "#runs")
+        return jsonify(error="No such cutline."), 404
+    if _wants_html_redirect():
+        return redirect(url_for("index") + "#runs")
+    return jsonify(_cutline_view(record))
+
+
+@app.route("/cutlines/<cutline_id>/delete", methods=["POST"])
+@app.route("/cutlines/<cutline_id>", methods=["DELETE"])
+def cutlines_delete(cutline_id):
+    if not cutlines.delete_cutline(cutline_id):
+        if _wants_html_redirect():
+            return redirect(url_for("index", error="No such cutline.") + "#runs")
+        return jsonify(error="No such cutline."), 404
+    if _wants_html_redirect():
+        return redirect(url_for("index") + "#runs")
     return jsonify(ok=True)
 
 

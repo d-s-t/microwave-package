@@ -119,6 +119,10 @@ FIELDS: List[Dict[str, Any]] = [
         "name": "launch_connectors", "label": "Connectors (lumped planes)", "kind": "select",
         "default": ports.CONNECTORS_KEPT, "options": ports.CONNECTOR_MODES,
     },
+    {
+        "name": "launch_port_style", "label": "Launch port style", "kind": "select",
+        "default": ports.DEFAULT_LAUNCH_PORT_STYLE, "options": ports.LAUNCH_PORT_STYLES,
+    },
 ]
 
 RESULT_FIELDS: Dict[str, str] = {

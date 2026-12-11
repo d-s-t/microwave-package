@@ -740,7 +740,7 @@ class FieldPartPages(RunsRoot):
 
     def test_a_part_is_listed_on_the_run_page_as_part_of_it_not_as_a_run(self):
         child = self.going()
-        listed = {entry["run_id"] for entry in self.client.get("/runs.json").get_json()}
+        listed = {entry["run_id"] for entry in self.client.get("/runs.json").get_json()["runs"]}
         self.assertIn(self.parent.run_id, listed)
         self.assertNotIn(child.run_id, listed)
         redirect = self.client.get(f"/runs/{child.run_id}")

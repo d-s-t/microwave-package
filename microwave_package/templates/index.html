@@ -184,6 +184,7 @@
 {# The data-* words are what the filter bar matches (see the run list script). #}
 <tr class="run-row{% if extra %} run-extra{% endif %}" tabindex="0"
     data-run-id="{{ r.run_id }}" data-active="{{ '1' if r.active else '0' }}"
+    data-started-at="{{ r.started_at or '' }}"
     data-href="{{ url_for('run_status', run_id=r.run_id) }}"
     data-substrate="{{ r.facets.substrate }}" data-chip="{{ r.facets.chip }}"
     data-pedestal="{{ r.facets.pedestal }}" data-shape="{{ r.facets.shape }}"
@@ -213,6 +214,28 @@
   <td><span class="pill {{ r.stage_display.kind }}">{{ r.stage_display.label }}</span></td>
 </tr>
 {% for part in r.open_parts %}{{ part_row(r, part, extra) }}{% endfor %}
+{%- endmacro %}
+
+{% macro cutline_row(c, extra=false) -%}
+<tr class="cutline-row{% if extra %} cutline-extra{% endif %}"
+    data-cutline-id="{{ c.id }}"
+    data-at="{{ c.at }}"
+    data-date-text="{{ c.date_text }}"
+    data-message="{{ c.message }}"
+    data-search="{{ (c.message ~ ' ' ~ c.date_text ~ ' ' ~ c.at)|lower }}"{% if extra %} hidden{% endif %}>
+  <td colspan="5">
+    <div class="cutline-inner">
+      <span class="cutline-rule" aria-hidden="true"></span>
+      <span class="cutline-badge" title="Cutline marker">&#9986; Cutline</span>
+      <span class="cutline-time">{{ c.date_text }}</span>
+      <span class="cutline-message">{{ c.message }}</span>
+      <span class="cutline-actions">
+        <button type="button" class="cutline-btn cutline-edit" data-cutline-edit="{{ c.id }}">Edit</button>
+        <button type="button" class="cutline-btn cutline-delete" data-cutline-delete="{{ c.id }}">Delete</button>
+      </span>
+    </div>
+  </td>
+</tr>
 {%- endmacro %}
 
 <section id="saved-compares">
@@ -255,7 +278,17 @@
 
 <section id="runs">
 <h2>Runs</h2>
-{% if runs %}
+<form id="cutline-add-form" class="cutline-add-bar" method="post" action="{{ url_for('cutlines_create') }}">
+  <label class="cutline-add-msg">Add cutline
+    <input type="text" id="cutline-message" name="message" placeholder="e.g. fix the PCB trace" maxlength="500" required>
+  </label>
+  <label class="cutline-add-at">When <span class="muted">(blank = now)</span>
+    <input type="datetime-local" id="cutline-at" name="at" step="1">
+  </label>
+  <button type="submit" class="mini" id="cutline-add-btn">Add cutline</button>
+  <span class="cutline-error" id="cutline-add-error" role="alert" hidden></span>
+</form>
+{% if runs or cutlines %}
 {# Narrow the list by what each run was built with. The controls sit outside
    any <form>, so Enter in the search box only searches. The script shows
    this bar; without it there are no controls that do nothing. #}
@@ -288,7 +321,11 @@
 <thead><tr><th class="pick"><span class="visually-hidden">Compare</span></th>
   <th>Run</th><th>Swept</th><th>Progress</th><th>Stage</th></tr></thead>
 <tbody>
-{% for r in runs %}{{ run_row(r, extra=(loop.index0 >= recent_rows and not r.active)) }}{% endfor %}
+{% for item in history_rows %}
+  {% if item.kind == "run" %}{{ run_row(item.run, extra=item.extra) }}
+  {% else %}{{ cutline_row(item.cutline, extra=item.extra) }}
+  {% endif %}
+{% endfor %}
 <tr class="filter-empty" id="filter-empty" hidden><td colspan="5">No run matches these filters.
   <button type="button" class="mini" id="filter-empty-clear">Clear the filters</button></td></tr>
 </tbody>
@@ -786,6 +823,42 @@
       var owner = owners[part.dataset.owner];
       part.hidden = !owner || owner.hidden;
     });
+    // Cutlines never count as runs, follow text search / matching runs when
+    // filtering, and fold away below the "Show N more" cutoff when collapsed.
+    var cutlineRows = [].slice.call(table.querySelectorAll('tr.cutline-row'));
+    if (active) {
+      var typed = (criteria.search || '').toLowerCase().split(/\s+/).filter(Boolean);
+      cutlineRows.forEach(function (row) {
+        var showCutline = shown > 0;
+        if (typed.length) {
+          var haystack = row.dataset.search || '';
+          showCutline = typed.every(function (word) { return haystack.indexOf(word) !== -1; });
+        }
+        row.classList.remove('cutline-extra');
+        row.classList.toggle('filtered-out', !showCutline);
+        row.hidden = !showCutline;
+      });
+    } else if (expanded || folded === 0) {
+      cutlineRows.forEach(function (row) {
+        row.classList.remove('cutline-extra', 'filtered-out');
+        row.hidden = false;
+      });
+    } else {
+      var tbody = table.tBodies[0];
+      var seenVisibleRun = false;
+      var children = tbody ? [].slice.call(tbody.children) : [];
+      for (var k = children.length - 1; k >= 0; k--) {
+        var el = children[k];
+        if (el.classList.contains('run-row')) {
+          if (!el.classList.contains('run-extra')) { seenVisibleRun = true; }
+        } else if (el.classList.contains('cutline-row')) {
+          var isExtra = !seenVisibleRun;
+          el.classList.remove('filtered-out');
+          el.classList.toggle('cutline-extra', isExtra);
+          el.hidden = isExtra;
+        }
+      }
+    }
     var noun = rows.length === 1 ? ' run' : ' runs';
     countText.textContent = active
       ? 'Showing ' + shown + ' of ' + rows.length + noun
@@ -1114,12 +1187,140 @@
     }
   }
 
-  function patch(runs) {
+  var lastCutlineSig = null;
+
+  function renderCutlineDisplay(row, c) {
+    row.classList.remove('editing');
+    var td = row.querySelector('td');
+    var inner = document.createElement('div');
+    inner.className = 'cutline-inner';
+    var rule = document.createElement('span');
+    rule.className = 'cutline-rule';
+    rule.setAttribute('aria-hidden', 'true');
+    var badge = document.createElement('span');
+    badge.className = 'cutline-badge';
+    badge.title = 'Cutline marker';
+    badge.textContent = '\u2702 Cutline';
+    var time = document.createElement('span');
+    time.className = 'cutline-time';
+    time.textContent = c.date_text || c.at || '';
+    var msg = document.createElement('span');
+    msg.className = 'cutline-message';
+    msg.textContent = c.message || '';
+    var actions = document.createElement('span');
+    actions.className = 'cutline-actions';
+    var editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'cutline-btn cutline-edit';
+    editBtn.dataset.cutlineEdit = c.id;
+    editBtn.textContent = 'Edit';
+    var delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'cutline-btn cutline-delete';
+    delBtn.dataset.cutlineDelete = c.id;
+    delBtn.textContent = 'Delete';
+    actions.appendChild(editBtn);
+    actions.appendChild(delBtn);
+    inner.appendChild(rule);
+    inner.appendChild(badge);
+    inner.appendChild(time);
+    inner.appendChild(msg);
+    inner.appendChild(actions);
+    td.replaceChildren(inner);
+  }
+
+  function applyCutlineData(row, c) {
+    row.dataset.cutlineId = c.id;
+    row.dataset.at = c.at || '';
+    row.dataset.dateText = c.date_text || '';
+    row.dataset.message = c.message || '';
+    row.dataset.search = ((c.message || '') + ' ' + (c.date_text || '') + ' ' + (c.at || '')).toLowerCase();
+  }
+
+  function syncCutlines(cutlines) {
+    var tbody = table.tBodies[0];
+    if (!tbody || !Array.isArray(cutlines)) { return; }
+    var existing = {};
+    table.querySelectorAll('tr.cutline-row').forEach(function (row) {
+      existing[row.dataset.cutlineId] = row;
+    });
+    var wanted = {};
+    cutlines.forEach(function (c) { wanted[c.id] = c; });
+    Object.keys(existing).forEach(function (cid) {
+      if (!wanted[cid]) {
+        existing[cid].parentNode.removeChild(existing[cid]);
+        delete existing[cid];
+      }
+    });
+    cutlines.forEach(function (c) {
+      var row = existing[c.id];
+      if (!row) {
+        row = document.createElement('tr');
+        row.className = 'cutline-row';
+        var td = document.createElement('td');
+        td.colSpan = 5;
+        row.appendChild(td);
+        applyCutlineData(row, c);
+        renderCutlineDisplay(row, c);
+        existing[c.id] = row;
+      } else {
+        var changed = row.dataset.at !== (c.at || '') ||
+          row.dataset.message !== (c.message || '') ||
+          row.dataset.dateText !== (c.date_text || '');
+        applyCutlineData(row, c);
+        if (changed && !row.classList.contains('editing')) {
+          renderCutlineDisplay(row, c);
+        }
+      }
+    });
+    var runRows = [].slice.call(tbody.querySelectorAll('tr.run-row'));
+    var sig = runRows.map(function (r) { return r.dataset.runId + '@' + (r.dataset.startedAt || ''); }).join('|') +
+      '::' + cutlines.map(function (c) { return c.id + '@' + c.at; }).join('|');
+    if (sig !== lastCutlineSig) {
+      lastCutlineSig = sig;
+      var emptyRow = document.getElementById('filter-empty');
+      var targets = [];
+      var rIdx = 0;
+      cutlines.forEach(function (c) {
+        var cRow = existing[c.id];
+        if (!cRow) { return; }
+        while (rIdx < runRows.length) {
+          var runAt = runRows[rIdx].dataset.startedAt || '';
+          if (!runAt || runAt <= c.at) { break; }
+          rIdx++;
+        }
+        targets.push({ row: cRow, anchor: rIdx < runRows.length ? runRows[rIdx] : emptyRow });
+      });
+      var prevAnchor = undefined;
+      var expectedNext = null;
+      for (var t = targets.length - 1; t >= 0; t--) {
+        var item = targets[t];
+        if (item.anchor !== prevAnchor) {
+          prevAnchor = item.anchor;
+          expectedNext = item.anchor;
+        }
+        if (expectedNext) {
+          if (item.row.nextSibling !== expectedNext) {
+            tbody.insertBefore(item.row, expectedNext);
+          }
+        } else if (item.row !== tbody.lastChild) {
+          tbody.appendChild(item.row);
+        }
+        expectedNext = item.row;
+      }
+    }
+  }
+  window.syncCutlines = syncCutlines;
+
+  function patch(payload) {
+    var runs = Array.isArray(payload) ? payload : (payload.runs || []);
+    var cutlines = Array.isArray(payload) ? null : (payload.cutlines || []);
     var byId = {};
     runs.forEach(function (r) { byId[r.run_id] = r; });
     table.querySelectorAll('tr[data-run-id]').forEach(function (row) {
       var r = byId[row.dataset.runId];
       if (!r) { return; }
+      row.dataset.startedAt = r.started_at || '';
       // The filter words follow the run: its stage changes while it runs.
       if (r.facets) {
         Object.keys(r.facets).forEach(function (facet) { row.dataset[facet] = r.facets[facet]; });
@@ -1165,9 +1366,130 @@
         if (window.syncComparePicks) { window.syncComparePicks(); }
       }
     });
+    if (cutlines !== null) { syncCutlines(cutlines); }
     // A run whose stage just changed may now match, or stop matching, the filter.
     if (window.refreshRunFilter) { window.refreshRunFilter(); }
   }
+
+  // Inline cutline edit & delete actions inside the runs table.
+  function openCutlineEdit(row) {
+    if (row.classList.contains('editing')) { return; }
+    row.classList.add('editing');
+    var td = row.querySelector('td');
+    var form = document.createElement('div');
+    form.className = 'cutline-edit-form';
+    var msgInput = document.createElement('input');
+    msgInput.type = 'text';
+    msgInput.className = 'cutline-edit-message';
+    msgInput.maxLength = 500;
+    msgInput.value = row.dataset.message || '';
+    msgInput.setAttribute('aria-label', 'Cutline message');
+    var atInput = document.createElement('input');
+    atInput.type = 'datetime-local';
+    atInput.className = 'cutline-edit-at';
+    atInput.step = '1';
+    atInput.value = row.dataset.at || '';
+    atInput.setAttribute('aria-label', 'Cutline timestamp');
+    var saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'mini cutline-save';
+    saveBtn.textContent = 'Save';
+    var cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'cutline-btn cutline-cancel';
+    cancelBtn.textContent = 'Cancel';
+    var errSpan = document.createElement('span');
+    errSpan.className = 'cutline-error';
+    errSpan.hidden = true;
+    form.appendChild(msgInput);
+    form.appendChild(atInput);
+    form.appendChild(saveBtn);
+    form.appendChild(cancelBtn);
+    form.appendChild(errSpan);
+    td.replaceChildren(form);
+    msgInput.focus();
+
+    function cancel() {
+      renderCutlineDisplay(row, {
+        id: row.dataset.cutlineId,
+        at: row.dataset.at,
+        date_text: row.dataset.dateText,
+        message: row.dataset.message
+      });
+    }
+
+    async function save() {
+      saveBtn.disabled = true;
+      errSpan.hidden = true;
+      try {
+        var res = await fetch('/cutlines/' + encodeURIComponent(row.dataset.cutlineId), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+          body: JSON.stringify({ message: msgInput.value, at: atInput.value })
+        });
+        var data = await res.json();
+        if (!res.ok) {
+          errSpan.textContent = data.error || 'Could not update cutline.';
+          errSpan.hidden = false;
+          saveBtn.disabled = false;
+          return;
+        }
+        applyCutlineData(row, data);
+        renderCutlineDisplay(row, data);
+        var listRes = await fetch("{{ url_for('cutlines_list') }}");
+        if (listRes.ok) {
+          var listData = await listRes.json();
+          lastCutlineSig = null;
+          syncCutlines(listData.cutlines || []);
+        }
+        if (window.refreshRunFilter) { window.refreshRunFilter(); }
+      } catch (e) {
+        errSpan.textContent = 'Failed to save cutline.';
+        errSpan.hidden = false;
+        saveBtn.disabled = false;
+      }
+    }
+
+    cancelBtn.addEventListener('click', cancel);
+    saveBtn.addEventListener('click', save);
+    form.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); save(); }
+      else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+    });
+  }
+
+  table.addEventListener('click', async function (event) {
+    var editBtn = event.target.closest('[data-cutline-edit]');
+    if (editBtn) {
+      var row = editBtn.closest('tr.cutline-row');
+      if (row) { openCutlineEdit(row); }
+      return;
+    }
+    var delBtn = event.target.closest('[data-cutline-delete]');
+    if (delBtn) {
+      var rowToDelete = delBtn.closest('tr.cutline-row');
+      if (!rowToDelete) { return; }
+      var msg = rowToDelete.dataset.message || 'this cutline';
+      if (!confirm('Delete cutline \u201c' + msg + '\u201d?')) { return; }
+      delBtn.disabled = true;
+      try {
+        var res = await fetch('/cutlines/' + encodeURIComponent(rowToDelete.dataset.cutlineId) + '/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+          body: '{}'
+        });
+        if (res.ok) {
+          if (rowToDelete.parentNode) { rowToDelete.parentNode.removeChild(rowToDelete); }
+          lastCutlineSig = null;
+          if (window.refreshRunFilter) { window.refreshRunFilter(); }
+        } else {
+          delBtn.disabled = false;
+        }
+      } catch (e) {
+        delBtn.disabled = false;
+      }
+    }
+  });
 
   async function poll() {
     try {
@@ -1176,6 +1498,53 @@
     } catch (e) { /* transient -- try again next tick */ }
   }
   setInterval(poll, 5000);
+})();
+
+// Add-cutline toolbar form: submits asynchronously so an open new-run form is
+// preserved, and reloads only when the runs table is not yet on the page.
+(function () {
+  var form = document.getElementById('cutline-add-form');
+  if (!form) { return; }
+  var msgInput = document.getElementById('cutline-message');
+  var atInput = document.getElementById('cutline-at');
+  var addBtn = document.getElementById('cutline-add-btn');
+  var errBox = document.getElementById('cutline-add-error');
+
+  form.addEventListener('submit', async function (event) {
+    event.preventDefault();
+    errBox.hidden = true;
+    addBtn.disabled = true;
+    try {
+      var res = await fetch(form.action, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ message: msgInput.value, at: atInput.value })
+      });
+      var data = await res.json();
+      if (!res.ok) {
+        errBox.textContent = data.error || 'Could not add cutline.';
+        errBox.hidden = false;
+        return;
+      }
+      msgInput.value = '';
+      atInput.value = '';
+      if (!document.querySelector('table.runs')) {
+        location.reload();
+        return;
+      }
+      var listRes = await fetch("{{ url_for('cutlines_list') }}");
+      if (listRes.ok && window.syncCutlines) {
+        var listData = await listRes.json();
+        window.syncCutlines(listData.cutlines || []);
+        if (window.refreshRunFilter) { window.refreshRunFilter(); }
+      }
+    } catch (e) {
+      errBox.textContent = 'Failed to add cutline.';
+      errBox.hidden = false;
+    } finally {
+      addBtn.disabled = false;
+    }
+  });
 })();
 </script>
 </body>

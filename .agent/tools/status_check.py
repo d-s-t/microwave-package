@@ -138,7 +138,10 @@ def hidden_parts(since):
 def webapp(base):
     try:
         with urllib.request.urlopen(base + "/runs.json", timeout=15) as r:
-            return json.load(r)
+            data = json.load(r)
+        if isinstance(data, dict):
+            return data.get("runs", [])
+        return data if isinstance(data, list) else None
     except (urllib.error.URLError, OSError, ValueError):
         return None
 

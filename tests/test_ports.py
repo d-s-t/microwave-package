@@ -66,6 +66,7 @@ class FakeModeler:
         self._objects = objects
         self.object_names = list(objects)
         self.rectangles = []
+        self.boxes = []
         self.cylinders = []
         self.subtractions = []
         # Set to make the bore's cut-out faces disagree with their edges.
@@ -73,6 +74,15 @@ class FakeModeler:
 
     def __getitem__(self, name):
         return self._objects[name]
+
+    def create_box(self, origin, sizes, name, material=None):
+        self.boxes.append({
+            "origin": list(origin), "sizes": list(sizes), "name": name, "material": material,
+        })
+        body = FakeObject([], name=name, material=material)
+        self._objects[name] = body
+        self.object_names.append(name)
+        return body
 
     def create_cylinder(self, orientation, origin, radius, height, name, material):
         self.cylinders.append({
@@ -300,7 +310,11 @@ class TestConnectorWavePorts(unittest.TestCase):
 # --- the launch reference plane ---------------------------------------
 
 class TestLaunchLumpedPorts(unittest.TestCase):
-    SETTINGS = {**DRIVEN, "reference_plane": ports.REFERENCE_PLANE_LAUNCH}
+    SETTINGS = {
+        **DRIVEN,
+        "reference_plane": ports.REFERENCE_PLANE_LAUNCH,
+        "launch_port_style": ports.LAUNCH_STYLE_LUMPED,
+    }
 
     def test_one_sheet_and_one_port_per_end(self):
         hfss = bead_model()
@@ -358,6 +372,53 @@ class TestLaunchLumpedPorts(unittest.TestCase):
         with self.assertRaises(ports.PortPlacementError) as caught:
             ports.place_ports(hfss, FakeLayout(port_count=1), self.SETTINGS)
         self.assertIn("S21", str(caught.exception))
+
+    def test_launch_defaults_to_wave_12p6_pec_backed_cpw_wave_ports(self):
+        hfss = bead_model()
+        hfss.modeler._objects["pcb_substrate"] = FakeObject([])
+        hfss.modeler.object_names.append("pcb_substrate")
+        layout = FakeLayout(cpw_trace_width=0.48, pcb_length=50.0, port_space=6.0, pcb_width=0.508)
+        settings = {
+            **DRIVEN,
+            "reference_plane": ports.REFERENCE_PLANE_LAUNCH,
+            "launch_connectors": ports.CONNECTORS_REMOVED,
+            "materials": {"mat_pcb": "Rogers RO3003 (tm)"},
+        }
+        names = ports.place_ports(hfss, layout, settings)
+        self.assertEqual(names, ["port_1", "port_2"])
+        self.assertEqual(len(hfss.wave_ports), 2)
+        self.assertEqual(len(hfss.lumped_ports), 0)
+        self.assertEqual([b["name"] for b in hfss.modeler.boxes], ["port_1_cap", "port_2_cap"])
+        xs = sorted(r["origin"][0] for r in hfss.modeler.rectangles)
+        self.assertAlmostEqual(xs[0], layout.frame.x_offset - 12.6)
+        self.assertAlmostEqual(xs[1], layout.frame.x_offset + 12.6)
+
+    def test_wave_12p0_is_not_offered(self):
+        self.assertNotIn("wave_12p0", ports.LAUNCH_PORT_SPECS)
+        hfss = bead_model()
+        with self.assertRaises(ports.PortPlacementError):
+            ports.place_ports(
+                hfss, FakeLayout(),
+                {**self.SETTINGS, "launch_port_style": "wave_12p0"},
+            )
+
+    def test_lumped_12p0_cut_moves_ports_and_cuts_outboard_trace(self):
+        hfss = bead_model()
+        hfss.modeler._objects["pcb_copper_top"] = FakeObject([])
+        hfss.modeler.object_names.append("pcb_copper_top")
+        layout = FakeLayout(cpw_trace_width=0.48, pcb_length=50.0, port_space=6.0)
+        settings = {
+            **self.SETTINGS,
+            "launch_connectors": ports.CONNECTORS_REMOVED,
+            "launch_port_style": ports.LAUNCH_STYLE_LUMPED_12P0_CUT,
+        }
+        names = ports.place_ports(hfss, layout, settings)
+        self.assertEqual(names, ["port_1", "port_2"])
+        self.assertEqual(len(hfss.lumped_ports), 2)
+        xs = sorted(r["origin"][0] for r in hfss.modeler.rectangles)
+        self.assertAlmostEqual(xs[0], layout.frame.x_offset - 12.0)
+        self.assertAlmostEqual(xs[1], layout.frame.x_offset + 12.0)
+        self.assertTrue(any(blank == "pcb_copper_top" for blank, _, _ in hfss.modeler.subtractions))
 
 
 # --- the bond-finger and chip reference planes --------------------------
@@ -460,19 +521,28 @@ class TestConnectorTerminations(unittest.TestCase):
     left alone, the bead top is a perfect-conductor outer boundary that
     shorts each pin to its shell."""
 
-    def _ports(self, plane):
+    def _ports(self, plane, **extra):
         hfss = bead_model()
         layout = FakeLayout(chip_length=6.3, chip_side=6.3, bonding_clearence=0.6)
-        names = ports.place_ports(hfss, layout, {**DRIVEN, "reference_plane": plane})
+        names = ports.place_ports(hfss, layout, {**DRIVEN, "reference_plane": plane, **extra})
         return hfss, names
 
     def test_lumped_and_gap_planes_terminate_both_connectors(self):
         for plane in (ports.REFERENCE_PLANE_LAUNCH, ports.REFERENCE_PLANE_BONDS,
                       ports.REFERENCE_PLANE_CHIP):
-            hfss, names = self._ports(plane)
+            extra = {"launch_port_style": ports.LAUNCH_STYLE_LUMPED} if plane == ports.REFERENCE_PLANE_LAUNCH else {}
+            hfss, names = self._ports(plane, **extra)
             self.assertEqual([p["name"] for p in hfss.wave_ports],
                              ["connector_load_a", "connector_load_b"], plane)
             self.assertEqual(names, ["port_1", "port_2"], plane)
+
+    def test_default_launch_wave_plane_also_terminates_kept_connectors(self):
+        hfss, names = self._ports(ports.REFERENCE_PLANE_LAUNCH)
+        self.assertEqual(
+            [p["name"] for p in hfss.wave_ports],
+            ["connector_load_a", "connector_load_b", "port_1", "port_2"],
+        )
+        self.assertEqual(names, ["port_1", "port_2"])
 
     def test_terminations_are_matched_to_the_run_impedance(self):
         hfss, _ = self._ports(ports.REFERENCE_PLANE_CHIP)
