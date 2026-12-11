@@ -160,14 +160,28 @@ class TestCoerce(unittest.TestCase):
 
 
 class TestValidate(unittest.TestCase):
-    def test_eigenmode_does_not_care_how_many_ports_there_are(self):
-        self.assertIsNone(registry.get(EIGENMODE).validate([0]))
-        self.assertIsNone(registry.get(EIGENMODE).validate([7]))
+    def test_eigenmode_allows_2_6_8_and_blocks_unsupported_ports_when_hfss_enabled(self):
+        eigen = registry.get(EIGENMODE)
+        self.assertIsNone(eigen.validate([2]))
+        self.assertIsNone(eigen.validate([6]))
+        self.assertIsNone(eigen.validate([8]))
+        self.assertIsNone(eigen.validate([2, 6, 8]))
+        self.assertIsNone(eigen.validate([]))
+        self.assertIn("2 ports", eigen.validate([0]))
+        self.assertIn("2 ports", eigen.validate([1]))
+        self.assertIn("2 ports", eigen.validate([4]))
+        self.assertIn("2 ports", eigen.validate([7]))
+        self.assertIsNone(eigen.validate([4], skip_hfss=True))
+        self.assertIsNone(eigen.validate([6], skip_hfss=True))
+        self.assertIsNone(eigen.validate([8], skip_hfss=True))
 
-    def test_a_driven_run_needs_exactly_two(self):
+    def test_a_driven_run_allows_supported_port_counts_and_blocks_others(self):
         driven = registry.get(DRIVEN_MODAL)
         self.assertIsNone(driven.validate([2]))
+        self.assertIsNone(driven.validate([6]))
+        self.assertIsNone(driven.validate([8]))
         self.assertIn("2 ports", driven.validate([1]))
+        self.assertIn("2 ports", driven.validate([4]))
 
     def test_a_swept_port_count_is_checked_in_full(self):
         """Only some combinations having two ports is still a run that

@@ -18,10 +18,11 @@ Nothing here knows about Altium, SolidWorks or the web app, so it runs
 from __future__ import annotations
 
 import datetime as _dt
+import math
 from typing import Dict, List, Optional, Tuple
 
 from ..workflow import simple_pdf
-from . import cavity, cpw, pcb_outline, screws
+from . import cavity, cpw, pcb_outline, screws, smp
 
 # Standard drawing scales to pick from, largest first.
 _SCALES = (20.0, 10.0, 5.0, 4.0, 2.5, 2.0, 1.0, 0.5)
@@ -70,7 +71,9 @@ def parse_package_copper(text: str) -> Dict[str, list]:
             elif kind == "track":
                 out[kind].append((parts[1],) + tuple(float(p) for p in parts[2:7]))
             elif kind == "pad":
-                out[kind].append((parts[1],) + tuple(float(p) for p in parts[2:7]))
+                rot = float(parts[6]) if len(parts) > 6 else 0.0
+                out[kind].append((parts[1], float(parts[2]), float(parts[3]),
+                                  float(parts[4]), float(parts[5]), rot))
             else:
                 coords = [float(p) for p in parts[2].split(",")]
                 out[kind].append((parts[1], coords))
@@ -154,18 +157,41 @@ def build(
     for layer, x, y, xs, ys, rot in copper.get("pad", []):
         if layer != "top":
             continue
-        if int(round(rot)) % 180 == 90:
-            xs, ys = ys, xs
-        page.rect(px(x - xs / 2), py(y - ys / 2), xs * scale, ys * scale, fill=True)
+        rot_mod = rot % 180.0
+        if min(rot_mod, 180.0 - rot_mod) < 1e-6:
+            page.rect(px(x - xs / 2), py(y - ys / 2), xs * scale, ys * scale, fill=True)
+        elif abs(rot_mod - 90.0) < 1e-6:
+            page.rect(px(x - ys / 2), py(y - xs / 2), ys * scale, xs * scale, fill=True)
+        else:
+            ang = math.radians(rot)
+            c, s = math.cos(ang), math.sin(ang)
+            hx, hy = xs / 2.0, ys / 2.0
+            pts = [
+                (px(x + u * c - v * s), py(y + u * s + v * c))
+                for u, v in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))
+            ]
+            ops = [f"{page._n(pts[0][0])} {page._n(pts[0][1])} m"]
+            ops += [f"{page._n(qx)} {page._n(qy)} l" for qx, qy in pts[1:]]
+            ops.append("h f")
+            page._ops.append(" ".join(ops))
     for layer, x1, y1, x2, y2, width in copper.get("track", []):
         if layer != "top":
             continue
         if abs(y2 - y1) < 1e-9:
-            # the feedline is a plain rectangle (no round end caps)
+            # Horizontal feedline/stub: plain rectangle (no round end caps)
             page.rect(px(min(x1, x2)), py(y1 - width / 2), abs(x2 - x1) * scale, width * scale, fill=True)
+            continue
+        if abs(x2 - x1) < 1e-9:
+            # Vertical feedline/stub (+/-y ports): plain rectangle (no round end caps)
+            page.rect(px(x1 - width / 2), py(min(y1, y2)), width * scale, abs(y2 - y1) * scale, fill=True)
             continue
         page.line_width(max(width * scale, 0.1))
         page.line(px(x1), py(y1), px(x2), py(y2))
+        cap_r = width * scale / 2.0
+        if cap_r > 0.0:
+            page.circle(px(x1), py(y1), cap_r, fill=True)
+            page.circle(px(x2), py(y2), cap_r, fill=True)
+    page.line_width(0.1)
     page.gray(0)
 
     # Outline. A rounded PCB is drawn along its own arcs (a polyline of
@@ -277,6 +303,9 @@ def build(
     except (ValueError, KeyError):
         gap = None
         gap_note = "see model"
+    n_ports = smp.port_count_of(values)
+    port_note = (f", {n_ports} SMP ports (pitch {smp.port_pitch_of(values):g} mm)"
+                 if n_ports > 2 else "")
     notes = [
         "NOTES",
         f"1. Material: {mat_pcb}, {thick:.3f} mm laminate, copper {values.get('copper_thickness', 0.035) * 1000:.0f} um both sides.",
@@ -286,6 +315,7 @@ def build(
         "4. " + VIA_NOTE,
         f"5. Outline {length:g} x {side:g} mm"
         + (f", corners R{radius:.1f} (4 places)" if radius > 0.0 else "")
+        + port_note
         + ", tolerance +/- 0.05 mm; routed. Hole position tolerance +/- 0.05 mm.",
         "6. Solder mask and legend: as given by the mask and silkscreen layers of the Gerber set.",
         "7. Fabrication files: Gerber RS-274X, Excellon NC drill (plated and non-plated), ODB++, IPC-2581 as supplied.",

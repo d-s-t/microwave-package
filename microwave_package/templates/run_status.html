@@ -236,6 +236,14 @@
   </div>
 </div>
 
+{% if cad_pcb_only %}
+<div class="note-box" id="cad-pcb-only-note" role="status">
+  <strong>CAD + PCB only mode (no remote HFSS).</strong>
+  This run generates local SolidWorks STEP files, Altium PCB layouts, manufacturing/Gerber/fab-drawing
+  files, and layout previews only. AEDT model building and remote HFSS queueing are skipped.
+</div>
+{% endif %}
+
 {% if run.state.stage == "geometry_ready" %}
 <div class="note-box">
   <strong>Built and waiting for the queue.</strong>
@@ -300,7 +308,7 @@
    this is the only way to pick it back up. Both forms are rendered and
    the poll shows whichever applies, so the buttons follow a run that
    starts or stops while the page is open. #}
-{% if not run.is_complete %}
+{% if not run_is_complete %}
 <form method="post" action="{{ url_for('resume_run', run_id=run.run_id) }}"
       id="resume-form" {% if is_running %}hidden{% endif %}>
   <button type="submit">{{ "Retry" if run.state.stage == "error" else "Resume this run" }}</button>
@@ -316,8 +324,13 @@
     Nothing already built is lost -- Resume carries on from there.</span>
 </form>
 <p class="muted stopping-note" id="stopping-note" {% if not is_stopping %}hidden{% endif %}>
+  {% if cad_pcb_only %}
+  Stopping -- waiting for Altium and SolidWorks to finish the combinations
+  they are in the middle of. Neither can be interrupted part-way.
+  {% else %}
   Stopping -- waiting for Altium, SolidWorks and AEDT to finish the combinations
   they are in the middle of. None of the three can be interrupted part-way.
+  {% endif %}
 </p>
 
 {% for note in run.config.notes or [] %}
@@ -489,6 +502,17 @@
 </tbody>
 </table>
 </details>
+
+{% if layout_previews %}
+<h2>Layout preview</h2>
+<p class="muted">Top view rendered directly from each combination's exported PCB copper (no AEDT).</p>
+{% for item in layout_previews %}
+<figure class="field-image">
+  <img src="{{ item.url }}" alt="Layout preview for {{ item.combo_id }}">
+  <figcaption>{{ item.combo_id }}</figcaption>
+</figure>
+{% endfor %}
+{% endif %}
 
 {% if line_checks %}
 <h2>Line impedance</h2>
@@ -1196,10 +1220,12 @@ async function poll() {
   // change of step needs a fresh page.
   const changedStep = data.stage !== initialStage &&
     (data.stage === "eigenmodes" || initialStage === "eigenmodes");
+  const cadPcbCompleted = {{ "true" if cad_pcb_only else "false" }} &&
+    data.stage === "complete" && initialStage !== "complete";
   if (tdrJustAppeared) {
     try { sessionStorage.setItem("run-reopen-plot:" + {{ run.run_id | tojson }}, "tdr"); } catch (e) {}
   }
-  if (plotJustAppeared || tdrJustAppeared || hitAnError || changedStep) { location.reload(); }
+  if (plotJustAppeared || tdrJustAppeared || hitAnError || changedStep || cadPcbCompleted) { location.reload(); }
 
   const tdrControls = document.getElementById("tdr-controls");
   if (tdrControls) {
