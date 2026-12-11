@@ -164,8 +164,20 @@ tr.combo-hidden{display:none}
 button.tdr-generate{background:#eab308;color:#1a1a1a;font-weight:600}
 button.tdr-generate:hover{background:#ca8a04;color:#1a1a1a}
 button.tdr-generate:disabled{opacity:.6;cursor:progress}
-.tdr-controls{margin:.75rem 0}
-.tdr-controls .tdr-status-msg{margin-left:.6rem;font-size:.9em}
+.tdr-controls{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin:0}
+.tdr-controls[hidden]{display:none}
+.tdr-controls .tdr-status-msg{font-size:.9em}
+
+/* --- Plot kind bullet selector (radio group above parameters) --- */
+.plot-kind-picker{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin:.75rem 0 .4rem}
+.plot-kind-picker .picker-label{font-weight:600;font-size:.9em;margin-right:.15rem}
+label.bullet-option{display:inline-flex;align-items:center;gap:.35rem;font-size:.9em;cursor:pointer;
+  padding:.25rem .65rem;border:1px solid var(--line-soft);border-radius:999px;user-select:none}
+label.bullet-option:hover{border-color:var(--accent)}
+label.bullet-option:has(input:checked){background:var(--surface-hover);border-color:var(--accent);font-weight:600}
+label.bullet-option input[type=radio]{margin:0;cursor:pointer;accent-color:var(--accent)}
+.plot-opt-group{display:contents}
+.plot-opt-group[hidden]{display:none}
 
 /* --- run history cutlines ----------------------------------------- */
 .cutline-add-bar{display:flex;flex-wrap:wrap;gap:.5rem .75rem;align-items:flex-end;margin:.4rem 0 .65rem;

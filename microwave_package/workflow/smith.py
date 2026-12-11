@@ -20,6 +20,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 from . import plotting
 
@@ -28,7 +29,7 @@ from . import plotting
 # outside the unit circle's meaning, so they are not offered.
 PORTS = {"s11": ("s11_db", "s11_deg"), "s22": ("s22_db", "s22_deg")}
 PORT_LABELS = {"s11": "S11", "s22": "S22"}
-DEFAULT_PORT = "s11"
+DEFAULT_PORT = "all"
 
 # The constant-resistance and constant-reactance circles drawn on the grid,
 # labelled with the normalised value.
@@ -143,40 +144,23 @@ def _label(rows: pd.DataFrame) -> str:
     return " · ".join(part for part in (run, combo) if part) or "run"
 
 
-def smith_html(
+def _port_traces(
     df: pd.DataFrame,
-    port: str = DEFAULT_PORT,
-    reference_ohm: float = 50.0,
-    dark: bool = False,
-    plotlyjs_src: Optional[str] = None,
-    run_colours: Optional[Dict[str, str]] = None,
-    note: Optional[str] = None,
-) -> str:
-    """The Smith chart of one reflection port for every trace in `df`.
-
-    Each trace (a combination of a run) keeps its run's colour as its line,
-    and its points are coloured by frequency on one shared colour bar, so
-    where along the band a curve sits on the chart can be read against the
-    frequency. Hovering a point shows its frequency, |G|, phase, the
-    normalised impedance, and the impedance in ohms at `reference_ohm`.
-    """
-    port = port if port in PORTS else DEFAULT_PORT
+    port: str,
+    reference_ohm: float,
+    palette: List[str],
+    run_colours: Optional[Dict[str, str]],
+    colour_low: float,
+    colour_high: float,
+    seen_names: set,
+    show_scale_first: bool,
+) -> tuple[List[go.Scatter], bool]:
+    """Build Plotly scatter traces for one reflection port."""
     db_column, deg_column = PORTS[port]
     label = PORT_LABELS[port]
-    if db_column not in df.columns or deg_column not in df.columns:
-        return f"<p>No {label} data in this run's results.</p>"
-
-    df = df.dropna(subset=[db_column, deg_column, _FREQUENCY_COLUMN])
-    if df.empty:
-        return f"<p>No {label} points to draw.</p>"
-
-    template = "plotly_dark" if dark else "plotly_white"
-    palette = plotting.RUN_COLOURS["dark" if dark else "light"]
-    colour_low, colour_high = float(df[_FREQUENCY_COLUMN].min()), float(df[_FREQUENCY_COLUMN].max())
-
-    figure = go.Figure(grid_traces(dark))
-    seen_names = set()
-    for index, (key, rows) in enumerate(_trace_groups(df)):
+    traces: List[go.Scatter] = []
+    scale_shown = not show_scale_first
+    for index, (_key, rows) in enumerate(_trace_groups(df)):
         rows = rows.sort_values(_FREQUENCY_COLUMN, kind="stable")
         gamma = reflection(rows[db_column], rows[deg_column])
         z = normalised_impedance(gamma)
@@ -196,13 +180,16 @@ def smith_html(
         ])
         first = name not in seen_names
         seen_names.add(name)
-        figure.add_trace(go.Scatter(
+        show_scale = not scale_shown
+        if show_scale:
+            scale_shown = True
+        traces.append(go.Scatter(
             x=gamma.real, y=gamma.imag, mode="lines+markers", name=name,
             legendgroup=name, showlegend=first,
             line=dict(color=colour, width=1.6),
             marker=dict(
                 size=6, color=rows[_FREQUENCY_COLUMN].to_numpy(float), cmin=colour_low, cmax=colour_high,
-                colorscale="Viridis", showscale=first and index == 0,
+                colorscale="Viridis", showscale=show_scale,
                 colorbar=dict(title=dict(text="GHz"), thickness=12, len=0.6),
             ),
             customdata=custom,
@@ -212,20 +199,113 @@ def smith_html(
                 "phase %{customdata[2]:.1f}&deg;<br>"
                 "z = %{customdata[3]:.3f} %{customdata[4]:+.3f}j<br>"
                 "Z = %{customdata[5]:.1f} %{customdata[6]:+.1f}j &Omega;"
-                "<extra>" + html.escape(name) + "</extra>"
+                "<extra>" + html.escape(name) + " (" + label + ")</extra>"
             ),
         ))
+    return traces, scale_shown
 
-    figure.update_layout(
-        template=template,
-        xaxis=dict(range=[-1.08, 1.08], scaleanchor="y", scaleratio=1, visible=False),
-        yaxis=dict(range=[-1.08, 1.08], visible=False),
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        margin=dict(l=20, r=20, t=30, b=20),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, title_text=""),
-        showlegend=True,
-    )
+
+def smith_html(
+    df: pd.DataFrame,
+    port: str = DEFAULT_PORT,
+    reference_ohm: float = 50.0,
+    dark: bool = False,
+    plotlyjs_src: Optional[str] = None,
+    run_colours: Optional[Dict[str, str]] = None,
+    note: Optional[str] = None,
+) -> str:
+    """The Smith chart of one reflection port or all available ports side-by-side.
+
+    When `port` is `"all"` (the default) and both S11 and S22 are present, both
+    Smith charts are drawn side-by-side on the same figure so they match how
+    multi-port TDR is presented. Each trace (a combination of a run) keeps its
+    run's colour as its line, and its points are coloured by frequency on one
+    shared colour bar. Hovering a point shows its frequency, |G|, phase, the
+    normalised impedance, and the impedance in ohms at `reference_ohm`.
+    """
+    if port in PORTS:
+        selected_ports = [port]
+        db_column, deg_column = PORTS[port]
+        label = PORT_LABELS[port]
+        if db_column not in df.columns or deg_column not in df.columns:
+            return f"<p>No {label} data in this run's results.</p>"
+        port_frames = {port: df.dropna(subset=[db_column, deg_column, _FREQUENCY_COLUMN])}
+        if port_frames[port].empty:
+            return f"<p>No {label} points to draw.</p>"
+    else:
+        selected_ports = available_ports(df)
+        if not selected_ports:
+            return "<p>No reflection data in this run's results.</p>"
+        port_frames = {
+            p: df.dropna(subset=[PORTS[p][0], PORTS[p][1], _FREQUENCY_COLUMN])
+            for p in selected_ports
+        }
+        selected_ports = [p for p in selected_ports if not port_frames[p].empty]
+        if not selected_ports:
+            return "<p>No reflection points to draw.</p>"
+
+    template = "plotly_dark" if dark else "plotly_white"
+    palette = plotting.RUN_COLOURS["dark" if dark else "light"]
+    all_freqs = pd.concat([port_frames[p][_FREQUENCY_COLUMN] for p in selected_ports])
+    colour_low, colour_high = float(all_freqs.min()), float(all_freqs.max())
+
+    seen_names: set = set()
+    scale_shown = False
+
+    if len(selected_ports) == 1:
+        p = selected_ports[0]
+        figure = go.Figure(grid_traces(dark))
+        traces, _ = _port_traces(
+            port_frames[p], p, reference_ohm, palette, run_colours,
+            colour_low, colour_high, seen_names, show_scale_first=True,
+        )
+        for trace in traces:
+            figure.add_trace(trace)
+        figure.update_layout(
+            template=template,
+            xaxis=dict(range=[-1.08, 1.08], scaleanchor="y", scaleratio=1, visible=False, constrain="domain"),
+            yaxis=dict(range=[-1.08, 1.08], visible=False, constrain="domain"),
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            margin=dict(l=20, r=20, t=30, b=20),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, title_text=""),
+            showlegend=True,
+        )
+    else:
+        figure = make_subplots(
+            rows=1,
+            cols=len(selected_ports),
+            subplot_titles=[PORT_LABELS[p] for p in selected_ports],
+            horizontal_spacing=0.06,
+        )
+        bg_traces = grid_traces(dark)
+        for col_idx, p in enumerate(selected_ports, start=1):
+            for gt in bg_traces:
+                figure.add_trace(gt, row=1, col=col_idx)
+        for col_idx, p in enumerate(selected_ports, start=1):
+            traces, scale_shown = _port_traces(
+                port_frames[p], p, reference_ohm, palette, run_colours,
+                colour_low, colour_high, seen_names, show_scale_first=not scale_shown,
+            )
+            for trace in traces:
+                figure.add_trace(trace, row=1, col=col_idx)
+            axis_suffix = "" if col_idx == 1 else str(col_idx)
+            figure.update_xaxes(
+                range=[-1.08, 1.08], visible=False, constrain="domain", row=1, col=col_idx,
+            )
+            figure.update_yaxes(
+                range=[-1.08, 1.08], visible=False,
+                scaleanchor=f"x{axis_suffix}", scaleratio=1, constrain="domain",
+                row=1, col=col_idx,
+            )
+        figure.update_layout(
+            template=template,
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            margin=dict(l=20, r=20, t=60, b=20),
+            legend=dict(orientation="h", yanchor="bottom", y=1.08, xanchor="left", x=0, title_text=""),
+            showlegend=True,
+        )
 
     if not plotlyjs_src:
         return figure.to_html(include_plotlyjs=True, full_html=True)

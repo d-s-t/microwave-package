@@ -113,6 +113,21 @@ class TestSmithFigure(unittest.TestCase):
         self.assertIn("plotly", html)
         self.assertNotIn("No S11 data", html)
 
+    def test_default_combines_both_ports_side_by_side_on_one_figure(self):
+        html = smith.smith_html(_sparams())
+        self.assertIn('"text":"S11"', html.replace(" ", ""))
+        self.assertIn('"text":"S22"', html.replace(" ", ""))
+        self.assertIn('"xaxis":"x2"', html.replace(" ", ""))
+        self.assertIn('"yaxis":"y2"', html.replace(" ", ""))
+        self.assertIn("|S11|", html)
+        self.assertIn("|S22|", html)
+
+    def test_all_ports_with_only_s11_draws_single_chart(self):
+        html = smith.smith_html(_sparams(ports=("s11",)))
+        self.assertIn("|S11|", html)
+        self.assertNotIn('"xaxis":"x2"', html.replace(" ", ""))
+        self.assertNotIn("S22", html)
+
     def test_a_missing_port_says_so(self):
         html = smith.smith_html(_sparams(ports=("s11",)), port="s22")
         self.assertIn("No S22 data", html)
@@ -142,6 +157,14 @@ class TestSmithRoutes(unittest.TestCase):
         body = reply.get_data(as_text=True)
         self.assertIn("plotly", body)
         self.assertNotIn("No S22 data", body)
+
+    def test_run_plot_smith_without_port_combines_s11_and_s22(self):
+        with mock.patch.object(webapp, "_results_frame", lambda run: _sparams()):
+            reply = self.client.get(f"/runs/{self.run.run_id}/plot?view=smith")
+        self.assertEqual(reply.status_code, 200)
+        body = reply.get_data(as_text=True)
+        self.assertIn("|S11|", body)
+        self.assertIn("|S22|", body)
 
     def test_run_plot_says_so_when_the_port_has_no_data(self):
         with mock.patch.object(webapp, "_results_frame", lambda run: _sparams(ports=("s11",))):

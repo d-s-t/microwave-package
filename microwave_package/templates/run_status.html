@@ -320,20 +320,6 @@
   they are in the middle of. None of the three can be interrupted part-way.
 </p>
 
-{% if tdr_can_generate and not tdr_ready %}
-{% set tdr_busy = tdr_job and tdr_job.state in ("queued", "running") %}
-<div class="tdr-controls" id="tdr-controls" {% if is_running %}hidden{% endif %}>
-  <form method="post" action="{{ url_for('generate_tdr', run_id=run.run_id) }}" id="tdr-generate-form" style="display:inline">
-    <button type="submit" class="tdr-generate" id="tdr-generate-btn" {% if tdr_busy %}disabled{% endif %}>Generate TDR</button>
-  </form>
-  <span class="tdr-status-msg muted" id="tdr-job-status" role="status">{% if tdr_busy %}{{ tdr_job.message }}{% endif %}</span>
-  <div class="error-box" id="tdr-job-error" role="alert" {% if not (tdr_job and tdr_job.state == "error") %}hidden{% endif %}>
-    <strong>TDR generation failed:</strong>
-    <span id="tdr-job-error-text">{{ tdr_job.error if tdr_job and tdr_job.state == "error" else "" }}</span>
-  </div>
-</div>
-{% endif %}
-
 {% for note in run.config.notes or [] %}
 <div class="note-box">{{ note }}</div>
 {% endfor %}
@@ -555,57 +541,114 @@
 </table>
 {% endif %}
 
-{% if plot_exists %}
+{% if plot_exists or tdr_ready or tdr_can_generate %}
 <h2>Results</h2>
 {% if solver.unconverged %}
 <div class="error-box" role="alert">The frequency sweep did not converge: values between the solved frequencies are unreliable (S11 or S21 above 0 dB are numerical errors). Re-run it, or refine the ranges.</div>
 {% endif %}
-{% if axis_options %}
-<div class="axis-picker">
-  <label for="axis-x">X</label>
-  <select id="axis-x">
-    {% for option in axis_options %}
-    <option value="{{ option.value }}" {% if option.value == default_x %}selected{% endif %}>{{ option.label }}</option>
-    {% endfor %}
-  </select>
-  <label for="axis-y">Y</label>
-  <select id="axis-y">
-    {% for option in axis_options %}
-    <option value="{{ option.value }}" {% if option.value == default_y %}selected{% endif %}>{{ option.label }}</option>
-    {% endfor %}
-  </select>
-  <label for="axis-color">Colour</label>
-  <select id="axis-color">
-    <option value="" {% if not default_color %}selected{% endif %}>(none)</option>
-    {% for option in axis_options %}
-    <option value="{{ option.value }}" {% if option.value == default_color %}selected{% endif %}>{{ option.label }}</option>
-    {% endfor %}
-  </select>
-  {% if smith_options %}
-  <label for="plot-kind" title="Plot the reflection coefficient on a Smith chart instead of X against Y">Plot</label>
-  <select id="plot-kind">
-    <option value="">Cartesian</option>
-    {% for option in smith_options %}
-    <option value="{{ option.value }}">Smith chart {{ option.label }}</option>
-    {% endfor %}
-  </select>
+{% if plot_kinds|length > 1 %}
+<div class="plot-kind-picker" id="plot-kind-picker" role="radiogroup" aria-label="Plot">
+  <span class="picker-label">Plot</span>
+  {% for kind in plot_kinds %}
+  <label class="bullet-option">
+    <input type="radio" name="plot-kind" value="{{ kind.value }}" autocomplete="off"
+           {% if kind.value == default_plot_kind %}checked{% endif %}>
+    <span>{{ kind.label }}</span>
+  </label>
+  {% endfor %}
+</div>
+{% elif plot_kinds|length == 1 %}
+<input type="hidden" id="plot-kind-only" value="{{ plot_kinds[0].value }}">
+{% endif %}
+
+<div class="axis-picker" id="plot-options">
+  {% if axis_options %}
+  <span class="plot-opt-group" data-plot-for="cartesian" {% if default_plot_kind != 'cartesian' %}hidden{% endif %}>
+    <label for="axis-x">X</label>
+    <select id="axis-x" autocomplete="off">
+      {% for option in axis_options %}
+      <option value="{{ option.value }}" {% if option.value == default_x %}selected{% endif %}>{{ option.label }}</option>
+      {% endfor %}
+    </select>
+    <label for="axis-y">Y</label>
+    <select id="axis-y" autocomplete="off">
+      {% for option in axis_options %}
+      <option value="{{ option.value }}" {% if option.value == default_y %}selected{% endif %}>{{ option.label }}</option>
+      {% endfor %}
+    </select>
+    <label for="axis-color">Colour</label>
+    <select id="axis-color" autocomplete="off">
+      <option value="" {% if not default_color %}selected{% endif %}>(none)</option>
+      {% for option in axis_options %}
+      <option value="{{ option.value }}" {% if option.value == default_color %}selected{% endif %}>{{ option.label }}</option>
+      {% endfor %}
+    </select>
+    <button type="button" id="swap-axes" title="Swap the X and Y axes">&#8646; swap</button>
+  </span>
   {% endif %}
-  <button type="button" id="swap-axes" title="Swap the X and Y axes">&#8646; swap</button>
+  {% if smith_options|length > 1 %}
+  <span class="plot-opt-group" data-plot-for="smith" {% if default_plot_kind != 'smith' %}hidden{% endif %}>
+    <label for="smith-port">Port</label>
+    <select id="smith-port" autocomplete="off">
+      <option value="all" selected>All ports</option>
+      {% for option in smith_options %}
+      <option value="{{ option.value }}">{{ option.label }}</option>
+      {% endfor %}
+    </select>
+  </span>
+  {% endif %}
   {% if has_fine %}
-  <label for="data-view" title="This run has fine frequency ranges as well as its broad sweep">Data</label>
-  <select id="data-view">
-    {% for view in views %}
-    <option value="{{ view.value }}">{{ view.label }}</option>
-    {% endfor %}
-  </select>
+  <span class="plot-opt-group" data-plot-for="cartesian smith" {% if default_plot_kind == 'tdr' %}hidden{% endif %}>
+    <label for="data-view" title="This run has fine frequency ranges as well as its broad sweep">Data</label>
+    <select id="data-view" autocomplete="off">
+      {% for view in views %}
+      <option value="{{ view.value }}">{{ view.label }}</option>
+      {% endfor %}
+    </select>
+  </span>
+  {% endif %}
+  {% if tdr_ready %}
+  <span class="plot-opt-group" data-plot-for="tdr" {% if default_plot_kind != 'tdr' %}hidden{% endif %}>
+    {% if tdr_combos|length > 1 %}
+    <label for="tdr-combo">Combination</label>
+    <select id="tdr-combo" autocomplete="off">
+      <option value="all">All combinations</option>
+      {% for combo_id in tdr_combos %}
+      <option value="{{ combo_id }}">{{ combo_id }}</option>
+      {% endfor %}
+    </select>
+    {% else %}
+    <input type="hidden" id="tdr-combo" value="all">
+    {% endif %}
+    <label for="tdr-port">Port</label>
+    <select id="tdr-port" autocomplete="off">
+      <option value="all">All ports</option>
+      {% for port in tdr_ports %}
+      <option value="{{ port }}">{{ port }}</option>
+      {% endfor %}
+    </select>
+  </span>
+  {% elif tdr_can_generate %}
+  {% set tdr_busy = tdr_job and tdr_job.state in ("queued", "running") %}
+  <div class="plot-opt-group tdr-controls" id="tdr-controls" data-plot-for="tdr" {% if default_plot_kind != 'tdr' %}hidden{% endif %}>
+    <form method="post" action="{{ url_for('generate_tdr', run_id=run.run_id) }}" id="tdr-generate-form" style="display:inline"{% if is_running %} hidden{% endif %}>
+      <button type="submit" class="tdr-generate" id="tdr-generate-btn" {% if tdr_busy %}disabled{% endif %}>Generate TDR</button>
+    </form>
+    <span class="muted" id="tdr-running-msg"{% if not is_running %} hidden{% endif %}>Available once the current pipeline run finishes.</span>
+    <span class="tdr-status-msg muted" id="tdr-job-status" role="status">{% if tdr_busy %}{{ tdr_job.message }}{% else %}Extract time-domain impedance from the solved AEDT projects.{% endif %}</span>
+    <div class="error-box" id="tdr-job-error" role="alert" {% if not (tdr_job and tdr_job.state == "error") %}hidden{% endif %}>
+      <strong>TDR generation failed:</strong>
+      <span id="tdr-job-error-text">{{ tdr_job.error if tdr_job and tdr_job.state == "error" else "" }}</span>
+    </div>
+  </div>
   {% endif %}
 </div>
-{% endif %}
+
 {% if filter_options %}
 {# One row of toggles per swept parameter. Everything starts ticked, so
    the plot opens showing the whole run and filtering is subtractive --
    untick the values you do not want to look at. #}
-<div class="filter-panel" id="filter-panel">
+<div class="filter-panel" id="filter-panel" {% if default_plot_kind == 'tdr' %}hidden{% endif %}>
   <div class="filter-head">
     <strong>Show</strong>
     <span class="muted" id="filter-summary"></span>
@@ -616,7 +659,7 @@
     <span class="filter-name">{{ group.label }}</span>
     <span class="chips">
       {% for value in group['values'] %}
-      <label class="chip"><input type="checkbox" checked
+      <label class="chip"><input type="checkbox" checked autocomplete="off"
              data-column="{{ group.column }}" value="{{ value.key }}">{{ value.label }}</label>
       {% endfor %}
     </span>
@@ -626,35 +669,21 @@
   {% endfor %}
 </div>
 {% endif %}
-<p><a class="button" href="{{ url_for('run_results_csv', run_id=run.run_id) }}">Download CSV</a>
-   <span class="muted">-- click any point for that combination's details</span></p>
-<iframe id="plot-frame" src="{{ url_for('run_plot', run_id=run.run_id) }}"></iframe>
-{% endif %}
 
+{% if plot_exists %}
+<p id="csv-download-wrap" {% if default_plot_kind == 'tdr' %}hidden{% endif %}>
+  <a class="button" href="{{ url_for('run_results_csv', run_id=run.run_id) }}">Download CSV</a>
+  <span class="muted" id="csv-click-hint" {% if default_plot_kind != 'cartesian' %}hidden{% endif %}>-- click any point for that combination's details</span>
+</p>
+{% endif %}
 {% if tdr_ready %}
-<h2 id="tdr">TDR</h2>
-<div class="axis-picker">
-  {% if tdr_combos|length > 1 %}
-  <label for="tdr-combo">Combination</label>
-  <select id="tdr-combo">
-    <option value="all">All combinations</option>
-    {% for combo_id in tdr_combos %}
-    <option value="{{ combo_id }}">{{ combo_id }}</option>
-    {% endfor %}
-  </select>
-  {% else %}
-  <input type="hidden" id="tdr-combo" value="all">
-  {% endif %}
-  <label for="tdr-port">Port</label>
-  <select id="tdr-port">
-    <option value="all">All ports</option>
-    {% for port in tdr_ports %}
-    <option value="{{ port }}">{{ port }}</option>
-    {% endfor %}
-  </select>
+<p id="tdr-download-wrap" {% if default_plot_kind != 'tdr' %}hidden{% endif %}>
   <a class="button" href="{{ url_for('run_tdr_csv', run_id=run.run_id) }}">Download TDR CSV</a>
-</div>
-<iframe id="tdr-frame" src="{{ url_for('run_tdr_plot', run_id=run.run_id) }}"></iframe>
+</p>
+{% endif %}
+<iframe id="plot-frame"
+        src="{{ url_for('run_tdr_plot', run_id=run.run_id) if default_plot_kind == 'tdr' and tdr_ready else (url_for('run_plot', run_id=run.run_id) if plot_exists else '') }}"
+        {% if default_plot_kind == 'tdr' and not tdr_ready %}hidden{% endif %}></iframe>
 {% endif %}
 
 {% if eigenmodes %}
@@ -1167,11 +1196,17 @@ async function poll() {
   // change of step needs a fresh page.
   const changedStep = data.stage !== initialStage &&
     (data.stage === "eigenmodes" || initialStage === "eigenmodes");
+  if (tdrJustAppeared) {
+    try { sessionStorage.setItem("run-reopen-plot:" + {{ run.run_id | tojson }}, "tdr"); } catch (e) {}
+  }
   if (plotJustAppeared || tdrJustAppeared || hitAnError || changedStep) { location.reload(); }
 
   const tdrControls = document.getElementById("tdr-controls");
   if (tdrControls) {
-    tdrControls.hidden = !!data.is_running;
+    const tdrForm = document.getElementById("tdr-generate-form");
+    const tdrRunningMsg = document.getElementById("tdr-running-msg");
+    if (tdrForm) { tdrForm.hidden = !!data.is_running; }
+    if (tdrRunningMsg) { tdrRunningMsg.hidden = !data.is_running; }
     const tdrBtn = document.getElementById("tdr-generate-btn");
     const tdrStatus = document.getElementById("tdr-job-status");
     const tdrError = document.getElementById("tdr-job-error");
@@ -1179,7 +1214,11 @@ async function poll() {
     const job = data.tdr_job;
     const busy = job && (job.state === "queued" || job.state === "running");
     if (tdrBtn) { tdrBtn.disabled = !!busy; }
-    if (tdrStatus) { tdrStatus.textContent = busy ? (job.message || "Queued for AEDT") : ""; }
+    if (tdrStatus) {
+      tdrStatus.textContent = busy
+        ? (job.message || "Queued for AEDT")
+        : "Extract time-domain impedance from the solved AEDT projects.";
+    }
     if (tdrError && tdrErrorText) {
       const failed = job && job.state === "error";
       tdrError.hidden = !failed;
@@ -1234,8 +1273,8 @@ setInterval(poll, 4000);
 
 // --- results plot -------------------------------------------------
 // The figure is rendered server-side and embedded, so changing an axis
-// reloads just the iframe. It is also re-rendered when the OS theme
-// flips, since plotly bakes its colours in at render time and cannot
+// or plot kind reloads just the iframe. It is also re-rendered when the OS
+// theme flips, since plotly bakes its colours in at render time and cannot
 // pick them up from the page's CSS the way the rest of the UI does.
 (function () {
   var frame = document.getElementById("plot-frame");
@@ -1244,11 +1283,37 @@ setInterval(poll, 4000);
   var y = document.getElementById("axis-y");
   var colour = document.getElementById("axis-color");
   var dataView = document.getElementById("data-view");
-  var kind = document.getElementById("plot-kind");
-  if (!x || !y) { return; }
+  var smithPort = document.getElementById("smith-port");
+  var tdrCombo = document.getElementById("tdr-combo");
+  var tdrPort = document.getElementById("tdr-port");
+  var optionsBar = document.getElementById("plot-options");
+  var kindPicker = document.getElementById("plot-kind-picker");
+  var kindOnly = document.getElementById("plot-kind-only");
+  var csvWrap = document.getElementById("csv-download-wrap");
+  var csvHint = document.getElementById("csv-click-hint");
+  var tdrWrap = document.getElementById("tdr-download-wrap");
 
-  var base = "{{ url_for('run_plot', run_id=run.run_id) }}";
+  var plotBase = "{{ url_for('run_plot', run_id=run.run_id) }}";
+  var tdrBase = "{{ url_for('run_tdr_plot', run_id=run.run_id) }}";
   var zoom = PlotZoom(frame);
+
+  // Reopen directly on TDR if a TDR generation job just completed and reloaded.
+  try {
+    var reopenKey = "run-reopen-plot:" + {{ run.run_id | tojson }};
+    var reopen = sessionStorage.getItem(reopenKey);
+    if (reopen) {
+      sessionStorage.removeItem(reopenKey);
+      var reopenRadio = document.querySelector('input[name="plot-kind"][value="' + reopen + '"]');
+      if (reopenRadio) { reopenRadio.checked = true; }
+    }
+  } catch (e) {}
+
+  function currentPlotKind() {
+    var checked = document.querySelector('input[name="plot-kind"]:checked');
+    if (checked) { return checked.value; }
+    if (kindOnly) { return kindOnly.value; }
+    return "cartesian";
+  }
 
   // Filter state: a column is only sent when some of its values are
   // unticked, so the usual "everything on" case keeps the URL short and
@@ -1284,22 +1349,63 @@ setInterval(poll, 4000);
     }
   }
 
+  function syncPlotOptions(kind) {
+    var anyVisible = false;
+    if (optionsBar) {
+      optionsBar.querySelectorAll(".plot-opt-group").forEach(function (el) {
+        var targets = (el.dataset.plotFor || "").split(/\s+/);
+        var show = targets.indexOf(kind) !== -1;
+        el.hidden = !show;
+        if (show) { anyVisible = true; }
+      });
+      optionsBar.hidden = !anyVisible;
+    }
+    if (panel) { panel.hidden = (kind === "tdr"); }
+    if (csvWrap) { csvWrap.hidden = (kind === "tdr"); }
+    if (csvHint) { csvHint.hidden = (kind !== "cartesian"); }
+    if (tdrWrap) { tdrWrap.hidden = (kind !== "tdr"); }
+  }
+
   function render() {
-    var params = new URLSearchParams({
-      x: x.value,
-      y: y.value,
-      theme: window.themeIsDark() ? "dark" : "light",
-    });
-    if (colour && colour.value) { params.set("color", colour.value); }
+    var kind = currentPlotKind();
+    syncPlotOptions(kind);
+    var theme = window.themeIsDark() ? "dark" : "light";
+
+    if (kind === "tdr") {
+      if (!hadTdr) {
+        frame.hidden = true;
+        return;
+      }
+      frame.hidden = false;
+      var cVal = tdrCombo ? tdrCombo.value : "all";
+      var pVal = tdrPort ? tdrPort.value : "all";
+      var tdrParams = new URLSearchParams({ combo: cVal, port: pVal, theme: theme });
+      zoom.setKey(["tdr", cVal, pVal].join("|"));
+      frame.src = tdrBase + "?" + tdrParams.toString();
+      return;
+    }
+
+    frame.hidden = false;
+    var params = new URLSearchParams({ theme: theme });
     if (dataView) { params.set("data", dataView.value); }
-    // A Smith chart takes its port instead of the axes, which go grey.
-    var smithPort = kind ? kind.value : "";
-    x.disabled = y.disabled = !!smithPort;
-    if (smithPort) { params.set("view", "smith"); params.set("port", smithPort); }
     applyFilters(params);
-    // the zoom is kept until the axes change (or the figure is reset)
-    zoom.setKey([x.value, y.value, smithPort].join("|"));
-    frame.src = base + "?" + params.toString();
+
+    if (kind === "smith") {
+      var sPort = smithPort ? smithPort.value : "all";
+      params.set("view", "smith");
+      params.set("port", sPort);
+      zoom.setKey(["smith", sPort].join("|"));
+      frame.src = plotBase + "?" + params.toString();
+      return;
+    }
+
+    if (x && y) {
+      params.set("x", x.value);
+      params.set("y", y.value);
+    }
+    if (colour) { params.set("color", colour.value); }
+    zoom.setKey(["cartesian", x ? x.value : "", y ? y.value : ""].join("|"));
+    frame.src = plotBase + "?" + params.toString();
   }
 
   if (panel) {
@@ -1330,7 +1436,7 @@ setInterval(poll, 4000);
     fromPlot.addEventListener("click", function () {
       var plot = frame.contentDocument && frame.contentDocument.querySelector(".js-plotly-plot");
       var axis = plot && plot._fullLayout && plot._fullLayout.xaxis;
-      if (!axis || x.value !== "freq_ghz") {
+      if (!axis || currentPlotKind() !== "cartesian" || !x || x.value !== "freq_ghz") {
         alert("Put frequency on the X axis, and zoom to the range you want, first.");
         return;
       }
@@ -1362,12 +1468,20 @@ setInterval(poll, 4000);
     });
   }
 
-  [x, y, colour, dataView, kind].forEach(function (select) {
+  if (kindPicker) {
+    kindPicker.addEventListener("change", function (event) {
+      if (event.target && event.target.name === "plot-kind") { render(); }
+    });
+  }
+  [x, y, colour, dataView, smithPort, tdrPort].forEach(function (select) {
     if (select) { select.addEventListener("change", render); }
   });
+  if (tdrCombo && tdrCombo.tagName === "SELECT") {
+    tdrCombo.addEventListener("change", render);
+  }
 
   var swap = document.getElementById("swap-axes");
-  if (swap) {
+  if (swap && x && y) {
     swap.addEventListener("click", function () {
       var held = x.value;
       x.value = y.value;
@@ -1376,33 +1490,6 @@ setInterval(poll, 4000);
     });
   }
 
-  window.addEventListener("themechange", render);
-  render();
-})();
-
-// --- TDR plot -----------------------------------------------------
-(function () {
-  var frame = document.getElementById("tdr-frame");
-  if (!frame) { return; }
-  var combo = document.getElementById("tdr-combo");
-  var port = document.getElementById("tdr-port");
-  var base = "{{ url_for('run_tdr_plot', run_id=run.run_id) }}";
-  var zoom = PlotZoom(frame);
-
-  function render() {
-    var cVal = combo ? combo.value : "all";
-    var pVal = port ? port.value : "all";
-    var params = new URLSearchParams({
-      combo: cVal,
-      port: pVal,
-      theme: window.themeIsDark() ? "dark" : "light",
-    });
-    zoom.setKey([cVal, pVal].join("|"));
-    frame.src = base + "?" + params.toString();
-  }
-
-  if (combo && combo.tagName === "SELECT") { combo.addEventListener("change", render); }
-  if (port) { port.addEventListener("change", render); }
   window.addEventListener("themechange", render);
   render();
 })();

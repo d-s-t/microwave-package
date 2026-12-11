@@ -142,13 +142,13 @@ RESULT_FIELDS: Dict[str, str] = {
 def default_axes(df, swept_columns: List[str]) -> Dict[str, Optional[str]]:
     """A driven run reads along the band.
 
-    Frequency across the bottom, S11 up the side, one curve per
+    Frequency across the bottom, S21 up the side, one curve per
     combination -- because the shape of the curve IS the result, and
     comparing combinations means overlaying them.
     """
     return {
         "x": "freq_ghz",
-        "y": "s11_db" if "s11_db" in df.columns else "s21_db",
+        "y": "s21_db" if "s21_db" in df.columns else "s11_db",
         "color": "combo_id" if "combo_id" in df.columns else None,
     }
 
