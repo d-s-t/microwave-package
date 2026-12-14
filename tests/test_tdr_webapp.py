@@ -16,7 +16,7 @@ import pandas as pd
 
 from microwave_package import paths, pipeline, webapp
 from microwave_package.design.sweep import SweepParameter
-from microwave_package.hfss import model_builder
+from microwave_package.hfss import aedt_session, model_builder
 from microwave_package.hfss.driven import tdr
 from microwave_package.hfss.launch import LAUNCH_STUDY
 from microwave_package.workflow import tdr_queue
@@ -117,7 +117,9 @@ class TestTdrQueue(unittest.TestCase):
         with mock.patch("ansys.aedt.core.Hfss", return_value=fake_hfss) as hfss_cls, \
                 mock.patch.object(tdr, "extract_and_save_tdr", side_effect=RuntimeError("boom")), \
                 mock.patch.object(model_builder, "close_project_safely") as close_mock, \
-                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"):
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch.object(aedt_session, "aedt_session_state",
+                                  return_value=aedt_session.AedtSessionState()):
             with self.assertRaises(RuntimeError):
                 tdr_queue.extract_combo_tdr(
                     project_file, out_dir, run.analysis_settings, "DrivenModal", log=lambda _m: None
@@ -129,6 +131,7 @@ class TestTdrQueue(unittest.TestCase):
         self.assertEqual(kwargs["design"], "HFSSDesign1")
         self.assertFalse(kwargs["new_desktop"])
         self.assertTrue(kwargs["non_graphical"])
+        self.assertFalse(kwargs["close_on_exit"])
         self.assertTrue(kwargs["remove_lock"])
         close_mock.assert_called_once()
         self.assertIs(close_mock.call_args.args[0], fake_hfss)
