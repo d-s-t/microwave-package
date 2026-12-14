@@ -769,25 +769,21 @@ def _prepare_project_for_open(
         ) from exc
 
 
-def _bring_pid_window_to_front(pid: int) -> bool:
-    """Best-effort Windows helper to restore and foreground the main window of `pid`."""
+def _find_pid_windows(pid: int) -> List[Tuple[bool, Any, str]]:
+    """Return `[(is_unowned, hwnd, title), ...]` for visible titled windows of `pid`."""
     if os.name != "nt" or not pid:
-        return False
+        return []
     try:
         import ctypes
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
     except Exception:
-        return False
+        return []
 
-    SW_SHOW = 5
-    SW_RESTORE = 9
     GW_OWNER = 4
-
     try:
-        candidates: List[Tuple[bool, Any]] = []
+        results: List[Tuple[bool, Any, str]] = []
         enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
 
         def _callback(hwnd, _lparam):
@@ -797,20 +793,41 @@ def _bring_pid_window_to_front(pid: int) -> bool:
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
             if int(win_pid.value) != int(pid):
                 return True
-            if user32.GetWindowTextLengthW(hwnd) <= 0:
+            length = int(user32.GetWindowTextLengthW(hwnd))
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+            if not title:
                 return True
             is_unowned = user32.GetWindow(hwnd, GW_OWNER) == 0
-            candidates.append((is_unowned, hwnd))
+            results.append((is_unowned, hwnd, title))
             return True
 
         cb = enum_proc(_callback)
         user32.EnumWindows(cb, 0)
-        if not candidates:
-            return False
+        return results
+    except Exception:
+        return []
 
-        # Prefer an unowned top-level window (main AEDT frame).
-        hwnd = next((h for unowned, h in candidates if unowned), candidates[0][1])
 
+def _bring_hwnd_to_front(hwnd: Any) -> bool:
+    """Restore and focus a specific Win32 window handle (best-effort)."""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+    except Exception:
+        return False
+
+    SW_SHOW = 5
+    SW_RESTORE = 9
+
+    try:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
         else:
@@ -832,6 +849,82 @@ def _bring_pid_window_to_front(pid: int) -> bool:
         return True
     except Exception:
         return False
+
+
+def _bring_pid_window_to_front(pid: int) -> bool:
+    """Best-effort Windows helper to restore and foreground the main window of `pid`."""
+    candidates = _find_pid_windows(pid)
+    if not candidates:
+        return False
+    hwnd = next((h for unowned, h, _title in candidates if unowned), candidates[0][1])
+    return _bring_hwnd_to_front(hwnd)
+
+
+def _is_main_aedt_window_title(title: str) -> bool:
+    """True when `title` identifies the main AEDT desktop frame (not just a splash screen)."""
+    low = (title or "").lower()
+    return "electronics desktop" in low
+
+
+def _is_pid_running(pid: int) -> bool:
+    """True while OS process `pid` is still alive."""
+    try:
+        import psutil
+
+        return psutil.pid_exists(pid)
+    except Exception:
+        return True
+
+
+def _watch_and_foreground_pid(
+    pid: int,
+    timeout: float = 25.0,
+    interval: float = 0.4,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    is_running_fn: Callable[[int], bool] = _is_pid_running,
+    find_windows_fn: Callable[[int], List[Tuple[bool, Any, str]]] = _find_pid_windows,
+    bring_hwnd_fn: Callable[[Any], bool] = _bring_hwnd_to_front,
+) -> bool:
+    """Poll until newly launched GUI `pid` opens its main window and bring it to front."""
+    deadline = monotonic_fn() + timeout
+    last_hwnd: Any = None
+    while monotonic_fn() < deadline:
+        if not is_running_fn(pid):
+            return last_hwnd is not None
+        windows = find_windows_fn(pid)
+        if windows:
+            # Prefer main desktop window, then unowned top-level window.
+            ranked = sorted(
+                windows,
+                key=lambda item: (
+                    not _is_main_aedt_window_title(item[2]),
+                    not item[0],
+                ),
+            )
+            _unowned, hwnd, title = ranked[0]
+            if hwnd != last_hwnd:
+                bring_hwnd_fn(hwnd)
+                last_hwnd = hwnd
+            if _is_main_aedt_window_title(title):
+                return True
+        sleep_fn(interval)
+    return last_hwnd is not None
+
+
+def _start_foreground_watcher(pid: int) -> None:
+    """Spawn a daemon thread that foregrounds a newly launched AEDT GUI once ready."""
+    import threading
+
+    if os.name != "nt" or not isinstance(pid, int) or pid <= 0:
+        return
+    thread = threading.Thread(
+        target=_watch_and_foreground_pid,
+        args=(pid,),
+        daemon=True,
+        name=f"aedt-fg-{pid}",
+    )
+    thread.start()
 
 
 def _find_aedt_executable(
@@ -951,7 +1044,10 @@ def _launch_gui_aedt(
                 creationflags=base_flags,
                 **popen_kwargs,
             )
-        return getattr(proc, "pid", None)
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            _start_foreground_watcher(pid)
+        return pid
 
     opener = getattr(os, "startfile", None)
     if opener is None:

@@ -386,6 +386,7 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
                 mock.patch.object(aedt_session, "shutdown_headless_aedt") as shutdown_mock, \
                 mock.patch.object(aedt_session, "_is_live_aedt_pid", return_value=False), \
                 mock.patch.object(aedt_session, "_find_aedt_executable", return_value=fake_exe), \
+                mock.patch.object(aedt_session, "_start_foreground_watcher") as watcher_mock, \
                 mock.patch("subprocess.Popen", return_value=fake_proc) as popen_mock, \
                 mock.patch("os.startfile", create=True) as startfile_mock:
             resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
@@ -405,6 +406,7 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
             breakaway | new_group | detached,
         )
         self.assertTrue(popen_mock.call_args.kwargs["close_fds"])
+        watcher_mock.assert_called_once_with(7711)
 
     def test_launch_gui_aedt_falls_back_when_breakaway_disallowed_or_exe_missing(self):
         project = self._create_project_file()
@@ -414,6 +416,7 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         fake_proc = mock.MagicMock(pid=7722)
 
         with mock.patch.object(aedt_session, "_find_aedt_executable", return_value=fake_exe), \
+                mock.patch.object(aedt_session, "_start_foreground_watcher") as watcher_mock, \
                 mock.patch("subprocess.Popen", side_effect=[PermissionError("job limit"), fake_proc]) as popen_mock, \
                 mock.patch("os.startfile", create=True) as startfile_mock:
             pid = aedt_session._launch_gui_aedt(project, "2025.2", True, lambda _m: None)
@@ -421,6 +424,7 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         self.assertEqual(pid, 7722)
         self.assertEqual(popen_mock.call_count, 2)
         self.assertEqual(popen_mock.call_args_list[1].kwargs["creationflags"], new_group | detached)
+        watcher_mock.assert_called_once_with(7722)
         startfile_mock.assert_not_called()
 
         with mock.patch.object(aedt_session, "_find_aedt_executable", return_value=None), \
@@ -428,6 +432,52 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
             pid2 = aedt_session._launch_gui_aedt(project, "2025.2", True, lambda _m: None)
         self.assertIsNone(pid2)
         startfile_mock.assert_called_once_with(project)
+
+    def test_watch_and_foreground_pid_handles_splash_then_main_window_and_exit(self):
+        now = [0.0]
+
+        def fake_monotonic():
+            return now[0]
+
+        def fake_sleep(dt):
+            now[0] += dt
+
+        # Poll 1: no window yet; Poll 2: splash screen; Poll 3: main desktop window.
+        windows_seq = iter([
+            [],
+            [(True, 101, "ANSYS Splash")],
+            [(True, 202, "Ansys Electronics Desktop Student 2025 R2 - run_1")],
+        ])
+        focused = []
+
+        ok = aedt_session._watch_and_foreground_pid(
+            7711,
+            timeout=10.0,
+            interval=0.4,
+            sleep_fn=fake_sleep,
+            monotonic_fn=fake_monotonic,
+            is_running_fn=lambda _pid: True,
+            find_windows_fn=lambda _pid: next(windows_seq),
+            bring_hwnd_fn=lambda hwnd: focused.append(hwnd) or True,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(focused, [101, 202])
+
+        # Stops early if the process exits before opening any window.
+        now[0] = 0.0
+        focused2 = []
+        ok2 = aedt_session._watch_and_foreground_pid(
+            7711,
+            timeout=10.0,
+            interval=0.4,
+            sleep_fn=fake_sleep,
+            monotonic_fn=fake_monotonic,
+            is_running_fn=lambda _pid: False,
+            find_windows_fn=lambda _pid: [],
+            bring_hwnd_fn=lambda hwnd: focused2.append(hwnd) or True,
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(focused2, [])
 
     def test_open_aedt_state_2_gui_aedt_running_opens_new_project_via_pyaedt(self):
         project = self._create_project_file()
