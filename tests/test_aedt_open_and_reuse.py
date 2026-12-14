@@ -386,20 +386,199 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         shutdown_mock.assert_not_called()
         startfile_mock.assert_called_once_with(project)
 
-    def test_open_aedt_state_2_gui_aedt_running_opens_in_existing_gui(self):
+    def test_open_aedt_state_2_gui_aedt_running_opens_new_project_via_pyaedt(self):
         project = self._create_project_file()
         state = AedtSessionState(gui_processes=(GUI_PROC,))
+        fake_odesktop = mock.MagicMock()
+        fake_odesktop.GetProjects.return_value = []
+        fake_odesktop.GetProjectList.return_value = []
+        fake_desktop = mock.MagicMock()
+        fake_desktop.odesktop = fake_odesktop
+
         with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
                 mock.patch.object(aedt_session, "shutdown_headless_aedt") as shutdown_mock, \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch("ansys.aedt.core.Desktop", return_value=fake_desktop) as desktop_cls, \
                 mock.patch("os.startfile", create=True) as startfile_mock:
             resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
 
         self.assertEqual(resp.status_code, 200)
         data = resp.get_json()
         self.assertTrue(data["ok"])
-        self.assertEqual(data["mode"], "existing_gui")
+        self.assertEqual(data["path"], project)
+        self.assertEqual(data["mode"], "gui_reused")
         shutdown_mock.assert_not_called()
-        startfile_mock.assert_called_once_with(project)
+        startfile_mock.assert_not_called()
+
+        desktop_cls.assert_called_once_with(
+            version="2025.2",
+            non_graphical=False,
+            new_desktop=False,
+            close_on_exit=False,
+            student_version=True,
+            port=0,
+            aedt_process_id=GUI_PROC.pid,
+        )
+        fake_odesktop.OpenProject.assert_called_once_with(os.path.abspath(project))
+        fake_odesktop.SetActiveProject.assert_not_called()
+        fake_odesktop.RestoreWindow.assert_called_once()
+        fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
+
+    def test_open_aedt_state_2b_gui_aedt_project_already_open_activates_without_reopen(self):
+        project = self._create_project_file()
+        stem = os.path.splitext(os.path.basename(project))[0]
+        state = AedtSessionState(gui_processes=(GUI_PROC,))
+
+        fake_open_proj = mock.MagicMock()
+        fake_open_proj.GetName.return_value = stem
+        fake_open_proj.GetPath.return_value = os.path.dirname(os.path.abspath(project))
+
+        fake_odesktop = mock.MagicMock()
+        fake_odesktop.GetProjects.return_value = [fake_open_proj]
+        fake_odesktop.GetProjectList.return_value = [stem]
+        fake_desktop = mock.MagicMock()
+        fake_desktop.odesktop = fake_odesktop
+
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch("ansys.aedt.core.Desktop", return_value=fake_desktop), \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "gui_activated")
+        startfile_mock.assert_not_called()
+        fake_odesktop.SetActiveProject.assert_called_once_with(stem)
+        fake_odesktop.OpenProject.assert_not_called()
+        fake_odesktop.RestoreWindow.assert_called_once()
+        fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
+
+    def test_open_aedt_state_2c_get_project_list_stem_fallback_and_path_mismatch(self):
+        project = self._create_project_file()
+        stem = os.path.splitext(os.path.basename(project))[0]
+        state = AedtSessionState(gui_processes=(GUI_PROC,))
+
+        # 1) When GetProjects() is empty/unimplemented, GetProjectList() stem activates it.
+        fake_odesktop = mock.MagicMock()
+        fake_odesktop.GetProjects.return_value = []
+        fake_odesktop.GetProjectList.return_value = [stem]
+        fake_desktop = mock.MagicMock()
+        fake_desktop.odesktop = fake_odesktop
+
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch("ansys.aedt.core.Desktop", return_value=fake_desktop), \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["mode"], "gui_activated")
+        fake_odesktop.SetActiveProject.assert_called_once_with(stem)
+        fake_odesktop.OpenProject.assert_not_called()
+        startfile_mock.assert_not_called()
+
+        # 2) When GetProjects() reports a different directory with the same stem, do NOT falsely activate.
+        other_proj = mock.MagicMock()
+        other_proj.GetName.return_value = stem
+        other_proj.GetPath.return_value = os.path.join(paths.RUNS_ROOT, "completely_different_dir")
+        fake_odesktop.reset_mock()
+        fake_desktop.reset_mock()
+        fake_odesktop.GetProjects.return_value = [other_proj]
+        fake_odesktop.GetProjectList.return_value = [stem]
+
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch("ansys.aedt.core.Desktop", return_value=fake_desktop), \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["mode"], "gui_reused")
+        fake_odesktop.SetActiveProject.assert_not_called()
+        fake_odesktop.OpenProject.assert_called_once_with(os.path.abspath(project))
+        startfile_mock.assert_not_called()
+
+    def test_open_aedt_state_2d_open_error_still_releases_desktop_and_returns_500(self):
+        self._create_project_file()
+        state = AedtSessionState(gui_processes=(GUI_PROC,))
+        fake_odesktop = mock.MagicMock()
+        fake_odesktop.GetProjects.return_value = []
+        fake_odesktop.GetProjectList.return_value = []
+        fake_odesktop.OpenProject.side_effect = RuntimeError("project locked by another user")
+        fake_desktop = mock.MagicMock()
+        fake_desktop.odesktop = fake_odesktop
+
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch("ansys.aedt.core.Desktop", return_value=fake_desktop), \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+
+        self.assertEqual(resp.status_code, 500)
+        data = resp.get_json()
+        self.assertFalse(data["ok"])
+        self.assertIn("locked", data["error"])
+        startfile_mock.assert_not_called()
+        fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
+
+    def test_open_aedt_state_2e_version_edition_fallback_and_stale_port_retry(self):
+        project = self._create_project_file()
+        other_gui = AedtProcess(
+            pid=5100,
+            name="ansysedt.exe",
+            cmdline=(r"C:\Program Files\ANSYS Inc\v241\AnsysEM\ansysedt.exe", "-grpcsrv", "50099"),
+            non_graphical=False,
+            student_version=False,
+            grpc_port=50099,
+        )
+        state = AedtSessionState(gui_processes=(other_gui,))
+        fake_odesktop = mock.MagicMock()
+        fake_odesktop.GetProjects.return_value = []
+        fake_odesktop.GetProjectList.return_value = []
+        fake_desktop = mock.MagicMock()
+        fake_desktop.odesktop = fake_odesktop
+
+        # First call with stale port 50099 fails; fallback with port=0 succeeds.
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2SV"), \
+                mock.patch("ansys.aedt.core.Desktop", side_effect=[RuntimeError("stale port"), fake_desktop]) as desktop_cls, \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["mode"], "gui_reused")
+        startfile_mock.assert_not_called()
+        self.assertEqual(desktop_cls.call_count, 2)
+        self.assertEqual(desktop_cls.call_args_list[0].kwargs["version"], "2024.1")
+        self.assertFalse(desktop_cls.call_args_list[0].kwargs["student_version"])
+        self.assertEqual(desktop_cls.call_args_list[0].kwargs["port"], 50099)
+        self.assertEqual(desktop_cls.call_args_list[1].kwargs["version"], "2024.1")
+        self.assertEqual(desktop_cls.call_args_list[1].kwargs["port"], 0)
+        fake_odesktop.OpenProject.assert_called_once_with(os.path.abspath(project))
+        fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
+
+    def test_open_aedt_state_3c_both_headless_and_gui_shuts_headless_then_reuses_gui(self):
+        project = self._create_project_file()
+        state = AedtSessionState(gui_processes=(GUI_PROC,), headless_processes=(HEADLESS_PROC,))
+        fake_odesktop = mock.MagicMock()
+        fake_odesktop.GetProjects.return_value = []
+        fake_odesktop.GetProjectList.return_value = []
+        fake_desktop = mock.MagicMock()
+        fake_desktop.odesktop = fake_odesktop
+
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
+                mock.patch.object(aedt_session, "shutdown_headless_aedt", return_value=True) as shutdown_mock, \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch("ansys.aedt.core.Desktop", return_value=fake_desktop), \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["mode"], "gui_reused")
+        shutdown_mock.assert_called_once()
+        startfile_mock.assert_not_called()
+        fake_odesktop.OpenProject.assert_called_once_with(os.path.abspath(project))
+        fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
 
     def test_open_aedt_state_3_idle_headless_shuts_down_then_opens_gui(self):
         project = self._create_project_file()

@@ -4,11 +4,14 @@ Shared AEDT session detection, GUI reuse, and safe GUI project opening.
 Why this exists
 ---------------
 1. On Windows, calling ``os.startfile(project_file)`` hands the ``.aedt``
-   file to the single-instance ``ansysedtsv.exe`` / ``ansysedt.exe``
-   handler. If an invisible headless (``-ng``) AEDT instance left over
-   from a pipeline build, post-process, or TDR run is still running,
-   Windows silently routes the file open to that invisible ``-ng``
-   process so NO GUI window ever appears.
+   file to ``ansysedtsv.exe`` / ``ansysedt.exe``:
+   - If an invisible headless (``-ng``) AEDT instance left over from a
+     pipeline build, post-process, or TDR run is still running, Windows
+     silently routes the file open to that invisible ``-ng`` process so
+     NO GUI window ever appears.
+   - If a visible GUI AEDT window is already open, ``ansysedtsv.exe "%1"``
+     spawns a brand-new ``ansysedtsv.exe`` process instead of opening
+     the project inside the existing GUI window.
 2. Conversely, when the user already has a visible GUI AEDT window open,
    PyAEDT callers (model build, validation, post-processing, TDR) used to
    hardcode ``non_graphical=not graphical`` (``True`` by default), which
@@ -23,7 +26,9 @@ This module centralizes:
   open GUI AEDT session when present, with ``close_on_exit=False`` so
   cleanup closes only the project we opened and never the user's desktop.
 - Safely shutting down an idle headless (``-ng``) AEDT session under the
-  machine-wide AEDT lock before launching a visible GUI window.
+  machine-wide AEDT lock before launching a visible GUI window, and
+  opening/activating subsequent projects inside an already-open GUI AEDT
+  window via PyAEDT ``Desktop``.
 """
 from __future__ import annotations
 
@@ -475,6 +480,206 @@ def shutdown_headless_aedt(
     return all_stopped
 
 
+def _clean_pyaedt_version(version: Optional[str]) -> Optional[str]:
+    """Return a clean dotted AEDT version (e.g. '2025.2') safe for `Desktop(version=...)`."""
+    tokens = _normalize_version_tokens(version)
+    return tokens[0] if tokens else None
+
+
+def _extract_version_from_cmdline(cmdline: Sequence[str]) -> Optional[str]:
+    """Extract a dotted AEDT version (e.g. '2025.2') from argv[0] if present."""
+    if not cmdline:
+        return None
+    for short_match, dotted_match in _VERSION_PATH_RE.findall(cmdline[0]):
+        if dotted_match:
+            return dotted_match
+        if short_match and len(short_match) == 3 and short_match.isdigit():
+            return f"20{short_match[:2]}.{short_match[2]}"
+    return None
+
+
+def _rank_gui_processes(
+    processes: Sequence[AedtProcess],
+    version: Optional[str],
+    student_version: bool,
+) -> List[AedtProcess]:
+    """Order running GUI processes: matching version+edition first, then fallback."""
+    clean_ver = _clean_pyaedt_version(version)
+    return sorted(
+        processes,
+        key=lambda p: (
+            not _version_matches_cmdline(clean_ver, p.cmdline),
+            p.student_version != student_version,
+            p.pid,
+        ),
+    )
+
+
+def _find_open_project_name(odesktop: Any, project_file: str) -> Optional[str]:
+    """Return the AEDT project name if `project_file` is already open in `odesktop`."""
+    abs_target = os.path.abspath(project_file)
+    norm_target = os.path.normcase(os.path.normpath(abs_target))
+    target_stem = os.path.splitext(os.path.basename(abs_target))[0]
+
+    get_projects = getattr(odesktop, "GetProjects", None)
+    if callable(get_projects):
+        try:
+            projects = list(get_projects() or ())
+        except Exception:
+            projects = []
+        saw_paths = False
+        for proj in projects:
+            try:
+                name = proj.GetName()
+            except Exception:
+                continue
+            if not isinstance(name, str) or not name:
+                continue
+            proj_dir = ""
+            get_path = getattr(proj, "GetPath", None)
+            if callable(get_path):
+                try:
+                    raw_dir = get_path()
+                    if isinstance(raw_dir, str):
+                        proj_dir = raw_dir.strip()
+                except Exception:
+                    proj_dir = ""
+            if proj_dir:
+                saw_paths = True
+                candidate = (
+                    proj_dir
+                    if proj_dir.lower().endswith(".aedt")
+                    else os.path.join(proj_dir, f"{name}.aedt")
+                )
+                if os.path.normcase(os.path.normpath(os.path.abspath(candidate))) == norm_target:
+                    return name
+        if saw_paths:
+            return None
+        for proj in projects:
+            try:
+                name = proj.GetName()
+            except Exception:
+                continue
+            if isinstance(name, str) and name.lower() == target_stem.lower():
+                return name
+
+    get_list = getattr(odesktop, "GetProjectList", None)
+    if callable(get_list):
+        try:
+            names = list(get_list() or ())
+        except Exception:
+            names = []
+        for name in names:
+            if isinstance(name, str) and name.lower() == target_stem.lower():
+                return name
+
+    return None
+
+
+def _attach_gui_desktop(
+    proc: AedtProcess,
+    requested_version: Optional[str],
+    log: Callable[[str], None],
+) -> Any:
+    """Attach a PyAEDT `Desktop` handle to a running GUI AEDT process."""
+    from ansys.aedt.core import Desktop
+
+    cmdline_ver = _extract_version_from_cmdline(proc.cmdline)
+    clean_req = _clean_pyaedt_version(requested_version)
+    primary_ver = cmdline_ver or clean_req
+
+    attempts: List[Tuple[Optional[str], int]] = [(primary_ver, proc.grpc_port or 0)]
+    if proc.grpc_port:
+        attempts.append((primary_ver, 0))
+    if clean_req and cmdline_ver and clean_req != cmdline_ver:
+        attempts.append((clean_req, proc.grpc_port or 0))
+        if proc.grpc_port:
+            attempts.append((clean_req, 0))
+
+    last_exc: Optional[Exception] = None
+    for idx, (ver, port) in enumerate(attempts):
+        try:
+            return Desktop(
+                version=ver,
+                non_graphical=False,
+                new_desktop=False,
+                close_on_exit=False,
+                student_version=proc.student_version,
+                port=port,
+                aedt_process_id=proc.pid,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < len(attempts):
+                log(
+                    f"PyAEDT Desktop attach attempt (PID {proc.pid}, version={ver}, port={port}) "
+                    f"failed ({exc}); trying fallback."
+                )
+    assert last_exc is not None
+    raise last_exc
+
+
+def _open_or_activate_in_gui_aedt(
+    project_file: str,
+    gui_processes: Sequence[AedtProcess],
+    resolved_version: Optional[str],
+    student_version: bool,
+    log: Callable[[str], None],
+) -> Dict[str, Any]:
+    """Open or activate `project_file` inside an already-running GUI AEDT window."""
+    abs_project = os.path.abspath(project_file)
+    candidates = _rank_gui_processes(gui_processes, resolved_version, student_version)
+
+    last_exc: Optional[Exception] = None
+    for proc in candidates:
+        desktop = None
+        try:
+            desktop = _attach_gui_desktop(proc, resolved_version, log)
+            odesktop = desktop.odesktop
+            if odesktop is None:
+                raise RuntimeError(f"PyAEDT returned no odesktop handle for GUI AEDT PID {proc.pid}.")
+
+            open_name = _find_open_project_name(odesktop, abs_project)
+            if open_name:
+                log(
+                    f"Project {open_name} is already open in GUI AEDT (PID {proc.pid}); "
+                    "activating it."
+                )
+                odesktop.SetActiveProject(open_name)
+                mode = "gui_activated"
+            else:
+                log(
+                    f"Opening {os.path.basename(abs_project)} in already-open GUI AEDT "
+                    f"(PID {proc.pid})."
+                )
+                opened = odesktop.OpenProject(abs_project)
+                if opened is False:
+                    raise RuntimeError(f"AEDT refused to open {abs_project}.")
+                mode = "gui_reused"
+
+            restore = getattr(odesktop, "RestoreWindow", None)
+            if callable(restore):
+                try:
+                    restore()
+                except Exception as exc:
+                    log(f"RestoreWindow on GUI AEDT PID {proc.pid} raised ({exc}).")
+
+            return {"ok": True, "path": project_file, "mode": mode}
+        except Exception as exc:
+            last_exc = exc
+            log(f"Could not open {os.path.basename(abs_project)} in GUI AEDT PID {proc.pid}: {exc}")
+        finally:
+            if desktop is not None:
+                try:
+                    desktop.release_desktop(close_projects=False, close_on_exit=False)
+                except Exception as exc:
+                    log(f"Warning: releasing PyAEDT Desktop handle for PID {proc.pid} raised ({exc}).")
+
+    if isinstance(last_exc, (OSError, RuntimeError)):
+        raise last_exc
+    raise RuntimeError(str(last_exc) if last_exc is not None else "failed to attach to GUI AEDT")
+
+
 def open_project_in_gui_aedt(
     project_file: str,
     aedt_version: Optional[str] = None,
@@ -487,11 +692,12 @@ def open_project_in_gui_aedt(
     with an active model build, validation, post-processing, or TDR job:
       - Busy (lock held): raises `model_builder.AedtBusyError`.
       - No AEDT running: launches GUI AEDT via `os.startfile(project_file)`.
-      - GUI AEDT already running (no headless): opens inside that visible
-        GUI window via `os.startfile(project_file)`.
+      - GUI AEDT already running: attaches via PyAEDT `Desktop` (never calling
+        `os.startfile`) and activates the project if already open or opens it
+        inside the existing GUI window, then detaches leaving it open.
       - Idle headless (-ng) AEDT running: cleanly shuts down the idle
         headless process(es), waits for exit, and then launches/opens via
-        `os.startfile(project_file)` so a real visible GUI window appears.
+        `os.startfile(project_file)` (or attaches if a GUI AEDT is also open).
     """
     from . import model_builder
 
@@ -500,9 +706,9 @@ def open_project_in_gui_aedt(
         raise UnsupportedPlatformError("opening a project is only supported on Windows")
 
     with model_builder.try_aedt_lock("open_combo_in_aedt"):
+        resolved_version = model_builder.aedt_version_for(aedt_version)
         state = aedt_session_state(version=None, student_version=None)
         if state.has_headless:
-            resolved_version = model_builder.aedt_version_for(aedt_version)
             pids = ", ".join(str(p.pid) for p in state.headless_processes)
             log(
                 f"Idle headless AEDT running (PID {pids}); shutting it down so "
@@ -518,14 +724,17 @@ def open_project_in_gui_aedt(
                     f"Could not close the idle headless AEDT process (PID {pids}). "
                     "Close it and try again."
                 )
-            mode = "existing_gui" if state.has_gui else "restarted_gui"
-        elif state.has_gui:
-            pids = ", ".join(str(p.pid) for p in state.gui_processes)
-            log(f"Opening {os.path.basename(project_file)} in already-open GUI AEDT (PID {pids}).")
-            mode = "existing_gui"
-        else:
-            log(f"Launching GUI AEDT for {os.path.basename(project_file)}.")
-            mode = "launched_gui"
 
+        if state.has_gui:
+            return _open_or_activate_in_gui_aedt(
+                project_file,
+                state.gui_processes,
+                resolved_version=resolved_version,
+                student_version=student_version,
+                log=log,
+            )
+
+        mode = "restarted_gui" if state.has_headless else "launched_gui"
+        log(f"Launching GUI AEDT for {os.path.basename(project_file)}.")
         opener(project_file)
         return {"ok": True, "path": project_file, "mode": mode}
