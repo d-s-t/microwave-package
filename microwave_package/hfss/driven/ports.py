@@ -193,6 +193,14 @@ def place_ports(hfss, layout, analysis_settings: Dict[str, Any], log=logger.info
             "use an Eigenmode run."
         )
 
+    expected_count = smp.port_count_of(layout.values)
+    if expected_count not in smp.SUPPORTED_PORT_COUNTS:
+        raise PortPlacementError(
+            f"A driven run needs a supported port_count ({smp.SUPPORTED_PORT_COUNTS}) to "
+            f"report S21 / S-parameters; got port_count={expected_count}. "
+            "Check port_count in the parameters."
+        )
+
     plane = analysis_settings.get("reference_plane", DEFAULT_REFERENCE_PLANE)
     impedance = float(analysis_settings.get("port_impedance_ohm", 50.0))
 
@@ -237,13 +245,17 @@ def place_ports(hfss, layout, analysis_settings: Dict[str, Any], log=logger.info
             f"{[p['value'] for p in REFERENCE_PLANES]}."
         )
 
-    if len(names) != 2:
+    if len(names) != expected_count:
         raise PortPlacementError(
-            f"A driven run needs exactly 2 ports to report S21; the "
+            f"A driven run needs {expected_count} ports to report S21 / S-parameters; the "
             f"{plane!r} reference plane produced {len(names)}: {names}. "
             "Check port_count in the parameters."
         )
-    log(f"Ports for this driven run ({plane} reference plane): {names[0]} = port 1, {names[1]} = port 2.")
+    if len(names) == 2:
+        log(f"Ports for this driven run ({plane} reference plane): {names[0]} = port 1, {names[1]} = port 2.")
+    else:
+        summary = ", ".join(f"{name} = port {idx}" for idx, name in enumerate(names, start=1))
+        log(f"Ports for this driven run ({plane} reference plane, {len(names)} ports): {summary}.")
     return names
 
 
@@ -289,8 +301,11 @@ def _connector_wave_ports(hfss, impedance: float, log,
     `name_for` names each from its connector's index: the run's own ports
     by default, or terminations (`_terminate_connectors`)."""
     beads = sorted(
-        name for name in hfss.modeler.object_names
-        if name.startswith("connector_") and name.endswith("_dielectric")
+        (
+            name for name in hfss.modeler.object_names
+            if name.startswith("connector_") and name.endswith("_dielectric")
+        ),
+        key=lambda name: int(name.split("_")[1]),
     )
     if not beads:
         raise PortPlacementError(
@@ -561,6 +576,14 @@ def terminate_lumped_plane(hfss, layout, analysis_settings: Dict[str, Any], log=
     line. Returns the boundary names. The connector plane has no lumped sheets
     (its termination is the bore boundary, eigenmode/terminations.py).
     """
+    expected_count = smp.port_count_of(layout.values)
+    if expected_count not in smp.SUPPORTED_PORT_COUNTS:
+        raise PortPlacementError(
+            f"A driven run needs a supported port_count ({smp.SUPPORTED_PORT_COUNTS}) to "
+            f"report S21 / S-parameters; got port_count={expected_count}. "
+            "Check port_count in the parameters."
+        )
+
     plane = analysis_settings.get("reference_plane", DEFAULT_REFERENCE_PLANE)
     impedance = float(analysis_settings.get("port_impedance_ohm", 50.0))
     if layout is None:
@@ -611,6 +634,29 @@ WAVE_PORT_CAP_THICKNESS_MM = 0.4
 WAVE_PORT_LID_EMBED_MM = 0.1
 
 
+def _launch_anchors(layout, spec: Dict[str, Any]) -> List[tuple]:
+    """Per-port launch anchors `(port_id, side, u, v, nx, ny)` in Altium board mm.
+
+    Uses `smp.port_layout(layout.values)` so 2-, 6-, and 8-port boards place
+    every port on the correct side (`-x`, `+x`, `-y`, `+y`) and slot offset.
+    """
+    anchors: List[tuple] = []
+    inboard_mm = float(spec.get("inboard_mm", 0.0))
+    fixed_x = spec.get("x_mm")
+    for port in smp.port_layout(layout.values):
+        nx, ny = port.inboard_dir
+        if fixed_x is not None:
+            if port.side in ("-x", "+x"):
+                u, v = -nx * float(fixed_x), port.inner_y
+            else:
+                u, v = port.inner_x, -ny * float(fixed_x)
+        else:
+            u = port.inner_x + nx * inboard_mm
+            v = port.inner_y + ny * inboard_mm
+        anchors.append((port.port_id, port.side, u, v, nx, ny))
+    return anchors
+
+
 def _launch_ports(hfss, layout, impedance: float, analysis_settings: Dict[str, Any],
                   log, as_rlc: bool = False) -> List[str]:
     """Place the launch-plane ports according to `launch_port_style`."""
@@ -620,55 +666,47 @@ def _launch_ports(hfss, layout, impedance: float, analysis_settings: Dict[str, A
         raise PortPlacementError(
             f"Unknown launch_port_style {style!r}. Known: {list(LAUNCH_PORT_SPECS)}."
         )
-    half_length = layout.values.get("pcb_length", 26.0) / 2.0
-    port_space = layout.values.get("port_space", 1.5)
-    inner_edge = (
-        spec["x_mm"]
-        if spec["x_mm"] is not None
-        else smp.launch_inner_edge(half_length, port_space) - spec["inboard_mm"]
-    )
+    anchors = _launch_anchors(layout, spec)
 
     if spec["kind"] == "wave":
         if as_rlc:
             raise PortPlacementError("Eigenmode termination cannot use a wave-port launch style.")
-        return _launch_wave_ports(hfss, layout, impedance, inner_edge, analysis_settings, log=log)
+        return _launch_wave_ports(hfss, layout, impedance, anchors, analysis_settings, log=log)
 
     if spec["cut_outboard_mm"] > 0 and not as_rlc:
-        _cut_outboard_trace(hfss, layout, inner_edge, spec["cut_outboard_mm"], log=log)
+        _cut_outboard_trace(hfss, layout, anchors, spec["cut_outboard_mm"], log=log)
     return _lumped_ports(
-        hfss, layout, impedance, inner_edge,
+        hfss, layout, impedance, anchors,
         layout.stack.pcb_bottom, layout.stack.pcb_top, log=log, as_rlc=as_rlc,
     )
 
 
-def _cut_outboard_trace(hfss, layout, inner_edge: float, cut_length: float, log) -> None:
-    """Cut a short gap in `pcb_copper_top` immediately outboard of `inner_edge`
+def _cut_outboard_trace(hfss, layout, anchors: List[tuple], cut_length: float, log) -> None:
+    """Cut a short gap in `pcb_copper_top` immediately outboard of each launch port
     so a lumped port ends the trace instead of leaving an open-circuited stub."""
     if "pcb_copper_top" not in hfss.modeler.object_names:
         return
     frame, stack = layout.frame, layout.stack
     trace_width = layout.values.get("cpw_trace_width", 0.2)
     cut_half_v = trace_width / 2.0 + 0.06  # clears 0.48 mm trace without touching +/-0.363 mm ground
-    count = int(layout.values.get("port_count", 2))
     y_lo = stack.pcb_top - 0.01
     y_hi = stack.pcb_copper_top + 0.01
     tools = []
-    for index in range(count):
-        sign = -1.0 if index == 0 else 1.0
-        x_a = frame.x_offset + sign * inner_edge
-        x_b = frame.x_offset + sign * (inner_edge + cut_length)
-        x_lo, x_hi = min(x_a, x_b), max(x_a, x_b)
-        name = f"_launch_stub_cut_{index + 1}"
-        box = hfss.modeler.create_box(
-            origin=[x_lo, y_lo, frame.z_offset - cut_half_v],
-            sizes=[x_hi - x_lo, y_hi - y_lo, 2.0 * cut_half_v],
-            name=name,
-        )
+    for port_id, side, u, v, nx, ny in anchors:
+        if side in ("-x", "+x"):
+            u1, u2 = u, u - nx * cut_length
+            v1, v2 = v - cut_half_v, v + cut_half_v
+        else:
+            u1, u2 = u - cut_half_v, u + cut_half_v
+            v1, v2 = v, v - ny * cut_length
+        origin, sizes = frame.box(u1, v1, u2, v2, y_lo, y_hi - y_lo)
+        name = f"_launch_stub_cut_{port_id}"
+        box = hfss.modeler.create_box(origin=origin, sizes=sizes, name=name)
         if box:
             tools.append(name)
     if tools:
         hfss.modeler.subtract("pcb_copper_top", tools, keep_originals=False)
-        log(f"Cut {cut_length:g} mm of signal trace outboard of u=+-{inner_edge:.2f} mm.")
+        log(f"Cut {cut_length:g} mm of signal trace outboard of {len(tools)} launch port(s).")
 
 
 def _pcb_cpw_gap(layout, analysis_settings: Dict[str, Any]) -> float:
@@ -687,9 +725,9 @@ def _pcb_cpw_gap(layout, analysis_settings: Dict[str, Any]) -> float:
     )
 
 
-def _launch_wave_ports(hfss, layout, impedance: float, inner_edge: float,
+def _launch_wave_ports(hfss, layout, impedance: float, anchors: List[tuple],
                        analysis_settings: Dict[str, Any], log) -> List[str]:
-    """PEC-backed internal CPW wave ports at `+-inner_edge` along the line."""
+    """PEC-backed internal CPW wave ports at each launch anchor (`-x`, `+x`, `-y`, `+y`)."""
     frame, stack, values = layout.frame, layout.stack, layout.values
     trace = values.get("cpw_trace_width", 0.48)
     gap = _pcb_cpw_gap(layout, analysis_settings)
@@ -698,19 +736,21 @@ def _launch_wave_ports(hfss, layout, impedance: float, inner_edge: float,
     y_lo = stack.pcb_bottom - stack.copper_thickness
     y_hi = stack.pcb_copper_top + relief + WAVE_PORT_LID_EMBED_MM
     y_mid = (stack.pcb_top + stack.pcb_copper_top) / 2.0
-    z_lo = frame.z_offset - half_w
-    count = int(values.get("port_count", 2))
 
     caps: List[str] = []
     names: List[str] = []
-    for index in range(count):
-        sign = -1.0 if index == 0 else 1.0
-        port_name = f"port_{index + 1}"
-        x_port = frame.x_offset + sign * inner_edge
-        x_cap_lo = x_port - WAVE_PORT_CAP_THICKNESS_MM if sign < 0 else x_port
+    for port_id, side, u, v, nx, ny in anchors:
+        port_name = f"port_{port_id}"
+        if side in ("-x", "+x"):
+            u1, u2 = u, u - nx * WAVE_PORT_CAP_THICKNESS_MM
+            v1, v2 = v - half_w, v + half_w
+        else:
+            u1, u2 = u - half_w, u + half_w
+            v1, v2 = v, v - ny * WAVE_PORT_CAP_THICKNESS_MM
+        origin, sizes = frame.box(u1, v1, u2, v2, y_lo, y_hi - y_lo)
         cap = hfss.modeler.create_box(
-            origin=[x_cap_lo, y_lo, z_lo],
-            sizes=[WAVE_PORT_CAP_THICKNESS_MM, y_hi - y_lo, 2.0 * half_w],
+            origin=origin,
+            sizes=sizes,
             name=f"{port_name}_cap",
             material="pec",
         )
@@ -734,31 +774,43 @@ def _launch_wave_ports(hfss, layout, impedance: float, inner_edge: float,
         for cap_name in caps:
             hfss.modeler.subtract(cap_name, conductors, keep_originals=True)
 
-    for index in range(count):
-        sign = -1.0 if index == 0 else 1.0
-        port_name = f"port_{index + 1}"
-        x_port = frame.x_offset + sign * inner_edge
-        sheet = hfss.modeler.create_rectangle(
-            orientation="YZ",
-            origin=[x_port, y_lo, z_lo],
-            sizes=[y_hi - y_lo, 2.0 * half_w],
-            name=f"{port_name}_sheet",
-        )
+    for port_id, side, u, v, _nx, _ny in anchors:
+        port_name = f"port_{port_id}"
+        if side in ("-x", "+x"):
+            sheet = hfss.modeler.create_rectangle(
+                orientation="YZ",
+                origin=[frame.x_offset + u, y_lo, frame.z_offset - (v + half_w)],
+                sizes=[y_hi - y_lo, 2.0 * half_w],
+                name=f"{port_name}_sheet",
+            )
+            start = frame.point(u, v + trace / 2.0 + gap, y_mid)
+            stop = frame.point(u, v + trace / 2.0, y_mid)
+        else:
+            sheet = hfss.modeler.create_rectangle(
+                orientation="XY",
+                origin=[frame.x_offset + (u - half_w), y_lo, frame.z_offset - v],
+                sizes=[2.0 * half_w, y_hi - y_lo],
+                name=f"{port_name}_sheet",
+            )
+            start = frame.point(u + trace / 2.0 + gap, v, y_mid)
+            stop = frame.point(u + trace / 2.0, v, y_mid)
         if not sheet:
             raise PortPlacementError(f"Could not create wave port sheet for {port_name}.")
-        start = frame.point(sign * inner_edge, trace / 2.0 + gap, y_mid)
-        stop = frame.point(sign * inner_edge, trace / 2.0, y_mid)
         try:
             made = hfss.wave_port(
                 assignment=sheet.name, integration_line=[start, stop],
                 modes=1, impedance=impedance, name=port_name, renormalize=True,
             )
         except Exception as exc:
-            raise PortPlacementError(f"Could not create wave port {port_name} at u={sign * inner_edge:.3f} mm: {exc}") from exc
+            raise PortPlacementError(
+                f"Could not create wave port {port_name} at ({u:.3f}, {v:.3f}) mm ({side}): {exc}"
+            ) from exc
         if not made:
-            raise PortPlacementError(f"HFSS refused wave port {port_name} at u={sign * inner_edge:.3f} mm.")
+            raise PortPlacementError(
+                f"HFSS refused wave port {port_name} at ({u:.3f}, {v:.3f}) mm ({side})."
+            )
         log(
-            f"CPW wave port {port_name} at u={sign * inner_edge:.3f} mm: "
+            f"CPW wave port {port_name} ({side}) at ({u:.3f}, {v:.3f}) mm: "
             f"{2 * half_w:g} mm wide, PEC-backed, renormalised to {impedance:g} ohm."
         )
         names.append(port_name)
@@ -771,13 +823,9 @@ def _launch_lumped_ports(hfss, layout, impedance: float, log, as_rlc: bool = Fal
     Placed just inboard of the launch, through the substrate. See
     `_lumped_ports` for what the sheet is.
     """
-    half_length = layout.values.get("pcb_length", 26.0) / 2.0
-    port_space = layout.values.get("port_space", 1.5)
-    # Where the land pattern stops reaching back onto the board. Nothing
-    # of the launch comes past this, so a port here is clear of it.
-    inner_edge = smp.launch_inner_edge(half_length, port_space)
+    anchors = _launch_anchors(layout, LAUNCH_PORT_SPECS[LAUNCH_STYLE_LUMPED])
     return _lumped_ports(
-        hfss, layout, impedance, inner_edge,
+        hfss, layout, impedance, anchors,
         layout.stack.pcb_bottom, layout.stack.pcb_top, log=log, as_rlc=as_rlc,
     )
 
@@ -800,10 +848,16 @@ def _signal_bond_ends(layout) -> tuple:
 
 def _bond_finger_ports(hfss, layout, impedance: float, log, as_rlc: bool = False) -> List[str]:
     """Lumped ports on the PCB's CPW, just outboard of the bond fingers."""
-    pcb_x, _ = _signal_bond_ends(layout)
     pad = layout.values.get("bond_pad_length", 0.3)
+    setback = pad / 2.0 + PAD_SETBACK
+    anchors = []
+    for port in smp.port_layout(layout.values):
+        nx, ny = port.inboard_dir
+        u = port.finger_x - nx * setback
+        v = port.finger_y - ny * setback
+        anchors.append((port.port_id, port.side, u, v, nx, ny))
     return _lumped_ports(
-        hfss, layout, impedance, pcb_x + pad / 2.0 + PAD_SETBACK,
+        hfss, layout, impedance, anchors,
         layout.stack.pcb_bottom, layout.stack.pcb_top, log=log, as_rlc=as_rlc,
     )
 
@@ -834,10 +888,30 @@ def _chip_ports(hfss, layout, impedance: float, log, as_rlc: bool = False) -> Li
             "The 'chip' reference plane is not placed for a tapered die yet (the port would "
             "land on the taper). Use the 'launch' plane."
         )
-    _, chip_x = _signal_bond_ends(layout)
+    trace_width = constraints.chip_pad_trace(layout.values)
+    if smp.port_count_of(layout.values) > 2 and reach <= trace_width / 2.0:
+        chip_height = layout.values.get(
+            "chip_width", layout.stack.chip_top - layout.stack.chip_bottom
+        )
+        chip_metal = layout.values.get("chip_metal_thickness", layout.stack.chip_metal_thickness)
+        solved_gap = cpw.solve_chip_gap_for_z0(
+            trace_width=trace_width,
+            substrate_height=chip_height,
+            eps_r=cpw.permittivity_of("silicon"),
+            z0=impedance,
+            conductor_thickness=chip_metal,
+        )
+        reach = trace_width / 2.0 + solved_gap
     pad = layout.values.get("bond_pad_length", 0.3)
+    setback = pad / 2.0 + PAD_SETBACK
+    anchors = []
+    for port in smp.port_layout(layout.values):
+        nx, ny = port.inboard_dir
+        u = port.chip_pad_x + nx * setback
+        v = port.chip_pad_y + ny * setback
+        anchors.append((port.port_id, port.side, u, v, nx, ny))
     return _gap_ports(
-        hfss, layout, impedance, chip_x - pad / 2.0 - PAD_SETBACK, reach, log=log, as_rlc=as_rlc,
+        hfss, layout, impedance, anchors, reach, log=log, as_rlc=as_rlc,
     )
 
 
@@ -845,9 +919,9 @@ def _chip_ports(hfss, layout, impedance: float, log, as_rlc: bool = False) -> Li
 GAP_SIDES = ("a", "b")
 
 
-def _gap_ports(hfss, layout, impedance: float, inner_edge: float,
+def _gap_ports(hfss, layout, impedance: float, anchors: List[tuple],
                ground_offset: float, log, as_rlc: bool = False) -> List[str]:
-    """Two gap ports per end across a CPW's gaps; returns the two ends' names.
+    """Two gap ports per end across a CPW's gaps; returns the ends' names.
 
     A sheet lies flat in the die's top plane, from the trace's edge to the
     ground's edge across one gap, `ground_offset - trace/2` wide and as
@@ -855,15 +929,14 @@ def _gap_ports(hfss, layout, impedance: float, inner_edge: float,
     ground to the trace, so the two gaps' ports push the same way: the
     even mode a CPW carries, not the slotline mode.
 
-    The ends are named for the pair -- port_1 at -x, port_2 at +x -- with
-    the two gap ports `port_N_a` and `port_N_b`.
+    The ends are named for the pair -- port_1..port_N -- with the two
+    gap ports `port_N_a` and `port_N_b`.
     """
     frame, stack = layout.frame, layout.stack
     # the die's own trace, not the board's: they are different lines
     # (with the taper on, the ports sit on the pad-width section: its width, and the
     # ground offset the caller read there)
     trace_width = constraints.chip_pad_trace(layout.values)
-    count = int(layout.values.get("port_count", 2))
     gap = ground_offset - trace_width / 2.0
     if gap <= 0:
         raise PortPlacementError(
@@ -875,34 +948,44 @@ def _gap_ports(hfss, layout, impedance: float, inner_edge: float,
     height = stack.chip_top + stack.chip_metal_thickness / 2.0
 
     names: List[str] = []
-    for index in range(count):
-        sign = -1.0 if index == 0 else 1.0
-        end = f"port_{index + 1}"
-        for side, across in zip(GAP_SIDES, (1.0, -1.0)):
-            # Altium's v across the line; the sheet runs from the trace's
-            # edge to the ground's edge on this side.
-            trace_edge = across * trace_width / 2.0
-            ground_edge = across * ground_offset
-            low_v, high_v = sorted((trace_edge, ground_edge))
-            # frame.point flips v into z, so the sheet's low corner is
-            # at the high v.
-            origin = frame.point(sign * inner_edge - gap / 2.0, high_v, height)
-            name = f"{end}_{side}"
+    for port_id, side, u, v, _nx, _ny in anchors:
+        end = f"port_{port_id}"
+        for side_label, across in zip(GAP_SIDES, (1.0, -1.0)):
+            name = f"{end}_{side_label}"
+            if side in ("-x", "+x"):
+                # Altium's v across the line; the sheet runs from the trace's
+                # edge to the ground's edge on this side.
+                trace_edge = v + across * trace_width / 2.0
+                ground_edge = v + across * ground_offset
+                _low_v, high_v = sorted((trace_edge, ground_edge))
+                # frame.point flips v into z, so the sheet's low corner is
+                # at the high v.
+                origin = frame.point(u - gap / 2.0, high_v, height)
+                start = frame.point(u, ground_edge, height)
+                stop = frame.point(u, trace_edge, height)
+            else:
+                # Altium's u across the line; v runs along the line.
+                trace_edge = u + across * trace_width / 2.0
+                ground_edge = u + across * ground_offset
+                low_u, _high_u = sorted((trace_edge, ground_edge))
+                origin = frame.point(low_u, v + gap / 2.0, height)
+                start = frame.point(ground_edge, v, height)
+                stop = frame.point(trace_edge, v, height)
             sheet = hfss.modeler.create_rectangle(
                 orientation="XZ",
                 origin=origin,
-                # The XZ plane's two sizes run along X (the line) then Z (across).
+                # The XZ plane's two sizes run along X then Z.
                 sizes=[gap, gap],
                 name=f"{name}_sheet",
             )
             if not sheet:
                 raise PortPlacementError(f"Could not create the gap port sheet for {name}.")
-            start = frame.point(sign * inner_edge, ground_edge, height)
-            stop = frame.point(sign * inner_edge, trace_edge, height)
-            _attach_lumped(hfss, sheet.name, start, stop, 2.0 * impedance, name, as_rlc,
-                           where=f"a gap port on {sheet.name} at u={sign * inner_edge:.3f} mm")
+            _attach_lumped(
+                hfss, sheet.name, start, stop, 2.0 * impedance, name, as_rlc,
+                where=f"a gap port on {sheet.name} at ({u:.3f}, {v:.3f}) mm ({side})",
+            )
         log(
-            f"Gap ports {end}_a / {end}_b at u={sign * inner_edge:.3f} mm: {gap:.3f} mm "
+            f"Gap ports {end}_a / {end}_b ({side}) at ({u:.3f}, {v:.3f}) mm: {gap:.3f} mm "
             f"across each gap of the die's CPW, trace to ground, each {2.0 * impedance:g} ohm "
             f"so that the pair is {impedance:g} ohm."
         )
@@ -910,40 +993,43 @@ def _gap_ports(hfss, layout, impedance: float, inner_edge: float,
     return names
 
 
-def _lumped_ports(hfss, layout, impedance: float, inner_edge: float,
+def _lumped_ports(hfss, layout, impedance: float, anchors: List[tuple],
                   bottom: float, top: float, log, as_rlc: bool = False) -> List[str]:
-    """A lumped port under the trace at each end of the CPW.
+    """A lumped port under the trace at each port anchor (`-x`, `+x`, `-y`, `+y`).
 
-    The sheet stands in the transverse plane at +-`inner_edge` along the
-    line, spanning from `bottom` (the backing ground) up to `top` (the
-    trace's underside), and the trace's width across. Both of its
-    horizontal edges therefore land on metal, which is what a lumped port
-    needs; the vertical edges are free in the dielectric, as they are for
-    the ordinary microstrip port this is shaped like.
+    The sheet stands in the transverse plane at `(u, v)`, spanning from
+    `bottom` (the backing ground) up to `top` (the trace's underside), and
+    the trace's width across. Both of its horizontal edges therefore land
+    on metal, which is what a lumped port needs; the vertical edges are
+    free in the dielectric, as they are for the ordinary microstrip port
+    this is shaped like.
 
     The CPW here is conductor-backed -- there is a ground plane on the
     underside of the board, not just the coplanar grounds -- so the mode
     this excites is the one the line actually carries.
     """
-
     frame = layout.frame
     trace_width = layout.values.get("cpw_trace_width", 0.2)
-    count = int(layout.values.get("port_count", 2))
     height = top - bottom
 
     names: List[str] = []
-    for index in range(count):
-        sign = -1.0 if index == 0 else 1.0
-        # frame.point maps Altium (u, v, w) to assembly (x, y, z); the
-        # corner the rectangle grows from is the low one in both spanned
-        # axes, hence -trace/2 across and the bottom face up.
-        origin = frame.point(sign * inner_edge, trace_width / 2.0, bottom)
-        port_name = f"port_{index + 1}"
+    for port_id, side, u, v, _nx, _ny in anchors:
+        port_name = f"port_{port_id}"
+        if side in ("-x", "+x"):
+            # frame.point maps Altium (u, v, w) to assembly (x, y, z); the
+            # corner the rectangle grows from is the low one in both spanned
+            # axes, hence +trace/2 in v (lowest z) and the bottom face up.
+            origin = frame.point(u, v + trace_width / 2.0, bottom)
+            orientation = "YZ"
+            sizes = [height, trace_width]
+        else:
+            origin = frame.point(u - trace_width / 2.0, v, bottom)
+            orientation = "XY"
+            sizes = [trace_width, height]
         sheet = hfss.modeler.create_rectangle(
-            orientation="YZ",
+            orientation=orientation,
             origin=origin,
-            # The YZ plane's two sizes run along Y (up, here) then Z (across).
-            sizes=[height, trace_width],
+            sizes=sizes,
             name=f"{port_name}_sheet",
         )
         if not sheet:
@@ -951,12 +1037,14 @@ def _lumped_ports(hfss, layout, impedance: float, inner_edge: float,
 
         # Ground plane up to the trace: the reference conductor first, so
         # every port's positive terminal is the signal line.
-        start = frame.point(sign * inner_edge, 0.0, bottom)
-        stop = frame.point(sign * inner_edge, 0.0, top)
-        _attach_lumped(hfss, sheet.name, start, stop, impedance, port_name, as_rlc,
-                       where=f"a lumped port on {sheet.name} at u={sign * inner_edge:.3f} mm")
+        start = frame.point(u, v, bottom)
+        stop = frame.point(u, v, top)
+        _attach_lumped(
+            hfss, sheet.name, start, stop, impedance, port_name, as_rlc,
+            where=f"a lumped port on {sheet.name} at ({u:.3f}, {v:.3f}) mm ({side})",
+        )
         log(
-            f"Lumped port {port_name} at u={sign * inner_edge:.3f} mm: "
+            f"Lumped port {port_name} ({side}) at ({u:.3f}, {v:.3f}) mm: "
             f"{trace_width:.3f} mm across the trace, {height:.3f} mm "
             f"from the ground below it, renormalised to {impedance} ohm."
         )

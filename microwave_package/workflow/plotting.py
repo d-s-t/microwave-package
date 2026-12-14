@@ -15,6 +15,7 @@ from __future__ import annotations
 import html
 import logging
 import os
+import re
 from typing import Dict, List, Optional, Sequence
 
 import pandas as pd
@@ -130,6 +131,20 @@ def apply_view(df: pd.DataFrame, view: Optional[str]) -> pd.DataFrame:
     return out.sort_values("freq_ghz", kind="stable")
 
 
+_SPARAM_COLUMN = re.compile(r"^s([1-9])([1-9])_(db|deg)$")
+
+
+def _sparam_label(column: str) -> Optional[str]:
+    """Human-readable label for any `s{i}{j}_db` or `s{i}{j}_deg` column."""
+    match = _SPARAM_COLUMN.match(column) if isinstance(column, str) else None
+    if not match:
+        return None
+    i, j, suffix = match.groups()
+    if suffix == "db":
+        return f"S{i}{j} (dB)"
+    return f"S{i}{j} phase (deg)"
+
+
 def has_sparameters(df: pd.DataFrame) -> bool:
     """Whether this results table holds a scattering matrix.
 
@@ -138,7 +153,7 @@ def has_sparameters(df: pd.DataFrame) -> bool:
     presentation question -- curves or points -- that belongs to the
     figure rather than to the solver.
     """
-    return any(column in df.columns for column in ("s11_db", "s21_db"))
+    return any(isinstance(column, str) and _SPARAM_COLUMN.match(column) for column in df.columns)
 
 
 def default_axes(df: pd.DataFrame, sweep_param_names: List[str],
@@ -259,8 +274,23 @@ def axis_options(df: pd.DataFrame, sweep_param_names: List[str],
         options.append({"value": MODE_COLUMN, "label": MODE_LABEL, "kind": "parameter"})
     if RUN_COLUMN in df.columns:
         options.append({"value": RUN_COLUMN, "label": RUN_LABEL, "kind": "parameter"})
-    for column, label in result_fields().items():
+    declared_results = result_fields()
+    seen_results = set()
+    for column, label in declared_results.items():
         if column in df.columns and df[column].notna().any():
+            options.append({"value": column, "label": label, "kind": "result"})
+            seen_results.add(column)
+    extra_sparams = []
+    for column in df.columns:
+        if column in seen_results or not isinstance(column, str):
+            continue
+        match = _SPARAM_COLUMN.match(column)
+        if match and df[column].notna().any():
+            i, j, suffix = match.groups()
+            extra_sparams.append(((suffix != "db", int(i) != int(j), int(i), int(j)), column))
+    for _sort_key, column in sorted(extra_sparams):
+        label = _sparam_label(column)
+        if label:
             options.append({"value": column, "label": label, "kind": "result"})
     if "combo_id" in df.columns:
         options.append({"value": "combo_id", "label": "Combination", "kind": "other"})
@@ -274,6 +304,9 @@ def label_for_column(column: str, sweep_param_names: List[str], other_param_name
     fields = result_fields()
     if column in fields:
         return fields[column]
+    sparam_label = _sparam_label(column)
+    if sparam_label:
+        return sparam_label
     if column == MODE_COLUMN:
         return MODE_LABEL
     if column == RUN_COLUMN:

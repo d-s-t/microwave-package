@@ -16,6 +16,8 @@
 
 "port_space"= 6.0
 
+"port_pitch"= 8.0	' centre-to-centre spacing between paired SMP ports on the same edge (used when port_count > 2)
+
 "port_length"= 5.1
 
 "port_width"= 5.1
