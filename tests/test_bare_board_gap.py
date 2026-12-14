@@ -67,7 +67,7 @@ class TestTheChipBoardRunsOfTheBoxStudy(unittest.TestCase):
         # These values have no air under the die (pedestal_depth 0) and a 0.2 mm relief,
         # which the die's formula solves for (0.165 mm); not checked in HFSS.
         self.assertAlmostEqual(params["chip_cpw_gap"], 0.165, delta=0.004)
-        self.assertAlmostEqual(params["pcb_cpw_gap"], 0.0943, delta=0.0005)
+        self.assertAlmostEqual(params["pcb_cpw_gap"], 0.0914, delta=0.0005)
 
     def test_the_old_behaviour_was_a_29_mm_gap(self):
         gap = cpw.solve_gap_for_z0(0.4, 0.381, 11.9, conductor_thickness=0.0002, gap_bounds=(1e-4, 100.0))

@@ -399,7 +399,7 @@ class TestSetupAndSection(unittest.TestCase):
     def test_the_board_gap_is_solved_under_the_lid_and_the_chip_one_on_its_own_trace(self):
         board, _ = build.make_section(values(cpw_trace_width=0.45), self.settings(), tempfile.mkdtemp(),
                                       log=lambda _m: None)
-        self.assertAlmostEqual(board.gap, 0.129, places=3)          # the 2D Extractor's 50.17 ohm board
+        self.assertAlmostEqual(board.gap, 0.1249, places=3)         # 2-D FEM 50.00 ohm gap (old analytic: 129 um -> 50.17 ohm in Q2D)
         chip, _ = build.make_section(values(cpw_trace_width=0.4, chip_trace_width=0.2),
                                      self.settings(which_line=sec.CHIP), tempfile.mkdtemp(),
                                      log=lambda _m: None)
