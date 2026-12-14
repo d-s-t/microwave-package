@@ -204,7 +204,7 @@
 {% endif %}
 {% endif %}
 
-{% if has_results %}
+{% if has_results or tdr_ready %}
 <h2>Results</h2>
 {% if filter_options %}
 {# One row of toggles per thing that varies -- the runs first. Everything
@@ -239,6 +239,7 @@
 </div>
 {% endif %}
 
+{% if has_results %}
 <h3>Side by side</h3>
 {% if table %}
 <p class="muted small">One row per point -- the same swept values and mode -- and one column per run,
@@ -263,24 +264,27 @@
 {% elif table_note %}
 <p class="muted">{{ table_note }}</p>
 {% endif %}
+{% endif %}
 
 <h3>Plot</h3>
-{% if smith_options %}
+{% if plot_kinds|length > 1 %}
 <div class="plot-kind-picker" id="plot-kind-picker" role="radiogroup" aria-label="Plot">
   <span class="picker-label">Plot</span>
+  {% for kind in plot_kinds %}
   <label class="bullet-option">
-    <input type="radio" name="plot-kind" value="cartesian" autocomplete="off" checked>
-    <span>Cartesian</span>
+    <input type="radio" name="plot-kind" value="{{ kind.value }}" autocomplete="off"
+           {% if kind.value == default_plot_kind %}checked{% endif %}>
+    <span>{{ kind.label }}</span>
   </label>
-  <label class="bullet-option">
-    <input type="radio" name="plot-kind" value="smith" autocomplete="off">
-    <span>Smith chart</span>
-  </label>
+  {% endfor %}
 </div>
+{% elif plot_kinds|length == 1 %}
+<input type="hidden" id="plot-kind-only" value="{{ plot_kinds[0].value }}">
 {% endif %}
-{% if axis_options %}
+{% if axis_options or tdr_ready %}
 <div class="axis-picker" id="plot-options">
-  <span class="plot-opt-group" data-plot-for="cartesian">
+  {% if axis_options %}
+  <span class="plot-opt-group" data-plot-for="cartesian" {% if default_plot_kind != 'cartesian' %}hidden{% endif %}>
     <label for="axis-x">X</label>
     <select id="axis-x" autocomplete="off">
       {% for option in axis_options %}
@@ -309,13 +313,25 @@
     </select>
     <button type="button" id="swap-axes" title="Swap the X and Y axes">&#8646; swap</button>
   </span>
+  {% endif %}
   {% if smith_options|length > 1 %}
-  <span class="plot-opt-group" data-plot-for="smith" hidden>
+  <span class="plot-opt-group" data-plot-for="smith" {% if default_plot_kind != 'smith' %}hidden{% endif %}>
     <label for="smith-port">Port</label>
     <select id="smith-port" autocomplete="off">
-      <option value="all" selected>All ports</option>
+      <option value="all" {% if default_smith_port == 'all' %}selected{% endif %}>All ports</option>
       {% for option in smith_options %}
-      <option value="{{ option.value }}">{{ option.label }}</option>
+      <option value="{{ option.value }}" {% if option.value == default_smith_port %}selected{% endif %}>{{ option.label }}</option>
+      {% endfor %}
+    </select>
+  </span>
+  {% endif %}
+  {% if tdr_ready %}
+  <span class="plot-opt-group" data-plot-for="tdr" {% if default_plot_kind != 'tdr' %}hidden{% endif %}>
+    <label for="tdr-port">Port</label>
+    <select id="tdr-port" autocomplete="off">
+      <option value="all" {% if default_tdr_port == 'all' %}selected{% endif %}>All ports</option>
+      {% for port in tdr_ports %}
+      <option value="{{ port }}" {% if port == default_tdr_port %}selected{% endif %}>{{ port }}</option>
       {% endfor %}
     </select>
   </span>
@@ -328,8 +344,10 @@
   <span id="point-pick-text"></span>
   <a class="button" id="point-pick-link" target="_blank" rel="noopener">Open it in its run</a>
 </p>
+{% if has_results %}
 <p><a class="button" id="csv-link" href="{{ url_for('compare_results_csv', runs=runs_param) }}">Download the combined CSV</a>
-   <span class="muted">-- click a point to find it in its own run</span></p>
+   <span class="muted" id="csv-click-hint" {% if default_plot_kind != 'cartesian' %}hidden{% endif %}>-- click a point to find it in its own run</span></p>
+{% endif %}
 {% endif %}
 
 <script>
@@ -388,22 +406,72 @@
   var y = document.getElementById("axis-y");
   var colour = document.getElementById("axis-color");
   var kindPicker = document.getElementById("plot-kind-picker");
+  var kindOnly = document.getElementById("plot-kind-only");
   var optionsBar = document.getElementById("plot-options");
   var smithPort = document.getElementById("smith-port");
+  var tdrPort = document.getElementById("tdr-port");
   var symbol = document.getElementById("axis-symbol");
+  var csvHint = document.getElementById("csv-click-hint");
+  var pick = document.getElementById("point-pick");
   var base = "{{ url_for('compare_plot') }}";
 
   function currentPlotKind() {
     var checked = document.querySelector('input[name="plot-kind"]:checked');
-    return checked ? checked.value : "cartesian";
+    if (checked) { return checked.value; }
+    if (kindOnly) { return kindOnly.value; }
+    return "cartesian";
   }
 
   function syncPlotOptions(kind) {
-    if (!optionsBar) { return; }
-    optionsBar.querySelectorAll(".plot-opt-group").forEach(function (el) {
-      var targets = (el.dataset.plotFor || "").split(/\s+/);
-      el.hidden = targets.indexOf(kind) === -1;
-    });
+    if (optionsBar) {
+      optionsBar.querySelectorAll(".plot-opt-group").forEach(function (el) {
+        var targets = (el.dataset.plotFor || "").split(/\s+/);
+        el.hidden = targets.indexOf(kind) === -1;
+      });
+    }
+    if (csvHint) { csvHint.hidden = (kind !== "cartesian"); }
+    if (pick && kind !== "cartesian") { pick.hidden = true; }
+  }
+
+  function syncUrl(kind) {
+    if (!window.history || !window.history.replaceState) { return; }
+    try {
+      var url = new URL(window.location.href);
+      if (kind === "tdr") {
+        url.searchParams.set("view", "tdr");
+        var tPort = tdrPort ? tdrPort.value : "all";
+        if (tPort && tPort !== "all") { url.searchParams.set("tdr_port", tPort); }
+        else { url.searchParams.delete("tdr_port"); }
+        url.searchParams.delete("port");
+      } else if (kind === "smith") {
+        url.searchParams.set("view", "smith");
+        var sPort = smithPort ? smithPort.value : "all";
+        if (sPort && sPort !== "all") { url.searchParams.set("port", sPort); }
+        else { url.searchParams.delete("port"); }
+        url.searchParams.delete("tdr_port");
+      } else {
+        url.searchParams.delete("view");
+        url.searchParams.delete("tdr_port");
+        url.searchParams.delete("port");
+      }
+      window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+    } catch (e) { /* ignore */ }
+  }
+
+  function viewUrlParams(params) {
+    var kind = currentPlotKind();
+    if (kind === "tdr") {
+      params.set("view", "tdr");
+      if (tdrPort && tdrPort.value && tdrPort.value !== "all") {
+        params.set("tdr_port", tdrPort.value);
+      }
+    } else if (kind === "smith") {
+      params.set("view", "smith");
+      if (smithPort && smithPort.value && smithPort.value !== "all") {
+        params.set("port", smithPort.value);
+      }
+    }
+    return params;
   }
 
   var zoom = PlotZoom(frame);
@@ -449,6 +517,16 @@
     syncPlotOptions(kind);
     var params = new URLSearchParams({ runs: runsParam, order: runsParam, theme: window.themeIsDark() ? "dark" : "light" });
     aliasParams(params);
+    if (kind === "tdr") {
+      var tPort = tdrPort ? tdrPort.value : "all";
+      zoom.setKey(["tdr", tPort].join("|"));
+      params.set("view", "tdr");
+      params.set("port", tPort);
+      params.set("tdr_port", tPort);
+      Object.keys(state).forEach(function (column) { params.set("f_" + column, state[column].join(",")); });
+      frame.src = base + "?" + params.toString();
+      return;
+    }
     var sPort = smithPort ? smithPort.value : "all";
     zoom.setKey([kind, kind === "smith" ? sPort : (x ? x.value : "") + "|" + (y ? y.value : "")].join("|"));
     if (x && y) { params.set("x", x.value); params.set("y", y.value); }
@@ -610,7 +688,7 @@
   function reorder() {
     var order = [].slice.call(keyBody.querySelectorAll("tr")).map(function (row) { return row.dataset.runRow; });
     try { sessionStorage.setItem("compare-keep", JSON.stringify(currentOptions())); } catch (e) { /* default view */ }
-    var params = aliasParams(new URLSearchParams({ runs: order.join(","), order: order.join(",") }));
+    var params = viewUrlParams(aliasParams(new URLSearchParams({ runs: order.join(","), order: order.join(",") })));
     if (savedId) { params.set("saved", savedId); }
     location.href = "{{ url_for('compare_runs') }}?" + params.toString();
   }
@@ -620,7 +698,7 @@
     if (!gone) { return; }
     var rest = runsParam.split(",").filter(function (id) { return id !== gone; });
     try { sessionStorage.setItem("compare-keep", JSON.stringify(currentOptions())); } catch (e) { /* default view */ }
-    var params = aliasParams(new URLSearchParams({ runs: rest.join(","), order: rest.join(",") }));
+    var params = viewUrlParams(aliasParams(new URLSearchParams({ runs: rest.join(","), order: rest.join(",") })));
     if (savedId) { params.set("saved", savedId); }
     location.href = "{{ url_for('compare_runs') }}?" + params.toString();
   }); }
@@ -636,6 +714,7 @@
     if (colour) { options.color = colour.value; }
     options.kind = currentPlotKind();
     if (smithPort) { options.port = smithPort.value; }
+    if (tdrPort) { options.tdr_port = tdrPort.value; }
     if (symbol) { options.symbol = symbol.value; }
     options.filters = filterState();
     return options;
@@ -685,17 +764,22 @@
     if (savedOptions.symbol !== undefined) { set(symbol, savedOptions.symbol); }
     var savedKind = savedOptions.kind;
     var savedPort = savedOptions.port;
+    var savedTdrPort = savedOptions.tdr_port;
     if (savedKind === "s11" || savedKind === "s22") {
       savedPort = savedKind;
       savedKind = "smith";
     } else if (savedKind === "") {
       savedKind = "cartesian";
     }
+    if (savedKind === "tdr" && savedTdrPort === undefined && savedPort !== undefined) {
+      savedTdrPort = savedPort;
+    }
     if (savedKind) {
       var radio = document.querySelector('input[name="plot-kind"][value="' + savedKind + '"]');
       if (radio) { radio.checked = true; }
     }
     set(smithPort, savedPort);
+    set(tdrPort, savedTdrPort);
     var filters = savedOptions.filters || {};
     Object.keys(filters).forEach(function (column) {
       boxes(column).forEach(function (b) { b.checked = filters[column].indexOf(b.value) !== -1; });
@@ -723,11 +807,22 @@
   }
   if (kindPicker) {
     kindPicker.addEventListener("change", function (event) {
-      if (event.target && event.target.name === "plot-kind") { renderPlot(filterState()); }
+      if (event.target && event.target.name === "plot-kind") {
+        syncUrl(currentPlotKind());
+        renderPlot(filterState());
+      }
     });
   }
-  [x, y, colour, smithPort, symbol].forEach(function (select) {
+  [x, y, colour, symbol].forEach(function (select) {
     if (select) { select.addEventListener("change", function () { renderPlot(filterState()); }); }
+  });
+  [smithPort, tdrPort].forEach(function (select) {
+    if (select) {
+      select.addEventListener("change", function () {
+        syncUrl(currentPlotKind());
+        renderPlot(filterState());
+      });
+    }
   });
   var swap = document.getElementById("swap-axes");
   if (swap && x && y) {
@@ -749,7 +844,6 @@
   // The figure posts the combination and the run it was clicked on (see
   // plotting._CLICK_BRIDGE); the link opens that combination's window on
   // its own run's page, in a new tab so this comparison stays put.
-  var pick = document.getElementById("point-pick");
   var pickText = document.getElementById("point-pick-text");
   var pickLink = document.getElementById("point-pick-link");
   window.addEventListener("message", function (event) {

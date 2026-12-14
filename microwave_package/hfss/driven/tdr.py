@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 import logging
+import math
 import os
 import re
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -17,6 +18,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 from ...workflow import plotting
 from . import results
@@ -64,6 +66,19 @@ def tdr_columns(df: pd.DataFrame) -> List[str]:
         c for c in df.columns
         if isinstance(c, str) and c.startswith(_TDR_COL_PREFIX) and c.endswith(_TDR_COL_SUFFIX)
     ]
+
+
+def sort_tdr_columns(cols: Sequence[str]) -> List[str]:
+    """Order ``tdrz_*_ohm`` columns naturally by port number, preserving order for others."""
+    def _key(item: Tuple[int, str]):
+        idx, col = item
+        label = port_label_from_column(col)
+        match = results._PORT_NAME.match(label)
+        if match:
+            return (0, int(match.group(2)), label)
+        return (1, idx, label)
+
+    return [col for _, col in sorted(enumerate(cols), key=_key)]
 
 
 def _parse_excitation_ports(raw_excitations: Optional[Sequence[str]]) -> List[str]:
@@ -314,6 +329,183 @@ def available_ports(df: pd.DataFrame) -> List[str]:
     return [port_label_from_column(col) for col in tdr_columns(df) if df[col].notna().any()]
 
 
+_COMBO_DASHES = ("solid", "dash", "dot", "dashdot", "longdash", "longdashdot")
+
+
+def _build_multi_run_figure(
+    filtered: pd.DataFrame,
+    cols: List[str],
+    *,
+    run_col: str,
+    reference_ohm: float,
+    dark: bool,
+    run_colours: Optional[Dict[str, str]],
+) -> Optional[go.Figure]:
+    """Build a multi-run TDR figure: one panel for a single port, or subplots per port."""
+    palette = plotting.RUN_COLOURS["dark" if dark else "light"]
+    template = "plotly_dark" if dark else "plotly_white"
+    ref_colour = "#9ca3af" if dark else "#6b7280"
+
+    has_run_id = plotting.RUN_ID_COLUMN in filtered.columns and run_col != plotting.RUN_ID_COLUMN
+    if has_run_id:
+        run_groups = [
+            (str(rid), str(rlabel), grp)
+            for (rid, rlabel), grp in filtered.groupby([plotting.RUN_ID_COLUMN, run_col], sort=False)
+        ]
+    else:
+        run_groups = [
+            (str(rlabel), str(rlabel), grp)
+            for rlabel, grp in filtered.groupby(run_col, sort=False)
+        ]
+
+    series_list = []
+    for run_index, (run_id, run_label, run_grp) in enumerate(run_groups):
+        default_colour = palette[run_index % len(palette)]
+        colour = default_colour
+        if run_colours:
+            colour = run_colours.get(run_label) or run_colours.get(run_id) or default_colour
+
+        if "combo_id" in run_grp.columns:
+            combo_groups = [(str(cid), cgrp) for cid, cgrp in run_grp.groupby("combo_id", sort=False)]
+        else:
+            combo_groups = [("", run_grp)]
+        multi_combo = len(combo_groups) > 1
+
+        for combo_idx, (cid, cgrp) in enumerate(combo_groups):
+            name = f"{run_label} · {cid}" if (multi_combo and cid) else run_label
+            dash = _COMBO_DASHES[combo_idx % len(_COMBO_DASHES)]
+            cgrp_sorted = cgrp.sort_values("time_ns", kind="stable")
+            time_ns = pd.to_numeric(cgrp_sorted["time_ns"], errors="coerce").to_numpy(float)
+            time_ps = time_ns * 1e3
+            series_list.append((name, colour, dash, cgrp_sorted, time_ns, time_ps))
+
+    if len(cols) == 1:
+        col = cols[0]
+        port_label = port_label_from_column(col)
+        figure = go.Figure()
+        trace_count = 0
+        for name, colour, dash, cgrp_sorted, time_ns, time_ps in series_list:
+            z_vals = pd.to_numeric(cgrp_sorted[col], errors="coerce").to_numpy(float)
+            mask = np.isfinite(time_ns) & np.isfinite(z_vals)
+            if not mask.any():
+                continue
+            trace_count += 1
+            custom = np.column_stack([time_ps[mask]])
+            figure.add_trace(
+                go.Scatter(
+                    x=time_ns[mask],
+                    y=z_vals[mask],
+                    mode="lines",
+                    name=name,
+                    legendgroup=name,
+                    showlegend=True,
+                    line=dict(color=colour, width=2.0, dash=dash),
+                    customdata=custom,
+                    hovertemplate=(
+                        "t = %{x:.4f} ns (%{customdata[0]:.1f} ps)<br>"
+                        "Z = %{y:.2f} &Omega;"
+                        "<extra>" + html.escape(name) + " (" + html.escape(port_label) + ")</extra>"
+                    ),
+                )
+            )
+        if trace_count == 0:
+            return None
+        figure.add_hline(
+            y=float(reference_ohm),
+            line_dash="dash",
+            line_width=1.2,
+            line_color=ref_colour,
+            annotation_text=f"{reference_ohm:g} \u03a9",
+            annotation_position="top right",
+        )
+        figure.update_layout(
+            template=template,
+            xaxis_title="Time (ns)",
+            yaxis_title="TDR Impedance (\u03a9)",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            margin=dict(l=60, r=30, t=35, b=55),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, title_text=""),
+            showlegend=True,
+        )
+        return figure
+
+    if len(cols) <= 4:
+        nrows, ncols = 1, len(cols)
+    else:
+        ncols = min(4, math.ceil(len(cols) / 2))
+        nrows = math.ceil(len(cols) / ncols)
+
+    figure = make_subplots(
+        rows=nrows,
+        cols=ncols,
+        subplot_titles=[port_label_from_column(c) for c in cols],
+        shared_yaxes=True,
+        horizontal_spacing=0.06,
+        vertical_spacing=0.14 if nrows > 1 else 0.08,
+    )
+    seen_names: set = set()
+    trace_count = 0
+    for idx, col in enumerate(cols):
+        r = idx // ncols + 1
+        c = idx % ncols + 1
+        port_label = port_label_from_column(col)
+        for name, colour, dash, cgrp_sorted, time_ns, time_ps in series_list:
+            z_vals = pd.to_numeric(cgrp_sorted[col], errors="coerce").to_numpy(float)
+            mask = np.isfinite(time_ns) & np.isfinite(z_vals)
+            if not mask.any():
+                continue
+            first = name not in seen_names
+            seen_names.add(name)
+            trace_count += 1
+            custom = np.column_stack([time_ps[mask]])
+            figure.add_trace(
+                go.Scatter(
+                    x=time_ns[mask],
+                    y=z_vals[mask],
+                    mode="lines",
+                    name=name,
+                    legendgroup=name,
+                    showlegend=first,
+                    line=dict(color=colour, width=2.0, dash=dash),
+                    customdata=custom,
+                    hovertemplate=(
+                        "t = %{x:.4f} ns (%{customdata[0]:.1f} ps)<br>"
+                        "Z = %{y:.2f} &Omega;"
+                        "<extra>" + html.escape(name) + " (" + html.escape(port_label) + ")</extra>"
+                    ),
+                ),
+                row=r,
+                col=c,
+            )
+        figure.add_hline(
+            y=float(reference_ohm),
+            line_dash="dash",
+            line_width=1.2,
+            line_color=ref_colour,
+            annotation_text=f"{reference_ohm:g} \u03a9",
+            annotation_position="top right",
+            row=r,
+            col=c,
+        )
+        figure.update_xaxes(title_text="Time (ns)", row=r, col=c)
+        if c == 1:
+            figure.update_yaxes(title_text="TDR Impedance (\u03a9)", row=r, col=c)
+
+    if trace_count == 0:
+        return None
+
+    figure.update_layout(
+        template=template,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=60, r=30, t=65, b=55),
+        legend=dict(orientation="h", yanchor="bottom", y=1.08, xanchor="left", x=0, title_text=""),
+        showlegend=True,
+    )
+    return figure
+
+
 def tdr_html(
     df: pd.DataFrame,
     *,
@@ -322,9 +514,15 @@ def tdr_html(
     reference_ohm: float = DEFAULT_REFERENCE_OHM,
     dark: bool = False,
     plotlyjs_src: Optional[str] = None,
+    run_colours: Optional[Dict[str, str]] = None,
     note: Optional[str] = None,
 ) -> str:
-    """Render TDR impedance vs. time (ns) as Plotly HTML (light or dark theme)."""
+    """Render TDR impedance vs. time (ns) as Plotly HTML (light or dark theme).
+
+    Supports both single-run TDR tables and combined multi-run comparison tables
+    carrying ``plotting.RUN_COLUMN`` (with consistent per-run colours via
+    ``run_colours`` and side-by-side per-port subplots when ``port="all"``).
+    """
     scheme = "dark" if dark else "light"
     if df is None or df.empty or "time_ns" not in df.columns:
         return _empty_html("No TDR data available for this run.", scheme)
@@ -341,75 +539,100 @@ def tdr_html(
     if filtered.empty or not cols:
         return _empty_html("No TDR data matches the selected combination/port filter.", scheme)
 
-    palette = plotting.RUN_COLOURS["dark" if dark else "light"]
-    template = "plotly_dark" if dark else "plotly_white"
-    figure = go.Figure()
-
-    if "combo_id" in filtered.columns:
-        groups = [(str(cid), grp) for cid, grp in filtered.groupby("combo_id", sort=False)]
+    run_col = (
+        plotting.RUN_COLUMN if plotting.RUN_COLUMN in filtered.columns
+        else (plotting.RUN_ID_COLUMN if plotting.RUN_ID_COLUMN in filtered.columns else None)
+    )
+    if run_col is not None:
+        figure = _build_multi_run_figure(
+            filtered,
+            cols,
+            run_col=run_col,
+            reference_ohm=reference_ohm,
+            dark=dark,
+            run_colours=run_colours,
+        )
+        if figure is None:
+            return _empty_html("No finite TDR samples to plot.", scheme)
     else:
-        groups = [("", filtered)]
+        palette = plotting.RUN_COLOURS["dark" if dark else "light"]
+        template = "plotly_dark" if dark else "plotly_white"
+        figure = go.Figure()
 
-    trace_index = 0
-    for cid, grp in groups:
-        grp = grp.sort_values("time_ns", kind="stable")
-        time_ns = pd.to_numeric(grp["time_ns"], errors="coerce").to_numpy(float)
-        time_ps = time_ns * 1e3
-        for col in cols:
-            port_label = port_label_from_column(col)
-            z_vals = pd.to_numeric(grp[col], errors="coerce").to_numpy(float)
-            mask = np.isfinite(time_ns) & np.isfinite(z_vals)
-            if not mask.any():
-                continue
-            name = f"{cid} · {port_label}" if cid else port_label
-            colour = palette[trace_index % len(palette)]
-            trace_index += 1
-            custom = np.column_stack([time_ps[mask]])
-            figure.add_trace(
-                go.Scatter(
-                    x=time_ns[mask],
-                    y=z_vals[mask],
-                    mode="lines",
-                    name=name,
-                    line=dict(color=colour, width=2.0),
-                    customdata=custom,
-                    hovertemplate=(
-                        "t = %{x:.4f} ns (%{customdata[0]:.1f} ps)<br>"
-                        "Z = %{y:.2f} &Omega;"
-                        "<extra>" + html.escape(name) + "</extra>"
-                    ),
+        if "combo_id" in filtered.columns:
+            groups = [(str(cid), grp) for cid, grp in filtered.groupby("combo_id", sort=False)]
+        else:
+            groups = [("", filtered)]
+
+        trace_index = 0
+        for cid, grp in groups:
+            grp = grp.sort_values("time_ns", kind="stable")
+            time_ns = pd.to_numeric(grp["time_ns"], errors="coerce").to_numpy(float)
+            time_ps = time_ns * 1e3
+            for col in cols:
+                port_label = port_label_from_column(col)
+                z_vals = pd.to_numeric(grp[col], errors="coerce").to_numpy(float)
+                mask = np.isfinite(time_ns) & np.isfinite(z_vals)
+                if not mask.any():
+                    continue
+                name = f"{cid} · {port_label}" if cid else port_label
+                colour = palette[trace_index % len(palette)]
+                trace_index += 1
+                custom = np.column_stack([time_ps[mask]])
+                figure.add_trace(
+                    go.Scatter(
+                        x=time_ns[mask],
+                        y=z_vals[mask],
+                        mode="lines",
+                        name=name,
+                        line=dict(color=colour, width=2.0),
+                        customdata=custom,
+                        hovertemplate=(
+                            "t = %{x:.4f} ns (%{customdata[0]:.1f} ps)<br>"
+                            "Z = %{y:.2f} &Omega;"
+                            "<extra>" + html.escape(name) + "</extra>"
+                        ),
+                    )
                 )
-            )
 
-    if trace_index == 0:
-        return _empty_html("No finite TDR samples to plot.", scheme)
+        if trace_index == 0:
+            return _empty_html("No finite TDR samples to plot.", scheme)
 
-    ref_colour = "#9ca3af" if dark else "#6b7280"
-    figure.add_hline(
-        y=float(reference_ohm),
-        line_dash="dash",
-        line_width=1.2,
-        line_color=ref_colour,
-        annotation_text=f"{reference_ohm:g} \u03a9",
-        annotation_position="top right",
-    )
+        ref_colour = "#9ca3af" if dark else "#6b7280"
+        figure.add_hline(
+            y=float(reference_ohm),
+            line_dash="dash",
+            line_width=1.2,
+            line_color=ref_colour,
+            annotation_text=f"{reference_ohm:g} \u03a9",
+            annotation_position="top right",
+        )
 
-    figure.update_layout(
-        template=template,
-        xaxis_title="Time (ns)",
-        yaxis_title="TDR Impedance (\u03a9)",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        margin=dict(l=60, r=30, t=35, b=55),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, title_text=""),
-        showlegend=True,
-    )
+        figure.update_layout(
+            template=template,
+            xaxis_title="Time (ns)",
+            yaxis_title="TDR Impedance (\u03a9)",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            margin=dict(l=60, r=30, t=35, b=55),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, title_text=""),
+            showlegend=True,
+        )
 
+    note_html = f"<p class='note'>{html.escape(note)}</p>" if note else ""
     if not plotlyjs_src:
-        return figure.to_html(include_plotlyjs=True, full_html=True)
+        if not note_html:
+            return figure.to_html(include_plotlyjs=True, full_html=True)
+        fragment = figure.to_html(include_plotlyjs=True, full_html=False)
+        return (
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            "<style>html,body{margin:0;padding:0;background:transparent;"
+            f"color-scheme:{scheme}}}"
+            ".note{font:13px system-ui,sans-serif;color:#888;margin:.5rem .8rem 0}</style>"
+            f"</head><body>{note_html}{fragment}</body></html>"
+        )
 
     fragment = figure.to_html(include_plotlyjs=False, full_html=False)
-    note_html = f"<p class='note'>{html.escape(note)}</p>" if note else ""
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
         f"<script src='{plotlyjs_src}'></script>"
