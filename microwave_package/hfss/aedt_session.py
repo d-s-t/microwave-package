@@ -689,6 +689,120 @@ def _focus_project_design(odesktop: Any, proj: Any, log: Callable[[str], None]) 
         log(f"Could not focus active design editor ({exc}).")
 
 
+_LOCK_PID_RE = re.compile(r"(?:DesktopProcessID\s*=\s*|pid\s+)(\d+)", re.IGNORECASE)
+_LOCK_IP_RE = re.compile(r"(?:IPAddress\s*=\s*'([^']+)'|ip\s+([^\s']+))", re.IGNORECASE)
+
+
+def _local_ip_addresses() -> set[str]:
+    """Return IP addresses/host tokens belonging to this machine (best-effort)."""
+    ips: set[str] = {"127.0.0.1", "::1", "localhost"}
+    try:
+        import socket
+
+        ips.add(socket.gethostname().lower())
+        _, _, host_ips = socket.gethostbyname_ex(socket.gethostname())
+        ips.update(ip.lower() for ip in host_ips if ip)
+    except Exception:
+        pass
+    try:
+        import psutil
+
+        for addrs in psutil.net_if_addrs().values():
+            for addr in addrs:
+                if addr.address:
+                    ips.add(addr.address.split("%", 1)[0].lower())
+    except Exception:
+        pass
+    return ips
+
+
+def _is_live_aedt_pid(pid: int, known_pids: Sequence[int]) -> bool:
+    """True when `pid` is currently a running AEDT desktop process on this machine."""
+    if pid in known_pids:
+        return True
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        if not proc.is_running():
+            return False
+        name = (proc.name() or "").strip().lower()
+        return name in AEDT_ALL_EXECUTABLES
+    except Exception:
+        return False
+
+
+def _prepare_project_for_open(
+    project_file: str,
+    known_aedt_pids: Sequence[int],
+    log: Callable[[str], None],
+) -> None:
+    """Remove a stale `.aedt.lock` before `OpenProject`, refusing if held by a live AEDT."""
+    lock_path = f"{os.path.abspath(project_file)}.lock"
+    if not os.path.exists(lock_path):
+        return
+
+    try:
+        with open(lock_path, "r", encoding="utf-8", errors="replace") as handle:
+            content = handle.read(8192)
+    except OSError as exc:
+        raise RuntimeError(
+            f"{os.path.basename(project_file)} has an unreadable lock file ({exc})."
+        ) from exc
+
+    pid_match = _LOCK_PID_RE.search(content)
+    ip_match = _LOCK_IP_RE.search(content)
+    lock_pid = int(pid_match.group(1)) if pid_match else None
+    lock_ip = (ip_match.group(1) or ip_match.group(2)) if ip_match else None
+
+    if lock_ip and lock_ip.strip().lower() not in _local_ip_addresses():
+        holder = f"{lock_ip}" + (f" (PID {lock_pid})" if lock_pid is not None else "")
+        raise RuntimeError(
+            f"{os.path.basename(project_file)} is locked by another machine ({holder}). "
+            "Close it there before opening."
+        )
+
+    if lock_pid is not None and _is_live_aedt_pid(lock_pid, known_aedt_pids):
+        raise RuntimeError(
+            f"{os.path.basename(project_file)} is locked by running AEDT PID {lock_pid}."
+        )
+
+    if lock_pid is None:
+        log(
+            f"Lock file {os.path.basename(lock_path)} has no identifiable PID; "
+            "leaving it in place for AEDT to validate."
+        )
+        return
+
+    try:
+        os.remove(lock_path)
+        log(
+            f"Removed stale project lock {os.path.basename(lock_path)} "
+            f"(left by exited PID {lock_pid})."
+        )
+    except OSError as exc:
+        raise RuntimeError(
+            f"Could not remove stale project lock {os.path.basename(lock_path)} ({exc})."
+        ) from exc
+
+
+def _activate_and_focus_project(
+    odesktop: Any,
+    proj: Any,
+    project_file: str,
+    mode: str,
+    log: Callable[[str], None],
+) -> Dict[str, Any]:
+    _focus_project_design(odesktop, proj, log)
+    restore = getattr(odesktop, "RestoreWindow", None)
+    if callable(restore):
+        try:
+            restore()
+        except Exception as exc:
+            log(f"RestoreWindow raised ({exc}).")
+    return {"ok": True, "path": project_file, "mode": mode}
+
+
 def _open_or_activate_in_gui_aedt(
     project_file: str,
     gui_processes: Sequence[AedtProcess],
@@ -699,6 +813,36 @@ def _open_or_activate_in_gui_aedt(
     """Open or activate `project_file` inside an already-running GUI AEDT window."""
     abs_project = os.path.abspath(project_file)
     candidates = _rank_gui_processes(gui_processes, resolved_version, student_version)
+    known_pids = tuple(p.pid for p in gui_processes)
+
+    # When more than one GUI AEDT is open, first check whether any of them
+    # already holds `project_file` open before trying OpenProject elsewhere.
+    if len(candidates) > 1:
+        for proc in candidates:
+            desktop = None
+            try:
+                desktop = _attach_gui_desktop(proc, resolved_version, log)
+                odesktop = desktop.odesktop
+                if odesktop is None:
+                    continue
+                open_name = _find_open_project_name(odesktop, abs_project)
+                if open_name:
+                    log(
+                        f"Project {open_name} is already open in GUI AEDT (PID {proc.pid}); "
+                        "activating it."
+                    )
+                    proj = odesktop.SetActiveProject(open_name)
+                    return _activate_and_focus_project(
+                        odesktop, proj, project_file, "gui_activated", log
+                    )
+            except Exception as exc:
+                log(f"Could not inspect open projects in GUI AEDT PID {proc.pid}: {exc}")
+            finally:
+                if desktop is not None:
+                    try:
+                        desktop.release_desktop(close_projects=False, close_on_exit=False)
+                    except Exception as exc:
+                        log(f"Warning: releasing PyAEDT Desktop handle for PID {proc.pid} raised ({exc}).")
 
     last_exc: Optional[Exception] = None
     for proc in candidates:
@@ -709,34 +853,29 @@ def _open_or_activate_in_gui_aedt(
             if odesktop is None:
                 raise RuntimeError(f"PyAEDT returned no odesktop handle for GUI AEDT PID {proc.pid}.")
 
-            open_name = _find_open_project_name(odesktop, abs_project)
-            if open_name:
-                log(
-                    f"Project {open_name} is already open in GUI AEDT (PID {proc.pid}); "
-                    "activating it."
-                )
-                proj = odesktop.SetActiveProject(open_name)
-                mode = "gui_activated"
-            else:
-                log(
-                    f"Opening {os.path.basename(abs_project)} in already-open GUI AEDT "
-                    f"(PID {proc.pid})."
-                )
-                proj = odesktop.OpenProject(abs_project)
-                if proj is False:
-                    raise RuntimeError(f"AEDT refused to open {abs_project}.")
-                mode = "gui_reused"
+            if len(candidates) == 1:
+                open_name = _find_open_project_name(odesktop, abs_project)
+                if open_name:
+                    log(
+                        f"Project {open_name} is already open in GUI AEDT (PID {proc.pid}); "
+                        "activating it."
+                    )
+                    proj = odesktop.SetActiveProject(open_name)
+                    return _activate_and_focus_project(
+                        odesktop, proj, project_file, "gui_activated", log
+                    )
 
-            _focus_project_design(odesktop, proj, log)
-
-            restore = getattr(odesktop, "RestoreWindow", None)
-            if callable(restore):
-                try:
-                    restore()
-                except Exception as exc:
-                    log(f"RestoreWindow on GUI AEDT PID {proc.pid} raised ({exc}).")
-
-            return {"ok": True, "path": project_file, "mode": mode}
+            _prepare_project_for_open(abs_project, known_pids, log)
+            log(
+                f"Opening {os.path.basename(abs_project)} in already-open GUI AEDT "
+                f"(PID {proc.pid})."
+            )
+            proj = odesktop.OpenProject(abs_project)
+            if proj is False:
+                raise RuntimeError(f"AEDT refused to open {abs_project}.")
+            return _activate_and_focus_project(
+                odesktop, proj, project_file, "gui_reused", log
+            )
         except Exception as exc:
             last_exc = exc
             log(f"Could not open {os.path.basename(abs_project)} in GUI AEDT PID {proc.pid}: {exc}")
