@@ -371,10 +371,22 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         )
         self.assertEqual(webapp._combo_project_file(minimal_run, self.combo_id), custom)
 
-    def test_open_aedt_state_1_no_aedt_running_launches_gui(self):
+    def test_open_aedt_state_1_no_aedt_running_launches_detached_gui_and_clears_stale_lock(self):
         project = self._create_project_file()
+        lock_file = f"{project}.lock"
+        with open(lock_file, "w", encoding="utf-8") as handle:
+            handle.write("$begin 'ConnectionParameters'\n\tDesktopProcessID=999999\n\tIPAddress='127.0.0.1'\n$end 'ConnectionParameters'\n")
+        fake_exe = r"C:\Program Files\ANSYS Inc\v252\AnsysEM\ansysedtsv.exe"
+        fake_proc = mock.MagicMock(pid=7711)
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+
         with mock.patch.object(aedt_session, "aedt_session_state", return_value=AedtSessionState()), \
                 mock.patch.object(aedt_session, "shutdown_headless_aedt") as shutdown_mock, \
+                mock.patch.object(aedt_session, "_is_live_aedt_pid", return_value=False), \
+                mock.patch.object(aedt_session, "_find_aedt_executable", return_value=fake_exe), \
+                mock.patch("subprocess.Popen", return_value=fake_proc) as popen_mock, \
                 mock.patch("os.startfile", create=True) as startfile_mock:
             resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
 
@@ -383,7 +395,38 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["path"], project)
         self.assertEqual(data["mode"], "launched_gui")
+        self.assertFalse(os.path.exists(lock_file))
         shutdown_mock.assert_not_called()
+        startfile_mock.assert_not_called()
+        popen_mock.assert_called_once()
+        self.assertEqual(popen_mock.call_args.args[0], [fake_exe, os.path.abspath(project)])
+        self.assertEqual(
+            popen_mock.call_args.kwargs["creationflags"],
+            breakaway | new_group | detached,
+        )
+        self.assertTrue(popen_mock.call_args.kwargs["close_fds"])
+
+    def test_launch_gui_aedt_falls_back_when_breakaway_disallowed_or_exe_missing(self):
+        project = self._create_project_file()
+        fake_exe = r"C:\Program Files\ANSYS Inc\v252\AnsysEM\ansysedtsv.exe"
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        fake_proc = mock.MagicMock(pid=7722)
+
+        with mock.patch.object(aedt_session, "_find_aedt_executable", return_value=fake_exe), \
+                mock.patch("subprocess.Popen", side_effect=[PermissionError("job limit"), fake_proc]) as popen_mock, \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            pid = aedt_session._launch_gui_aedt(project, "2025.2", True, lambda _m: None)
+
+        self.assertEqual(pid, 7722)
+        self.assertEqual(popen_mock.call_count, 2)
+        self.assertEqual(popen_mock.call_args_list[1].kwargs["creationflags"], new_group | detached)
+        startfile_mock.assert_not_called()
+
+        with mock.patch.object(aedt_session, "_find_aedt_executable", return_value=None), \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            pid2 = aedt_session._launch_gui_aedt(project, "2025.2", True, lambda _m: None)
+        self.assertIsNone(pid2)
         startfile_mock.assert_called_once_with(project)
 
     def test_open_aedt_state_2_gui_aedt_running_opens_new_project_via_pyaedt(self):
@@ -405,6 +448,7 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
 
         with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
                 mock.patch.object(aedt_session, "shutdown_headless_aedt") as shutdown_mock, \
+                mock.patch.object(aedt_session, "_bring_pid_window_to_front", return_value=True) as front_mock, \
                 mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
                 mock.patch("ansys.aedt.core.Desktop", return_value=fake_desktop) as desktop_cls, \
                 mock.patch("os.startfile", create=True) as startfile_mock:
@@ -432,6 +476,7 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         fake_proj.SetActiveDesign.assert_called_once_with("HFSSDesign1")
         fake_design.SetActiveEditor.assert_called_once_with("3D Modeler")
         fake_odesktop.RestoreWindow.assert_called_once()
+        front_mock.assert_called_once_with(GUI_PROC.pid)
         fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
 
     def test_open_aedt_state_2b_gui_aedt_project_already_open_activates_without_reopen(self):
@@ -457,6 +502,7 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         fake_desktop.odesktop = fake_odesktop
 
         with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
+                mock.patch.object(aedt_session, "_bring_pid_window_to_front", return_value=True) as front_mock, \
                 mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
                 mock.patch("ansys.aedt.core.Desktop", return_value=fake_desktop), \
                 mock.patch("os.startfile", create=True) as startfile_mock:
@@ -475,6 +521,7 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         fake_open_proj.SetActiveDesign.assert_called_once_with("HFSSDesign1")
         fake_design.SetActiveEditor.assert_called_once_with("3D Modeler")
         fake_odesktop.RestoreWindow.assert_called_once()
+        front_mock.assert_called_once_with(GUI_PROC.pid)
         fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
 
     def test_open_aedt_state_2c_avoids_touching_inactive_projects_and_supports_fallbacks(self):
@@ -729,20 +776,21 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
             events.append(("shutdown", [p.pid for p in procs]))
             return True
 
-        def fake_startfile(path):
-            events.append(("startfile", path))
+        def fake_launch(path, version, sv, log):
+            events.append(("launch", path))
+            return 8801
 
         with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
                 mock.patch.object(aedt_session, "shutdown_headless_aedt", side_effect=fake_shutdown), \
-                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
-                mock.patch("os.startfile", side_effect=fake_startfile, create=True):
+                mock.patch.object(aedt_session, "_launch_gui_aedt", side_effect=fake_launch), \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"):
             resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
 
         self.assertEqual(resp.status_code, 200)
         data = resp.get_json()
         self.assertTrue(data["ok"])
         self.assertEqual(data["mode"], "restarted_gui")
-        self.assertEqual(events, [("shutdown", [HEADLESS_PROC.pid]), ("startfile", project)])
+        self.assertEqual(events, [("shutdown", [HEADLESS_PROC.pid]), ("launch", project)])
 
     def test_open_aedt_state_3b_headless_shutdown_failure_returns_500_not_200(self):
         self._create_project_file()

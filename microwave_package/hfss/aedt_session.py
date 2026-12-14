@@ -769,11 +769,203 @@ def _prepare_project_for_open(
         ) from exc
 
 
+def _bring_pid_window_to_front(pid: int) -> bool:
+    """Best-effort Windows helper to restore and foreground the main window of `pid`."""
+    if os.name != "nt" or not pid:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+    except Exception:
+        return False
+
+    SW_SHOW = 5
+    SW_RESTORE = 9
+    GW_OWNER = 4
+
+    try:
+        candidates: List[Tuple[bool, Any]] = []
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _callback(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            win_pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+            if int(win_pid.value) != int(pid):
+                return True
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            is_unowned = user32.GetWindow(hwnd, GW_OWNER) == 0
+            candidates.append((is_unowned, hwnd))
+            return True
+
+        cb = enum_proc(_callback)
+        user32.EnumWindows(cb, 0)
+        if not candidates:
+            return False
+
+        # Prefer an unowned top-level window (main AEDT frame).
+        hwnd = next((h for unowned, h in candidates if unowned), candidates[0][1])
+
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            user32.ShowWindow(hwnd, SW_SHOW)
+
+        fg_hwnd = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.SetFocus(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return True
+    except Exception:
+        return False
+
+
+def _find_aedt_executable(
+    version: Optional[str],
+    student_version: bool,
+) -> Optional[str]:
+    """Locate the GUI AEDT executable (`ansysedtsv.exe` or `ansysedt.exe`) on disk."""
+    exe_name = "ansysedtsv.exe" if student_version else "ansysedt.exe"
+    candidate_dirs: List[str] = []
+
+    tokens = _normalize_version_tokens(version)
+    clean_ver, short_ver = tokens if tokens else (None, None)
+
+    try:
+        from ansys.aedt.core.internal.aedt_versions import aedt_versions
+
+        installed = dict(getattr(aedt_versions, "installed_versions", {}) or {})
+    except Exception:
+        installed = {}
+
+    if installed:
+        preferred_keys: List[str] = []
+        if clean_ver:
+            if student_version:
+                preferred_keys.extend([f"{clean_ver}SV", clean_ver])
+            else:
+                preferred_keys.extend([clean_ver, f"{clean_ver}CL", f"{clean_ver}SV"])
+        for key in preferred_keys:
+            path = installed.get(key)
+            if path and path not in candidate_dirs:
+                candidate_dirs.append(path)
+        for key in sorted(installed.keys(), reverse=True):
+            is_sv = key.upper().endswith("SV")
+            if is_sv == student_version:
+                path = installed[key]
+                if path and path not in candidate_dirs:
+                    candidate_dirs.append(path)
+        for key in sorted(installed.keys(), reverse=True):
+            path = installed[key]
+            if path and path not in candidate_dirs:
+                candidate_dirs.append(path)
+
+    env_keys = sorted(
+        (k for k in os.environ if k.upper().startswith("ANSYSEM_ROOT")),
+        reverse=True,
+    )
+    if short_ver:
+        exact_env = f"ANSYSEM_ROOT{short_ver}"
+        if exact_env in os.environ:
+            env_keys = [exact_env] + [k for k in env_keys if k != exact_env]
+    for env_key in env_keys:
+        root_dir = os.environ.get(env_key)
+        if root_dir and root_dir not in candidate_dirs:
+            candidate_dirs.append(root_dir)
+
+    for folder in candidate_dirs:
+        exe_path = os.path.join(folder, exe_name)
+        if os.path.isfile(exe_path):
+            return exe_path
+
+    if os.name == "nt":
+        try:
+            import shlex
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, ".aedt") as ext_key:
+                prog_id, _ = winreg.QueryValueEx(ext_key, None)
+            if prog_id:
+                with winreg.OpenKey(
+                    winreg.HKEY_CLASSES_ROOT, f"{prog_id}\\shell\\open\\command"
+                ) as cmd_key:
+                    cmd_str, _ = winreg.QueryValueEx(cmd_key, None)
+                if cmd_str:
+                    parts = shlex.split(cmd_str, posix=False)
+                    if parts:
+                        assoc_exe = parts[0].strip('"').strip("'")
+                        if os.path.isfile(assoc_exe):
+                            return assoc_exe
+        except Exception:
+            pass
+
+    return None
+
+
+def _launch_gui_aedt(
+    project_file: str,
+    version: Optional[str],
+    student_version: bool,
+    log: Callable[[str], None],
+) -> Optional[int]:
+    """Launch a fresh visible GUI AEDT detached from the web app's Job Object."""
+    import subprocess
+
+    abs_project = os.path.abspath(project_file)
+    exe = _find_aedt_executable(version, student_version)
+    if exe:
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        base_flags = new_group | detached
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        try:
+            proc = subprocess.Popen(
+                [exe, abs_project],
+                creationflags=breakaway | base_flags,
+                **popen_kwargs,
+            )
+        except OSError as exc:
+            log(f"AEDT launch with CREATE_BREAKAWAY_FROM_JOB failed ({exc}); retrying detached.")
+            proc = subprocess.Popen(
+                [exe, abs_project],
+                creationflags=base_flags,
+                **popen_kwargs,
+            )
+        return getattr(proc, "pid", None)
+
+    opener = getattr(os, "startfile", None)
+    if opener is None:
+        raise UnsupportedPlatformError("opening a project is only supported on Windows")
+    opener(project_file)
+    return None
+
+
 def _activate_and_focus_project(
     odesktop: Any,
     proj: Any,
     project_file: str,
     mode: str,
+    pid: int,
     log: Callable[[str], None],
 ) -> Dict[str, Any]:
     _focus_project_design(odesktop, proj, log)
@@ -783,6 +975,7 @@ def _activate_and_focus_project(
             restore()
         except Exception as exc:
             log(f"RestoreWindow raised ({exc}).")
+    _bring_pid_window_to_front(pid)
     return {"ok": True, "path": project_file, "mode": mode}
 
 
@@ -816,7 +1009,7 @@ def _open_or_activate_in_gui_aedt(
                     )
                     proj = odesktop.SetActiveProject(open_name)
                     return _activate_and_focus_project(
-                        odesktop, proj, project_file, "gui_activated", log
+                        odesktop, proj, project_file, "gui_activated", proc.pid, log
                     )
             except Exception as exc:
                 log(f"Could not inspect open projects in GUI AEDT PID {proc.pid}: {exc}")
@@ -845,7 +1038,7 @@ def _open_or_activate_in_gui_aedt(
                     )
                     proj = odesktop.SetActiveProject(open_name)
                     return _activate_and_focus_project(
-                        odesktop, proj, project_file, "gui_activated", log
+                        odesktop, proj, project_file, "gui_activated", proc.pid, log
                     )
 
             _prepare_project_for_open(abs_project, known_pids, log)
@@ -857,7 +1050,7 @@ def _open_or_activate_in_gui_aedt(
             if proj is False:
                 raise RuntimeError(f"AEDT refused to open {abs_project}.")
             return _activate_and_focus_project(
-                odesktop, proj, project_file, "gui_reused", log
+                odesktop, proj, project_file, "gui_reused", proc.pid, log
             )
         except Exception as exc:
             last_exc = exc
@@ -885,13 +1078,15 @@ def open_project_in_gui_aedt(
     Acquires the machine-wide AEDT lock non-blockingly so we never collide
     with an active model build, validation, post-processing, or TDR job:
       - Busy (lock held): raises `model_builder.AedtBusyError`.
-      - No AEDT running: launches GUI AEDT via `os.startfile(project_file)`.
-      - GUI AEDT already running: attaches via PyAEDT `Desktop` (never calling
-        `os.startfile`) and activates the project if already open or opens it
-        inside the existing GUI window, then detaches leaving it open.
+      - No AEDT running: clears any stale `.aedt.lock` and launches GUI AEDT
+        detached from the web app's Job Object (falling back to `os.startfile`).
+      - GUI AEDT already running: attaches via PyAEDT `Desktop` (never spawning a
+        second process), clears any stale `.aedt.lock`, opens or activates the
+        project and its design editor, brings the window to the foreground, and
+        detaches leaving the GUI window open.
       - Idle headless (-ng) AEDT running: cleanly shuts down the idle
-        headless process(es), waits for exit, and then launches/opens via
-        `os.startfile(project_file)` (or attaches if a GUI AEDT is also open).
+        headless process(es), waits for exit, and then launches a detached
+        GUI AEDT (or attaches if a GUI AEDT is also open).
     """
     from . import model_builder
 
@@ -928,7 +1123,8 @@ def open_project_in_gui_aedt(
                 log=log,
             )
 
+        _prepare_project_for_open(project_file, (), log)
         mode = "restarted_gui" if state.has_headless else "launched_gui"
         log(f"Launching GUI AEDT for {os.path.basename(project_file)}.")
-        opener(project_file)
+        _launch_gui_aedt(project_file, resolved_version, student_version, log)
         return {"ok": True, "path": project_file, "mode": mode}
