@@ -22,6 +22,7 @@ the origin as in Altium):
 """
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Tuple
 
 from . import cavity, pcb_outline, screws
@@ -62,15 +63,31 @@ class _Apertures:
 
 
 def _region(points: List[Tuple[float, float]]) -> List[str]:
-    if len(points) < 3:
+    cleaned: List[Tuple[float, float]] = []
+    for pt in points:
+        if not cleaned or math.hypot(pt[0] - cleaned[-1][0], pt[1] - cleaned[-1][1]) > 1e-5:
+            cleaned.append(pt)
+    while len(cleaned) > 3 and math.hypot(cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]) <= 1e-5:
+        cleaned.pop()
+    if len(cleaned) < 3:
         return []
     out = ["G36*"]
-    x, y = points[0]
+    x, y = cleaned[0]
     out.append(f"X{_c(x)}Y{_c(y)}D02*")
-    for x, y in points[1:] + [points[0]]:
+    for x, y in cleaned[1:] + [cleaned[0]]:
         out.append(f"X{_c(x)}Y{_c(y)}D01*")
     out.append("G37*")
     return out
+
+
+def _rotated_pad_corners(x: float, y: float, xs: float, ys: float, rot: float) -> List[Tuple[float, float]]:
+    ang = math.radians(rot)
+    c, s = math.cos(ang), math.sin(ang)
+    hx, hy = xs / 2.0, ys / 2.0
+    return [
+        (x + u * c - v * s, y + u * s + v * c)
+        for u, v in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))
+    ]
 
 
 def copper_layer(copper: Dict[str, list], side: str, name: str) -> str:
@@ -89,10 +106,14 @@ def copper_layer(copper: Dict[str, list], side: str, name: str) -> str:
         if layer != side:
             continue
         if abs(y2 - y1) < 1e-9:
-            # the feedline: a plain rectangle, as the model has it. A round-aperture
-            # stroke would add half a trace width of metal past each end.
+            # Horizontal feedline/stub: plain flat-ended rectangle, no round cap protrusion.
             lo, hi, half = min(x1, x2), max(x1, x2), width / 2.0
             body += _region([(lo, y1 - half), (hi, y1 - half), (hi, y1 + half), (lo, y1 + half)])
+            continue
+        if abs(x2 - x1) < 1e-9:
+            # Vertical feedline/stub (+/-y ports): plain flat-ended rectangle, no cap into die opening.
+            lo, hi, half = min(y1, y2), max(y1, y2), width / 2.0
+            body += _region([(x1 - half, lo), (x1 + half, lo), (x1 + half, hi), (x1 - half, hi)])
             continue
         body.append(f"D{ap.get('C', width)}*")
         body.append(f"X{_c(x1)}Y{_c(y1)}D02*")
@@ -101,10 +122,15 @@ def copper_layer(copper: Dict[str, list], side: str, name: str) -> str:
     for layer, x, y, xs, ys, rot in copper.get("pad", []):
         if layer != side:
             continue
-        if int(round(rot)) % 180 == 90:
-            xs, ys = ys, xs
-        body.append(f"D{ap.get('R', xs, ys)}*")
-        body.append(f"X{_c(x)}Y{_c(y)}D03*")
+        rot_mod = rot % 180.0
+        if min(rot_mod, 180.0 - rot_mod) < 1e-6:
+            body.append(f"D{ap.get('R', xs, ys)}*")
+            body.append(f"X{_c(x)}Y{_c(y)}D03*")
+        elif abs(rot_mod - 90.0) < 1e-6:
+            body.append(f"D{ap.get('R', ys, xs)}*")
+            body.append(f"X{_c(x)}Y{_c(y)}D03*")
+        else:
+            body += _region(_rotated_pad_corners(x, y, xs, ys, rot))
 
     for x, y, diameter, _hole in copper.get("via", []):
         body.append(f"D{ap.get('C', diameter)}*")

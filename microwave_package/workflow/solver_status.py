@@ -46,12 +46,14 @@ VERDICTS = ("unknown", "ok", "warning", "failed")
 _RANK = {verdict: rank for rank, verdict in enumerate(VERDICTS)}
 
 # Bump when a rule below changes: a result saved under the old rules is read again.
-RULES = 2
+RULES = 3
 
-# |S11|^2 + |S21|^2 (and |S12|^2 + |S22|^2) above this is more power out than in.
+# Sum of outgoing power ratios |S(k, j)|^2 for any driving port j above this
+# is more power out than in.
 POWER_LIMIT = 1.02
 DB_COLUMNS = ("s11_db", "s21_db", "s12_db", "s22_db")
 PORT_PAIRS = (("s11_db", "s21_db"), ("s12_db", "s22_db"))
+_S_DB_COLUMN = re.compile(r"^s([1-9])([1-9])_db$")
 RESULTS_NAME = "results.csv"
 CACHE_NAME = "solver_status.json"
 PROFILE_GLOB = os.path.join("*.aedtresults", "*.results", "*.profile")
@@ -233,6 +235,44 @@ def _power(db: float) -> float:
         return math.inf
 
 
+def _power_groups(fields: Iterable[str]) -> Tuple[List[str], List[Tuple[str, ...]]]:
+    """Discover all `s{i}{j}_db` columns and per-driving-port passivity groups.
+
+    For 2-port runs with `(s11_db, s21_db, s12_db, s22_db)` this yields the
+    exact legacy groups `(s11_db, s21_db)` and `(s12_db, s22_db)`. For N-port
+    lower-triangle tables (where only `s{i}{j}_db` with `i >= j` is stored),
+    reciprocal `s{j}{k}_db` is used when `s{k}{j}_db` is absent so every
+    driving port's total outgoing power `sum_k |S(k,j)|^2` is checked.
+    A group requires at least 2 terms so a 1-port launch study still leaves
+    `more_power_out` as None.
+    """
+    field_list = list(fields)
+    col_map: Dict[Tuple[int, int], str] = {}
+    ports = set()
+    columns: List[str] = []
+    for name in field_list:
+        match = _S_DB_COLUMN.match(name)
+        if not match:
+            continue
+        i, j = int(match.group(1)), int(match.group(2))
+        col_map[(i, j)] = name
+        ports.add(i)
+        ports.add(j)
+        columns.append(name)
+
+    ordered_ports = sorted(ports)
+    groups: List[Tuple[str, ...]] = []
+    for driving in ordered_ports:
+        terms: List[str] = []
+        for receiving in ordered_ports:
+            col = col_map.get((receiving, driving)) or col_map.get((driving, receiving))
+            if col and col not in terms:
+                terms.append(col)
+        if len(terms) >= 2:
+            groups.append(tuple(terms))
+    return columns, groups
+
+
 def read_results(path: str) -> Optional[Dict[str, Optional[int]]]:
     """How many points of a results table are above 0 dB, have more power out than
     in, or are either. A count is None when the table has no column for it (a
@@ -242,17 +282,17 @@ def read_results(path: str) -> Optional[Dict[str, Optional[int]]]:
         with open(path, newline="", encoding="utf-8", errors="replace") as handle:
             reader = csv.DictReader(handle)
             fields = reader.fieldnames or []
-            columns = [name for name in DB_COLUMNS if name in fields]
-            pairs = [(a, b) for a, b in PORT_PAIRS if a in fields and b in fields]
+            columns, groups = _power_groups(fields)
             points = above = more = bad = 0
             for row in reader:
                 points += 1
                 values = {name: _number(row.get(name)) for name in columns}
                 is_above = any(v is not None and v > 0.0 for v in values.values())
                 is_more = any(
-                    values[a] is not None and values[b] is not None
-                    and _power(values[a]) + _power(values[b]) > POWER_LIMIT
-                    for a, b in pairs)
+                    all(values[col] is not None for col in group)
+                    and sum(_power(values[col]) for col in group) > POWER_LIMIT
+                    for group in groups
+                )
                 above += is_above
                 more += is_more
                 bad += is_above or is_more
@@ -261,8 +301,8 @@ def read_results(path: str) -> Optional[Dict[str, Optional[int]]]:
     return {
         "points": points,
         "above_0db": above if columns else None,
-        "more_power_out": more if pairs else None,
-        "bad": bad if (columns or pairs) else None,
+        "more_power_out": more if groups else None,
+        "bad": bad if (columns or groups) else None,
     }
 
 

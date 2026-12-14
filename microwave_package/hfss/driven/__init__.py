@@ -123,6 +123,13 @@ FIELDS: List[Dict[str, Any]] = [
         "name": "launch_port_style", "label": "Launch port style", "kind": "select",
         "default": ports.DEFAULT_LAUNCH_PORT_STYLE, "options": ports.LAUNCH_PORT_STYLES,
     },
+    {
+        "name": "chip_connections", "label": "Chip port connections", "kind": "text",
+        "default": "",
+        "help": "Non-crossing port pairs routed on the die, e.g. '1-2,3-4,5-6' (6-port) "
+                "or '1-2,6-8' (8-port). Blank = default ('1-2' for 2-port, unconnected "
+                "stubs for 6/8-port); 'none' = unconnected stubs.",
+    },
 ]
 
 RESULT_FIELDS: Dict[str, str] = {
@@ -142,13 +149,24 @@ RESULT_FIELDS: Dict[str, str] = {
 def default_axes(df, swept_columns: List[str]) -> Dict[str, Optional[str]]:
     """A driven run reads along the band.
 
-    Frequency across the bottom, S21 up the side, one curve per
+    Frequency across the bottom, S21 up the side (falling back to S11 or
+    the first available transmission or reflection S-parameter), one curve per
     combination -- because the shape of the curve IS the result, and
     comparing combinations means overlaying them.
     """
+    import re
+
+    if "s21_db" in df.columns:
+        y_col = "s21_db"
+    elif "s11_db" in df.columns:
+        y_col = "s11_db"
+    else:
+        s_db = [c for c in df.columns if re.match(r"^s([1-9])([1-9])_db$", str(c))]
+        trans = [c for c in s_db if c[1] != c[2]]
+        y_col = trans[0] if trans else (s_db[0] if s_db else "s21_db")
     return {
         "x": "freq_ghz",
-        "y": "s21_db" if "s21_db" in df.columns else "s11_db",
+        "y": y_col,
         "color": "combo_id" if "combo_id" in df.columns else None,
     }
 
@@ -156,20 +174,25 @@ def default_axes(df, swept_columns: List[str]) -> Dict[str, Optional[str]]:
 def validate(port_counts) -> Optional[str]:
     """Why this geometry cannot be driven, or None.
 
-    Geometry, not settings: two real ports are what makes an S21 exist at
-    all, and `port_count` is an equation-file value rather than an
-    analysis setting.
+    Geometry, not settings: supported port counts are `smp.SUPPORTED_PORT_COUNTS`
+    (2, 6, or 8 ports), and `port_count` is an equation-file value rather than
+    an analysis setting.
 
     Takes every port count the run would build, not one, because
     `port_count` can itself be swept -- and a sweep where only some
-    combinations have two ports is still a run that cannot finish.
+    combinations have unsupported counts is still a run that cannot finish.
     """
-    wrong = sorted({int(count) for count in port_counts if int(count) != 2})
+    from ...design import smp
+
+    supported = {float(n) for n in smp.SUPPORTED_PORT_COUNTS}
+    wrong = sorted({int(count) if float(count).is_integer() else float(count)
+                    for count in port_counts if float(count) not in supported})
     if wrong:
         return (
-            f"A driven run needs exactly 2 ports to report S21, but this run would "
-            f"build combinations with port_count = {', '.join(str(c) for c in wrong)}. "
-            f"Set port_count to 2, or use an Eigenmode run."
+            f"A driven run needs 2 ports (or 6 / 8 ports; port_count in "
+            f"{smp.SUPPORTED_PORT_COUNTS}), but this run would build combinations with "
+            f"port_count = {', '.join(str(c) for c in wrong)}. "
+            f"Set port_count to 2, 6, or 8."
         )
     return None
 
@@ -177,8 +200,7 @@ def validate(port_counts) -> Optional[str]:
 SOLVER = register(Solver(
     value=DRIVEN_MODAL,
     label="Driven Modal -- S-parameters (S11 / S21)",
-    help="Drives port 1 and sweeps frequency. Needs two ports, so it needs "
-         "port_count = 2.",
+    help="Drives each port and sweeps frequency. Supports port_count = 2, 6, or 8.",
     fields=FIELDS,
     result_fields=RESULT_FIELDS,
     create_setup=setup.create_setup,

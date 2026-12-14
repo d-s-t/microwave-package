@@ -96,6 +96,29 @@ def default_axes(df, swept_columns: List[str]) -> Dict[str, Optional[str]]:
     }
 
 
+def validate(port_counts, *, skip_hfss: bool = False) -> Optional[str]:
+    """Why this geometry cannot be solved in Eigenmode HFSS, or None.
+
+    Remote HFSS solving supports 2-, 6-, and 8-port packages (`smp.SUPPORTED_PORT_COUNTS`).
+    Any other port count is rejected unless CAD+PCB-only mode (`skip_hfss=True`) is enabled.
+    """
+    if skip_hfss:
+        return None
+    from ...design import smp
+
+    supported = {float(n) for n in smp.SUPPORTED_PORT_COUNTS}
+    wrong = sorted({int(count) if float(count).is_integer() else float(count)
+                    for count in port_counts if float(count) not in supported})
+    if wrong:
+        return (
+            f"Remote HFSS Eigenmode supports 2 ports (or 6 / 8 ports; port_count in "
+            f"{smp.SUPPORTED_PORT_COUNTS}), but this run would build combinations with "
+            f"port_count = {', '.join(str(c) for c in wrong)}. Set port_count to 2, 6, or 8, "
+            f"or enable CAD+PCB-only mode (skip_hfss)."
+        )
+    return None
+
+
 SOLVER = register(Solver(
     value=EIGENMODE,
     label="Eigenmode -- resonant frequencies and Q",
@@ -107,5 +130,6 @@ SOLVER = register(Solver(
     read_results=results.read_results,
     post_processing_ops=post_processing_ops,
     default_axes=default_axes,
+    validate=validate,
     task_id_prefix="eigenmode",
 ))

@@ -35,6 +35,7 @@ LABELS: Dict[str, str] = {
     "port_length": "Port length",
     "port_width": "Port width",
     "port_space": "Port distance from edge",
+    "port_pitch": "Port pitch (same edge)",
     "chip_leg": "Chip support leg height",
     "pedestal_size": "Pedestal recess size (square side)",
     "pedestal_diameter": "Pedestal recess diameter (circle)",
@@ -210,7 +211,7 @@ GROUPS: List[dict] = [
                 "channel too shallow or too narrow for that line is refused.",
         "collapsed": False,
         "names": [
-            "port_count", "port_length", "port_width", "port_space",
+            "port_count", "port_length", "port_width", "port_space", "port_pitch",
             "chip_leg", "pedestal_corner_radius", "chip_pocket_radius", "smp_window_extra", "smp_window_radius",
             "bonding_clearence",
             "route_width", "route_clearence", "route_chip_clearence",

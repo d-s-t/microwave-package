@@ -229,7 +229,33 @@ def _port_groups(available) -> Dict[str, List[str]]:
                 members = groups.setdefault(str(int(named.group(2))), [])
                 if port not in members:
                     members.append(port)
-    return {number: sorted(members) for number, members in sorted(groups.items())}
+    return {
+        number: sorted(members)
+        for number, members in sorted(groups.items(), key=lambda item: int(item[0]))
+    }
+
+
+def _selected_pairs(port_numbers: List[str]) -> List[tuple]:
+    """Which (receiving, driving) port pairs to record in the results table.
+
+    2-port runs keep the legacy S_PARAMETERS set (s11, s21, s22, s12).
+    Multi-port runs (>2 ports) record every reflection s{i}{i} plus every
+    unique lower-triangle transmission s{i}{j} (i > j).
+    """
+    ordered = sorted(port_numbers, key=int)
+    max_port = max((int(n) for n in ordered), default=0)
+    if max_port <= 2:
+        return [
+            (("1", "1"), "s11"),
+            (("2", "1"), "s21"),
+            (("2", "2"), "s22"),
+            (("1", "2"), "s12"),
+        ]
+    pairs = [((n, n), f"s{n}{n}") for n in ordered]
+    for idx_i, row_port in enumerate(ordered):
+        for col_port in ordered[:idx_i]:
+            pairs.append(((row_port, col_port), f"s{row_port}{col_port}"))
+    return pairs
 
 
 def _needs_combining(available, groups: Dict[str, List[str]]) -> bool:
@@ -305,22 +331,27 @@ def _combined_sparameter_rows(hfss, solution: str, groups: Dict[str, List[str]],
         for key, value in point.items():
             combined.setdefault(key, []).append(value)
 
+    port_numbers = sorted(groups.keys(), key=int)
+    selected = _selected_pairs(port_numbers)
     rows: List[Dict[str, Any]] = []
     for index, freq_ghz in enumerate(frequencies):
         row = {"freq_ghz": freq_ghz}
-        for (receiving, driving), key in (
-            (("1", "1"), "s11"), (("2", "1"), "s21"), (("2", "2"), "s22"), (("1", "2"), "s12"),
-        ):
+        for (receiving, driving), key in selected:
             if (receiving, driving) in combined:
                 db, degrees = _db_and_degrees(combined[(receiving, driving)][index])
                 row[f"{key}_db"], row[f"{key}_deg"] = db, degrees
         rows.append(row)
 
-    if out_dir and all(key in combined for key in (("1", "1"), ("2", "1"), ("1", "2"), ("2", "2"))):
-        write_touchstone_2port(
-            os.path.join(out_dir, f"{setup.name}_{solution.split(' : ')[1]}.s2p"),
-            frequencies, combined,
-        )
+    n_ports = len(port_numbers)
+    if out_dir and n_ports >= 2 and all(
+        (r, c) in combined for r in port_numbers for c in port_numbers
+    ):
+        sweep = solution.split(" : ")[1]
+        ts_path = os.path.join(out_dir, f"{setup.name}_{sweep}.s{n_ports}p")
+        if n_ports == 2 and port_numbers == ["1", "2"]:
+            write_touchstone_2port(ts_path, frequencies, combined)
+        else:
+            write_touchstone_nport(ts_path, frequencies, combined, port_numbers)
     log(f"{setup.name}: {len(rows)} frequency point(s) from {solution}, with each end's "
         f"{', '.join(f'{len(ports)} ports' for ports in groups.values())} combined into one.")
     return rows
@@ -340,16 +371,52 @@ def write_touchstone_2port(path: str, frequencies_ghz, combined: Dict[tuple, Lis
         handle.write("\n".join(lines) + "\n")
 
 
+def write_touchstone_nport(path: str, frequencies_ghz, combined: Dict[tuple, List[complex]],
+                           port_numbers: List[str], impedance: float = 50.0) -> None:
+    """An N-port Touchstone v1.0 file (real/imaginary) of the combined matrix.
+
+    Follows Touchstone v1.0 row-major ordering (up to 4 complex pairs per line
+    for N >= 4, 3 per line for N == 3, and delegates to `write_touchstone_2port`
+    for N == 2).
+    """
+    ordered = sorted(port_numbers, key=int)
+    n_ports = len(ordered)
+    if n_ports == 2 and ordered == ["1", "2"]:
+        write_touchstone_2port(path, frequencies_ghz, combined, impedance=impedance)
+        return
+    per_line = 3 if n_ports == 3 else 4
+    lines = [
+        f"# GHz S RI R {impedance:g}",
+        f"! {n_ports}-port S-parameters of the ends' ports combined into one each",
+    ]
+    for index, freq in enumerate(frequencies_ghz):
+        first_line = True
+        for row_port in ordered:
+            for start in range(0, n_ports, per_line):
+                chunk = ordered[start:start + per_line]
+                fields = [f"{freq:.9g}"] if first_line else ["    "]
+                first_line = False
+                for col_port in chunk:
+                    value = combined[(row_port, col_port)][index]
+                    fields.extend([f"{value.real:.9g}", f"{value.imag:.9g}"])
+                lines.append(" ".join(fields))
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
 _S_QUANTITY = re.compile(r"^S\((.+),(.+)\)$")
 
 
 def _wanted_expressions(available) -> List[tuple]:
-    """S_PARAMETERS as the solution actually names them.
+    """S-parameter expressions as the solution actually names them.
 
     AEDT names each S-parameter after its ports: "S(port_2,port_1)" for
     ports called port_1/port_2, "S(2,1)" only when the ports are called
     1/2. So each numbered expression is matched to the port whose name
-    ends in that number. With nothing available to check against, the
+    ends in that number. For 1- and 2-port runs, `S_PARAMETERS` is kept
+    unchanged; for multi-port runs (>2 ports), all reflections `s11..sNN`
+    and unique lower-triangle transmissions `s{i}{j}` (`i > j`) are
+    selected. With nothing available to check against, the legacy 2-port
     numbered names are asked for as they are.
     """
     if not available:
@@ -363,10 +430,11 @@ def _wanted_expressions(available) -> List[tuple]:
             number = re.search(r"(\d+)$", port.strip())
             if number:
                 port_by_number.setdefault(str(int(number.group(1))), port.strip())
+    port_numbers = sorted(port_by_number.keys(), key=int)
     wanted = []
-    for expr, key in S_PARAMETERS:
-        row, col = _S_QUANTITY.match(expr).groups()
+    for (row, col), key in _selected_pairs(port_numbers):
         named = f"S({port_by_number.get(row, row)},{port_by_number.get(col, col)})"
+        expr = f"S({row},{col})"
         if named in available:
             wanted.append((named, key))
         elif expr in available:
@@ -398,10 +466,31 @@ def _frequencies_ghz(data) -> List[float]:
     return [value * scale for value in values]
 
 
+def _has_extra_or_combined_ports(hfss, broad: str) -> bool:
+    """True when the solved project has extra termination ports or grouped
+    sub-ports (e.g., connector_load_* or port_1_a/b), so HFSS's raw export
+    should carry `_all_ports` to leave room for the reduced `.sNp` file."""
+    try:
+        available = set(hfss.post.available_report_quantities(solution=broad) or [])
+    except Exception:
+        available = set()
+    if available:
+        groups = _port_groups(available)
+        return _needs_combining(available, groups)
+    try:
+        excitations = list(hfss.excitation_names or [])
+    except Exception:
+        return False
+    if not excitations:
+        return False
+    plain_port = re.compile(r"^(?:port_)?\d+$", re.IGNORECASE)
+    return any(not plain_port.match(str(name).strip()) for name in excitations)
+
+
 def export_touchstone(hfss, setup, out_dir: str, log) -> Optional[str]:
     """Write the setup's sweep out as a Touchstone file, and say where.
 
-    The results table carries the same numbers, but a .s2p is the format
+    The results table carries the same numbers, but a .sNp is the format
     every other RF tool reads, so the run leaves one behind rather than
     making its S-parameters only usable from inside this project. Not
     fatal if it fails -- the table is the primary record.
@@ -414,9 +503,12 @@ def export_touchstone(hfss, setup, out_dir: str, log) -> Optional[str]:
         port_count = len(hfss.excitation_names)
     except Exception:
         port_count = 2
-    # A project whose ends are each several ports writes the whole matrix
-    # here; the 2-port file of the combined ends is `get_sparameter_results`'s.
-    stem = f"{setup.name}_{sweep}" if port_count == 2 else f"{setup.name}_{sweep}_all_ports"
+    # A project whose ends are each several ports or that carries extra
+    # connector-load terminations writes the full raw matrix under `_all_ports`;
+    # the reduced N-port file is written by `_combined_sparameter_rows`.
+    # Plain N-port projects (2, 6, 8 ports) write `{setup}_{sweep}.s{N}p` directly.
+    extra = _has_extra_or_combined_ports(hfss, broad)
+    stem = f"{setup.name}_{sweep}_all_ports" if extra else f"{setup.name}_{sweep}"
     path = os.path.join(out_dir, f"{stem}.s{port_count}p")
     try:
         # No renormalisation here: the ports were already renormalised to
@@ -434,6 +526,24 @@ def export_touchstone(hfss, setup, out_dir: str, log) -> Optional[str]:
     return path
 
 
+def _find_combined_touchstone(out_dir: str, setup_name: str, sweep: str) -> str:
+    """Find a reduced `{setup}_{sweep}.sNp` file written beside an `_all_ports` export."""
+    if not out_dir:
+        return ""
+    prefix = f"{setup_name}_{sweep}.s"
+    try:
+        for entry in sorted(os.listdir(out_dir)):
+            if entry.startswith(prefix) and entry.endswith("p"):
+                middle = entry[len(prefix):-1]
+                if middle.isdigit():
+                    candidate = os.path.join(out_dir, entry)
+                    if os.path.isfile(candidate):
+                        return candidate
+    except OSError:
+        return ""
+    return ""
+
+
 def read_results(hfss, setup_names, task, out_dir: str, log) -> List[Dict[str, Any]]:
     """Every frequency point of every setup, as one row each, plus a
     Touchstone file per setup.
@@ -447,16 +557,19 @@ def read_results(hfss, setup_names, task, out_dir: str, log) -> List[Dict[str, A
     for setup_name in setup_names:
         setup = hfss.get_setup(setup_name)
         touchstone = export_touchstone(hfss, setup, out_dir, log)
-        for row in get_sparameter_results(hfss, setup, log, out_dir=out_dir):
+        setup_rows = get_sparameter_results(hfss, setup, log, out_dir=out_dir)
+        broad = _broad_solution_name(hfss, setup)
+        combined = (
+            _find_combined_touchstone(out_dir, setup.name, broad.split(" : ")[1])
+            if broad else ""
+        )
+        chosen_ts = os.path.basename(combined) if combined else (
+            os.path.basename(touchstone) if touchstone else ""
+        )
+        for row in setup_rows:
             row["setup"] = setup_name
-            # The 2-port file is the one the rows describe, when a
-            # multi-port project wrote one beside its full matrix.
-            broad = _broad_solution_name(hfss, setup)
-            combined = os.path.join(out_dir, f"{setup.name}_{broad.split(' : ')[1]}.s2p") if broad else ""
-            if combined and os.path.isfile(combined):
-                row["touchstone"] = os.path.basename(combined)
-            elif touchstone:
-                row["touchstone"] = os.path.basename(touchstone)
+            if chosen_ts:
+                row["touchstone"] = chosen_ts
             rows.append(row)
     if out_dir and setup_names:
         from . import tdr

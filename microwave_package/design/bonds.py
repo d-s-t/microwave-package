@@ -86,6 +86,62 @@ def _row(limit: float, pitch: float) -> List[float]:
     return [first + i * pitch for i in range(count)]
 
 
+def _ground_positions_for_edge(centers: List[float], limit: float, gnd_clear: float,
+                               pitch: float) -> List[float]:
+    """Tangential ground-bond positions along one die edge inside [-limit, +limit],
+    keeping clear of every signal pad centre in `centers` by at least `gnd_clear`."""
+    if limit < 0 or pitch <= 0:
+        return []
+    if not centers:
+        return _row(limit, pitch)
+
+    centers = sorted(centers)
+    # Symmetric 1-port edge (centre at 0): mirror outward from the CPW gap.
+    if len(centers) == 1 and abs(centers[0]) < 1e-9:
+        out: List[float] = []
+        for t in _frange(gnd_clear, limit, pitch):
+            out.append(-t)
+            out.append(t)
+        return out
+
+    # Symmetric 2-port edge (centres at -t0, +t0): centred row between them,
+    # plus mirrored outward rows toward each corner.
+    if len(centers) == 2 and abs(centers[0] + centers[1]) < 1e-9:
+        t0 = abs(centers[1])
+        out = []
+        inner_limit = t0 - gnd_clear
+        if inner_limit >= -1e-9:
+            out.extend(_row(max(inner_limit, 0.0), pitch))
+        for t in _frange(t0 + gnd_clear, limit, pitch):
+            out.append(-t)
+            out.append(t)
+        return out
+
+    # General fallback: split [-limit, +limit] around every exclusion interval.
+    intervals: List[tuple] = [(-limit, limit)]
+    for c in centers:
+        lo_ex, hi_ex = c - gnd_clear, c + gnd_clear
+        updated: List[tuple] = []
+        for a, b in intervals:
+            if hi_ex <= a or lo_ex >= b:
+                updated.append((a, b))
+            else:
+                if a < lo_ex:
+                    updated.append((a, lo_ex))
+                if hi_ex < b:
+                    updated.append((hi_ex, b))
+        intervals = updated
+
+    out = []
+    for a, b in intervals:
+        if b < a - 1e-9:
+            continue
+        mid = (a + b) / 2.0
+        half = (b - a) / 2.0
+        out.extend(mid + offset for offset in _row(half, pitch))
+    return out
+
+
 def layout(values: Dict[str, float], gap: float, chip_gap: Optional[float] = None,
            chip_pad_gap: Optional[float] = None) -> List[Bond]:
     """Every bond on the package, board pad to die pad.
@@ -99,6 +155,8 @@ def layout(values: Dict[str, float], gap: float, chip_gap: Optional[float] = Non
     """
     if parameter_meta.is_bare_board(values):
         return []
+
+    from . import smp
 
     # `span` below is the finger's own offset from the die's edge. It is
     # NOT bonding_clearence: that is where the lid has to stay clear to,
@@ -122,51 +180,105 @@ def layout(values: Dict[str, float], gap: float, chip_gap: Optional[float] = Non
     copper_half_l = chip_half_l - CHIP_COPPER_INSET
     copper_half_s = chip_half_s - CHIP_COPPER_INSET
 
-    # A pad is drawn `inset` along x by `pad_w` along y whichever edge it
-    # sits on, so a row's own bound depends on which way it runs.
-    #
-    # Rows used to run to the die edge in both directions, which put the
-    # last pad of every row over the edge of the die's copper: the pads
-    # nearest each corner hung 0.07-0.20 mm out into bare silicon, and
-    # one corner pad reached past the die outline itself. United with the
-    # ground plane that reads as four ragged, notched corners, and the
-    # wire on the overhanging pad lands on substrate, not metal.
-    end_limit = copper_half_s - pad_w / 2.0
+    port_count = smp.port_count_of(values)
+    if port_count == 2:
+        # A pad is drawn `inset` along x by `pad_w` along y whichever edge it
+        # sits on, so a row's own bound depends on which way it runs.
+        #
+        # Rows used to run to the die edge in both directions, which put the
+        # last pad of every row over the edge of the die's copper: the pads
+        # nearest each corner hung 0.07-0.20 mm out into bare silicon, and
+        # one corner pad reached past the die outline itself. United with the
+        # ground plane that reads as four ragged, notched corners, and the
+        # wire on the overhanging pad lands on substrate, not metal.
+        end_limit = copper_half_s - pad_w / 2.0
 
-    # The side rows stop a full pitch short of the end rows' line. Bound
-    # only by the copper edge they would still reach x = 2.85 while the
-    # end pads span 2.70..3.00 -- overlapping pads at all four corners,
-    # which is the same ragged outline by another route.
-    side_limit = min(chip_half_l - inset - pitch, copper_half_l - inset / 2.0)
+        # The side rows stop a full pitch short of the end rows' line. Bound
+        # only by the copper edge they would still reach x = 2.85 while the
+        # end pads span 2.70..3.00 -- overlapping pads at all four corners,
+        # which is the same ragged outline by another route.
+        side_limit = min(chip_half_l - inset - pitch, copper_half_l - inset / 2.0)
 
-    # --- the two feedline ends -----------------------------------------
-    for sign in (-1.0, 1.0):
-        pcb_x = sign * (chip_half_l + span)
-        chip_x = sign * (chip_half_l - inset)
+        # --- the two feedline ends -----------------------------------------
+        for sign in (-1.0, 1.0):
+            pcb_x = sign * (chip_half_l + span)
+            chip_x = sign * (chip_half_l - inset)
 
-        # Signal: two wires side by side, both on the centre conductor --
-        # the board's at the board end, the die's at the die end.
-        offset = trace / 4.0
-        chip_offset = die_trace / 4.0
-        # With the taper on, the die's signal pad fills the pad section at the
-        # copper's edge, shorter than the ground pads (see chip_signal_pad_length).
-        signal_x = sign * (copper_half_l - chip_signal_pad_length(values) / 2.0) if chip_taper_on(values) else chip_x
-        for wire in (-1.0, 1.0):
-            bonds.append(Bond(SIGNAL, pcb_x, wire * offset, signal_x, wire * chip_offset))
+            # Signal: two wires side by side, both on the centre conductor --
+            # the board's at the board end, the die's at the die end.
+            offset = trace / 4.0
+            chip_offset = die_trace / 4.0
+            # With the taper on, the die's signal pad fills the pad section at the
+            # copper's edge, shorter than the ground pads (see chip_signal_pad_length).
+            signal_x = sign * (copper_half_l - chip_signal_pad_length(values) / 2.0) if chip_taper_on(values) else chip_x
+            for wire in (-1.0, 1.0):
+                bonds.append(Bond(SIGNAL, pcb_x, wire * offset, signal_x, wire * chip_offset))
 
-        # Ground: out beyond the gap, then every pitch toward the corner.
-        first = ground_bond_start(values, gap, chip_gap, chip_pad_gap) + pad_w / 2.0
-        for y in _frange(first, end_limit, pitch):
-            for side in (-1.0, 1.0):
-                bonds.append(Bond(GROUND, pcb_x, side * y, chip_x, side * y))
+            # Ground: out beyond the gap, then every pitch toward the corner.
+            first = ground_bond_start(values, gap, chip_gap, chip_pad_gap) + pad_w / 2.0
+            for y in _frange(first, end_limit, pitch):
+                for side in (-1.0, 1.0):
+                    bonds.append(Bond(GROUND, pcb_x, side * y, chip_x, side * y))
 
-    # --- the two long sides --------------------------------------------
-    # Nothing here is near the line, so these are ground the whole way.
-    for sign in (-1.0, 1.0):
-        pcb_y = sign * (chip_half_s + span)
-        chip_y = sign * (chip_half_s - inset)
-        for x in _row(side_limit, pitch):
-            bonds.append(Bond(GROUND, x, pcb_y, x, chip_y))
+        # --- the two long sides --------------------------------------------
+        # Nothing here is near the line, so these are ground the whole way.
+        for sign in (-1.0, 1.0):
+            pcb_y = sign * (chip_half_s + span)
+            chip_y = sign * (chip_half_s - inset)
+            for x in _row(side_limit, pitch):
+                bonds.append(Bond(GROUND, x, pcb_y, x, chip_y))
+
+        return bonds
+
+    # --- 4-sided multi-port layout (6-port, 8-port) ------------------------
+    # On 4-sided packages, every edge carries radially oriented pads (length
+    # `inset` along the edge normal, width `pad_w` along the edge tangent), so
+    # every edge stops short of the perpendicular edge's pad band at all four
+    # corners. Each port gets two parallel signal wires flanked by ground bonds.
+    ports = smp.port_layout(values)
+    by_side: Dict[str, List[smp.PortSpec]] = {"-x": [], "+x": [], "-y": [], "+y": []}
+    for port in ports:
+        by_side[port.side].append(port)
+
+    gnd_clear = ground_bond_start(values, gap, chip_gap, chip_pad_gap) + pad_w / 2.0
+    offset = trace / 4.0
+    chip_offset = die_trace / 4.0
+    taper_on = chip_taper_on(values)
+    sig_pad_len = chip_signal_pad_length(values)
+
+    for side in ("-x", "+x", "-y", "+y"):
+        is_x = side in ("-x", "+x")
+        sign = -1.0 if side.startswith("-") else 1.0
+        chip_half_n = chip_half_l if is_x else chip_half_s
+        chip_half_t = chip_half_s if is_x else chip_half_l
+        copper_half_n = copper_half_l if is_x else copper_half_s
+        copper_half_t = copper_half_s if is_x else copper_half_l
+
+        pcb_n = sign * (chip_half_n + span)
+        chip_n = sign * (chip_half_n - inset)
+        signal_n = sign * (copper_half_n - sig_pad_len / 2.0) if taper_on else chip_n
+
+        def make_bond(kind: str, pn: float, pt: float, cn: float, ct: float) -> Bond:
+            if is_x:
+                return Bond(kind, pn, pt, cn, ct)
+            return Bond(kind, pt, pn, ct, cn)
+
+        side_ports = by_side[side]
+        centers: List[float] = []
+        for port in side_ports:
+            t_c = port.chip_pad_y if is_x else port.chip_pad_x
+            centers.append(t_c)
+            for wire in (-1.0, 1.0):
+                bonds.append(make_bond(
+                    SIGNAL, pcb_n, t_c + wire * offset,
+                    signal_n, t_c + wire * chip_offset,
+                ))
+
+        # Stop short of the perpendicular edge's pad band (chip_half_t - 1.5*inset)
+        # and stay wholly inside the die's copper.
+        edge_limit = min(chip_half_t - inset - pitch, copper_half_t - pad_w / 2.0)
+        for t in _ground_positions_for_edge(centers, edge_limit, gnd_clear, pitch):
+            bonds.append(make_bond(GROUND, pcb_n, t, chip_n, t))
 
     return bonds
 

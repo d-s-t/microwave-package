@@ -107,19 +107,22 @@ def main(run_id: str) -> int:
     pythoncom.CoInitialize()
     try:
         run = Run.load(run_id)
-        queue = resilient_io.queue_from_env("ANSYS_ANALYZE_QUEUE_PATH")
+        queue = (None if pipeline.is_cad_pcb_only(run.analysis_settings)
+                 else resilient_io.queue_from_env("ANSYS_ANALYZE_QUEUE_PATH"))
         stop_event = threading.Event()
         threading.Thread(target=watch_for_stop, args=(run, stop_event), daemon=True).start()
-        threading.Thread(target=watch_for_queue_requests, args=(run, queue, stop_event),
-                         daemon=True).start()
+        if queue is not None:
+            threading.Thread(target=watch_for_queue_requests, args=(run, queue, stop_event),
+                             daemon=True).start()
         pipeline.run_pipeline(run, queue, log=logger.info, stop_event=stop_event)
         # A pause or resume asked for while the run was finishing is applied
         # before this process exits, rather than left for the next driver.
         # Its failure is logged only: it must not mark the run as crashed.
-        try:
-            apply_queue_request(run, queue)
-        except Exception:
-            logger.exception("Could not apply a pause or resume for run %s", run.run_id)
+        if queue is not None:
+            try:
+                apply_queue_request(run, queue)
+            except Exception:
+                logger.exception("Could not apply a pause or resume for run %s", run.run_id)
         return 0
     except Exception:
         # Saved onto the run so the web UI shows what happened, as the

@@ -229,5 +229,101 @@ class TestTdrPlotlyRenderer(unittest.TestCase):
         self.assertIn("No TDR data", html)
 
 
+class TestMultiRunTdrRenderer(unittest.TestCase):
+    def _multi_run_df(self):
+        return pd.DataFrame({
+            "run_id": ["r1", "r1", "r2", "r2", "r2", "r2"],
+            "run": ["A · base", "A · base", "B · sweep", "B · sweep", "B · sweep", "B · sweep"],
+            "combo_id": ["default", "default", "c1", "c1", "c2", "c2"],
+            "time_ns": [0.0, 0.1, 0.0, 0.1, 0.0, 0.1],
+            "tdrz_port_1_ohm": [50.0, 55.0, 50.0, 52.0, 50.0, 46.0],
+            "tdrz_port_2_ohm": [50.0, 49.0, 50.0, 51.0, 50.0, 47.0],
+        })
+
+    def test_all_ports_renders_side_by_side_subplots_with_run_colours_and_clean_labels(self):
+        from microwave_package.workflow import plotting
+
+        df = self._multi_run_df()
+        colours = plotting.run_colours(["A · base", "B · sweep"], dark=False)
+        html = tdr.tdr_html(
+            df,
+            port="all",
+            dark=False,
+            plotlyjs_src="/plotly.js",
+            run_colours=colours,
+            note="No TDR data yet for C · third.",
+        )
+
+        # Side-by-side subplots for port_1 and port_2, each with a 50 ohm dashed reference line.
+        self.assertIn('"xaxis2"', html)
+        self.assertIn("port_1", html)
+        self.assertIn("port_2", html)
+        self.assertEqual(html.count("50 \\u03a9"), 2)
+
+        # Single-combo run uses bare run label; multi-combo run appends combo_id.
+        self.assertIn('"name":"A \\u00b7 base"', html)
+        self.assertNotIn("A \\u00b7 base \\u00b7 default", html)
+        self.assertIn('"name":"B \\u00b7 sweep \\u00b7 c1"', html)
+        self.assertIn('"name":"B \\u00b7 sweep \\u00b7 c2"', html)
+
+        # Consistent per-run colours and shared legendgroup across subplots.
+        self.assertIn(colours["A · base"], html)
+        self.assertIn(colours["B · sweep"], html)
+        self.assertIn('"legendgroup":"A \\u00b7 base"', html)
+        self.assertIn("No TDR data yet for C · third.", html)
+
+    def test_single_port_renders_single_panel_in_dark_theme(self):
+        from microwave_package.workflow import plotting
+
+        df = self._multi_run_df()
+        colours = plotting.run_colours(["A · base", "B · sweep"], dark=True)
+        html = tdr.tdr_html(
+            df,
+            port="port_1",
+            dark=True,
+            plotlyjs_src="/plotly.js",
+            run_colours=colours,
+        )
+
+        self.assertNotIn('"xaxis2"', html)
+        self.assertIn("color-scheme:dark", html)
+        self.assertIn('"paper_bgcolor":"rgb(17,17,17)"', html)
+        self.assertIn(colours["A · base"], html)
+        self.assertIn(colours["B · sweep"], html)
+        self.assertIn("(port_1)", html)
+        self.assertNotIn("(port_2)", html)
+        self.assertEqual(html.count("50 \\u03a9"), 1)
+
+    def test_run_keeps_its_assigned_colour_when_earlier_run_is_absent(self):
+        from microwave_package.workflow import plotting
+
+        df = pd.DataFrame({
+            "run_id": ["r2", "r2"],
+            "run": ["B · only-tdr", "B · only-tdr"],
+            "combo_id": ["default", "default"],
+            "time_ns": [0.0, 0.1],
+            "tdrz_port_1_ohm": [50.0, 53.0],
+        })
+        colours = plotting.run_colours(["A · no-tdr", "B · only-tdr"], dark=False)
+        html = tdr.tdr_html(df, run_colours=colours, note="No TDR data yet for A <no-tdr>.")
+
+        self.assertIn(colours["B · only-tdr"], html)
+        self.assertNotIn(colours["A · no-tdr"], html)
+        self.assertIn("No TDR data yet for A &lt;no-tdr&gt;.", html)
+
+    def test_six_port_multi_run_renders_multi_row_subplot_grid(self):
+        data = {
+            "run_id": ["r1", "r1"],
+            "run": ["A · sixport", "A · sixport"],
+            "combo_id": ["default", "default"],
+            "time_ns": [0.0, 0.1],
+        }
+        for i in range(1, 7):
+            data[f"tdrz_port_{i}_ohm"] = [50.0, 50.0 + i]
+        html = tdr.tdr_html(pd.DataFrame(data), port="all", plotlyjs_src="/plotly.js")
+        self.assertIn('"xaxis6"', html)
+        self.assertEqual(html.count("50 \\u03a9"), 6)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ import pandas as pd
 
 from microwave_package import paths, pipeline, webapp
 from microwave_package.design.sweep import SweepParameter
-from microwave_package.hfss import model_builder
+from microwave_package.hfss import aedt_session, model_builder
 from microwave_package.hfss.driven import tdr
 from microwave_package.hfss.launch import LAUNCH_STUDY
 from microwave_package.workflow import tdr_queue
@@ -117,7 +117,9 @@ class TestTdrQueue(unittest.TestCase):
         with mock.patch("ansys.aedt.core.Hfss", return_value=fake_hfss) as hfss_cls, \
                 mock.patch.object(tdr, "extract_and_save_tdr", side_effect=RuntimeError("boom")), \
                 mock.patch.object(model_builder, "close_project_safely") as close_mock, \
-                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"):
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch.object(aedt_session, "aedt_session_state",
+                                  return_value=aedt_session.AedtSessionState()):
             with self.assertRaises(RuntimeError):
                 tdr_queue.extract_combo_tdr(
                     project_file, out_dir, run.analysis_settings, "DrivenModal", log=lambda _m: None
@@ -129,6 +131,7 @@ class TestTdrQueue(unittest.TestCase):
         self.assertEqual(kwargs["design"], "HFSSDesign1")
         self.assertFalse(kwargs["new_desktop"])
         self.assertTrue(kwargs["non_graphical"])
+        self.assertFalse(kwargs["close_on_exit"])
         self.assertTrue(kwargs["remove_lock"])
         close_mock.assert_called_once()
         self.assertIs(close_mock.call_args.args[0], fake_hfss)
@@ -316,6 +319,210 @@ class TestTdrWebappRoutes(unittest.TestCase):
             )
         self.assertEqual(resp.status_code, 409)
         self.assertEqual(self.client.get(f"/runs/{run.run_id}/tdr.csv").status_code, 404)
+
+
+def _make_compare_driven_run(
+    run_id,
+    *,
+    label="",
+    with_results=True,
+    with_tdr=False,
+    tdr_ports=("port_1", "port_2"),
+    combos=(("default", {}),),
+    sweep=(),
+    port_impedance_ohm=50.0,
+):
+    settings = {
+        **pipeline.DEFAULT_ANALYSIS_SETTINGS,
+        "solution_type": "DrivenModal",
+        "port_impedance_ohm": port_impedance_ohm,
+    }
+    run = Run(run_id)
+    run.config = {
+        "sweep_params": [{"name": n, "values": list(vs)} for n, vs in sweep],
+        "parameter_defaults": {},
+        "analysis_settings": settings,
+        "created_at": "2026-12-14T10:00:00",
+        "label": label,
+    }
+    run.state = {
+        "stage": "complete",
+        "combos": {
+            cid: {"params": dict(params), "queue_status": "done", "post_status": "done"}
+            for cid, params in combos
+        },
+    }
+    run.save()
+
+    if with_results:
+        os.makedirs(run.plots_dir, exist_ok=True)
+        rows = []
+        for cid, params in combos:
+            for f in (1.0, 2.0):
+                rows.append({
+                    "freq_ghz": f,
+                    "s11_db": -15.0,
+                    "s11_deg": 0.0,
+                    "s21_db": -0.4,
+                    "s21_deg": -10.0,
+                    "s22_db": -14.0,
+                    "s22_deg": 0.0,
+                    "combo_id": cid,
+                    "solution_type": "DrivenModal",
+                    **params,
+                })
+        pd.DataFrame(rows).to_csv(os.path.join(run.plots_dir, "all_results.csv"), index=False)
+
+    if with_tdr:
+        for idx, (cid, _params) in enumerate(combos):
+            cdir = run.combo_dir(cid)
+            run.update_combo(cid, analysis_dir=cdir)
+            table = {"time_ns": [0.0, 0.1, 0.2]}
+            for p_idx, pname in enumerate(tdr_ports, start=1):
+                table[tdr.tdr_column(pname)] = [50.0, 50.0 + p_idx + idx, 50.0]
+            pd.DataFrame(table).to_csv(os.path.join(cdir, tdr.TDR_CSV_FILENAME), index=False)
+        run.save()
+
+    return Run.load(run_id)
+
+
+class TestCompareTdrWebapp(unittest.TestCase):
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        saved_runs = paths.RUNS_ROOT
+        paths.RUNS_ROOT = tempfile.mkdtemp(prefix="runs_cmp_tdr_")
+        self.addCleanup(setattr, paths, "RUNS_ROOT", saved_runs)
+        self.addCleanup(shutil.rmtree, paths.RUNS_ROOT, ignore_errors=True)
+
+        saved_cmp = paths.SAVED_COMPARES_DIR
+        paths.SAVED_COMPARES_DIR = tempfile.mkdtemp(prefix="saved_cmp_tdr_")
+        self.addCleanup(setattr, paths, "SAVED_COMPARES_DIR", saved_cmp)
+        self.addCleanup(shutil.rmtree, paths.SAVED_COMPARES_DIR, ignore_errors=True)
+
+        self.client = webapp.app.test_client()
+
+    def test_compare_hides_tdr_option_when_no_run_has_tdr(self):
+        _make_compare_driven_run("run_20261214_000001", label="alpha", with_tdr=False)
+        _make_compare_driven_run("run_20261214_000002", label="beta", with_tdr=False)
+
+        page = self.client.get("/compare?runs=run_20261214_000001,run_20261214_000002").get_data(as_text=True)
+        self.assertIn('<input type="radio" name="plot-kind" value="cartesian"', page)
+        self.assertIn('<input type="radio" name="plot-kind" value="smith"', page)
+        self.assertNotIn('<input type="radio" name="plot-kind" value="tdr"', page)
+        self.assertNotIn('id="tdr-port"', page)
+
+    def test_compare_shows_tdr_option_and_url_params_select_tdr_and_port(self):
+        import re
+
+        _make_compare_driven_run("run_20261214_000001", label="alpha", with_tdr=False)
+        _make_compare_driven_run("run_20261214_000002", label="beta", with_tdr=True)
+
+        # Default opening: Cartesian selected, TDR radio offered, TDR controls hidden.
+        page = self.client.get("/compare?runs=run_20261214_000001,run_20261214_000002").get_data(as_text=True)
+        self.assertRegex(page, r'<input type="radio" name="plot-kind" value="cartesian"[^>]*checked')
+        self.assertIn('<input type="radio" name="plot-kind" value="tdr"', page)
+        self.assertRegex(page, r'<span class="plot-opt-group" data-plot-for="tdr"[^>]*hidden')
+        self.assertIn('id="tdr-port"', page)
+        tdr_select = re.search(r'<select id="tdr-port"[^>]*>.*?</select>', page, re.S).group(0)
+        self.assertIn('<option value="all" selected>All ports</option>', tdr_select)
+        self.assertIn('<option value="port_1" >port_1</option>', tdr_select)
+        self.assertIn('<option value="port_2" >port_2</option>', tdr_select)
+
+        # Direct URL with view=tdr&tdr_port=port_2 selects TDR radio, reveals TDR controls, hides Cartesian/Smith.
+        tdr_page = self.client.get(
+            "/compare?runs=run_20261214_000001,run_20261214_000002&view=tdr&tdr_port=port_2"
+        ).get_data(as_text=True)
+        self.assertRegex(tdr_page, r'<input type="radio" name="plot-kind" value="tdr"[^>]*checked')
+        self.assertRegex(tdr_page, r'<span class="plot-opt-group" data-plot-for="cartesian"[^>]*hidden')
+        self.assertRegex(tdr_page, r'<span class="plot-opt-group" data-plot-for="smith"[^>]*hidden')
+        self.assertRegex(tdr_page, r'<span class="plot-opt-group" data-plot-for="tdr"\s*>')
+        tdr_select_2 = re.search(r'<select id="tdr-port"[^>]*>.*?</select>', tdr_page, re.S).group(0)
+        self.assertIn('<option value="port_2" selected>port_2</option>', tdr_select_2)
+
+    def test_compare_plot_view_tdr_traces_colours_missing_note_aliases_and_ports(self):
+        from microwave_package.workflow import plotting
+
+        _make_compare_driven_run("run_20261214_000001", label="no tdr", with_tdr=False)
+        _make_compare_driven_run("run_20261214_000002", label="has both", with_tdr=True, tdr_ports=("port_1", "port_2"))
+        _make_compare_driven_run("run_20261214_000003", label="one port", with_tdr=True, tdr_ports=("port_1",))
+
+        runs_q = "runs=run_20261214_000001,run_20261214_000002,run_20261214_000003"
+        resp = self.client.get(f"/compare/plot?{runs_q}&view=tdr&n_run_20261214_000002=CustomB")
+        self.assertEqual(resp.status_code, 200)
+        html = resp.get_data(as_text=True)
+
+        # Both ports rendered side-by-side with 50 ohm lines.
+        self.assertIn('"xaxis2"', html)
+        self.assertEqual(html.count("50 \\u03a9"), 2)
+
+        # Custom alias for run B and original label for run C; slot colours match RUN_COLOURS[1] and [2].
+        self.assertIn("B \\u00b7 CustomB", html)
+        self.assertIn("C \\u00b7 one port", html)
+        self.assertIn(plotting.RUN_COLOURS["light"][1], html)
+        self.assertIn(plotting.RUN_COLOURS["light"][2], html)
+        self.assertNotIn(plotting.RUN_COLOURS["light"][0], html)
+
+        # Missing-TDR note lists run A.
+        self.assertIn("No TDR data yet for A · no tdr.", html)
+
+        # Single-port request (port_2): single panel, notes both missing-TDR run A and missing-port run C.
+        resp_p2 = self.client.get(f"/compare/plot?{runs_q}&view=tdr&tdr_port=port_2&theme=dark")
+        self.assertEqual(resp_p2.status_code, 200)
+        html_p2 = resp_p2.get_data(as_text=True)
+        self.assertNotIn('"xaxis2"', html_p2)
+        self.assertIn("color-scheme:dark", html_p2)
+        self.assertIn(plotting.RUN_COLOURS["dark"][1], html_p2)
+        self.assertIn("No TDR data yet for A · no tdr.", html_p2)
+        self.assertIn("No port_2 TDR data for C · one port.", html_p2)
+
+    def test_compare_plot_view_tdr_filters_multi_combo_sweep_and_handles_tdr_only_runs(self):
+        _make_compare_driven_run(
+            "run_20261214_000010",
+            label="swept",
+            with_results=False,
+            with_tdr=True,
+            sweep=[("pedestal_depth", [0.0, 0.5])],
+            combos=(("d0", {"pedestal_depth": 0.0}), ("d05", {"pedestal_depth": 0.5})),
+        )
+        # Even without all_results.csv, /compare offers TDR and /compare/plot?view=tdr renders.
+        page = self.client.get("/compare?runs=run_20261214_000010").get_data(as_text=True)
+        self.assertIn('id="plot-frame"', page)
+        self.assertIn('id="tdr-port"', page)
+
+        all_html = self.client.get("/compare/plot?runs=run_20261214_000010&view=tdr").get_data(as_text=True)
+        self.assertIn("A \\u00b7 swept \\u00b7 d0", all_html)
+        self.assertIn("A \\u00b7 swept \\u00b7 d05", all_html)
+
+        filtered = self.client.get(
+            "/compare/plot?runs=run_20261214_000010&view=tdr&f_pedestal_depth=0.5"
+        ).get_data(as_text=True)
+        self.assertNotIn("A \\u00b7 swept \\u00b7 d0\"", filtered)
+        self.assertIn("A \\u00b7 swept", filtered)
+
+    def test_saved_comparison_persists_tdr_view_and_port(self):
+        import re
+
+        _make_compare_driven_run("run_20261214_000020", label="first", with_tdr=True)
+        _make_compare_driven_run("run_20261214_000021", label="second", with_tdr=True)
+
+        reply = self.client.post("/compare/saved", json={
+            "name": "tdr check",
+            "runs": ["run_20261214_000020", "run_20261214_000021"],
+            "names": {"run_20261214_000020": "Ref"},
+            "options": {"kind": "tdr", "tdr_port": "port_1"},
+        })
+        self.assertEqual(reply.status_code, 200)
+        saved = reply.get_json()
+        self.assertEqual(saved["options"]["kind"], "tdr")
+        self.assertEqual(saved["options"]["tdr_port"], "port_1")
+
+        page = self.client.get(f"/compare?saved={saved['id']}").get_data(as_text=True)
+        self.assertRegex(page, r'<input type="radio" name="plot-kind" value="tdr"[^>]*checked')
+        self.assertRegex(page, r'<span class="plot-opt-group" data-plot-for="cartesian"[^>]*hidden')
+        self.assertRegex(page, r'<span class="plot-opt-group" data-plot-for="tdr"\s*>')
+        tdr_select = re.search(r'<select id="tdr-port"[^>]*>.*?</select>', page, re.S).group(0)
+        self.assertIn('<option value="port_1" selected>port_1</option>', tdr_select)
 
 
 if __name__ == "__main__":

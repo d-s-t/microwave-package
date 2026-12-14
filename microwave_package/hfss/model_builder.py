@@ -13,6 +13,7 @@ solver rather than branched on. See registry.py for that contract.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import functools
 import inspect
@@ -31,7 +32,7 @@ from ansys_analyze_common import queue_common
 
 from ..design import equations as eq
 from ..workflow import queue_hold
-from . import registry
+from . import aedt_session, registry
 
 logger = logging.getLogger("microwave_package")
 
@@ -222,6 +223,64 @@ def _log_of(fn, args, kwargs) -> Callable[[str], None]:
     except TypeError:
         log = None
     return log if callable(log) else logger.info
+
+
+class AedtBusyError(RuntimeError):
+    """Raised when a non-blocking AEDT check finds AEDT currently in use."""
+
+    def __init__(self, holder: str):
+        self.holder = holder
+        super().__init__(
+            f"AEDT is currently busy with a background job ({holder}). "
+            "Try again once it finishes."
+        )
+
+
+@contextlib.contextmanager
+def try_aedt_lock(name: str):
+    """Acquire AEDT_LOCK and the cross-process AEDT file lock without waiting.
+
+    Raises `AedtBusyError` immediately if another thread in this process or
+    another process on this PC currently holds the AEDT lock.
+    """
+    global _aedt_depth, _aedt_lock_fd
+    if not AEDT_LOCK.acquire(blocking=False):
+        raise AedtBusyError(_holder_text(aedt_lock_path()))
+    acquired_file = False
+    try:
+        if _aedt_depth == 0:
+            path = aedt_lock_path()
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                if not _try_file_lock(fd):
+                    holder = _holder_text(path)
+                    raise AedtBusyError(holder)
+                info = json.dumps({
+                    "pid": os.getpid(),
+                    "function": name,
+                    "since": time.strftime("%H:%M:%S"),
+                }).encode("utf-8")
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+                os.write(fd, info[:_AEDT_INFO_BYTES])
+                _aedt_lock_fd = fd
+                acquired_file = True
+            except BaseException:
+                os.close(fd)
+                raise
+        _aedt_depth += 1
+        try:
+            yield
+        finally:
+            _aedt_depth -= 1
+            if _aedt_depth == 0 and acquired_file:
+                fd, _aedt_lock_fd = _aedt_lock_fd, None
+                _release_file_lock(fd)
+    finally:
+        AEDT_LOCK.release()
 
 
 def one_aedt_at_a_time(fn):
@@ -496,8 +555,55 @@ def _classify_connector_bodies(hfss, names: List[str]):
 CONNECTOR_NEUTRAL_MATERIAL: Optional[str] = None
 
 
+# Right-handed rotation about the assembly up axis (+Y) that turns a stood-up
+# SMP connector (whose centre pin points along -X after the -90 deg X-rotation)
+# so its centre pin points strictly INBOARD for each board edge.
+_CONNECTOR_Y_ROTATION: Dict[str, float] = {
+    "+x": 0.0,
+    "-x": 180.0,
+    "+y": 90.0,
+    "-y": -90.0,
+}
+
+
+def connector_alignment(
+    bounding_box,
+    frame,
+    board_top: float,
+    port,
+    half_length: float,
+    half_side: float,
+    port_space: float,
+) -> List[float]:
+    """Translation `[dx, dy, dz]` placing a rotated connector onto `port`.
+
+    Matches `smp.model_alignment` bit-for-bit on `±x` at `y = 0`, and places
+    `±y` connectors with their outer face `port_space` from the `±y` board
+    edge and centred on `port.x`, resting on `board_top`.
+    """
+    x_min, y_min, z_min, x_max, y_max, z_max = bounding_box
+    dy = board_top - y_min
+    if port.side == "+x":
+        dx = (frame.x_offset + (half_length - port_space)) - x_max
+        dz = (frame.z_offset - port.y) - (z_min + z_max) / 2.0
+    elif port.side == "-x":
+        dx = (frame.x_offset - (half_length - port_space)) - x_min
+        dz = (frame.z_offset - port.y) - (z_min + z_max) / 2.0
+    elif port.side == "+y":
+        dx = (frame.x_offset + port.x) - (x_min + x_max) / 2.0
+        dz = (frame.z_offset - (half_side - port_space)) - z_min
+    elif port.side == "-y":
+        dx = (frame.x_offset + port.x) - (x_min + x_max) / 2.0
+        dz = (frame.z_offset + (half_side - port_space)) - z_max
+    else:
+        raise ValueError(f"Unsupported port side {port.side!r}")
+    return [dx, dy, dz]
+
+
 def place_connectors(hfss, frame, board_top: float, half_length: float,
-                     port_space: float, count: int, log=logger.info) -> List[str]:
+                     port_space: float, count: int, log=logger.info,
+                     values: Optional[Dict[str, float]] = None,
+                     half_side: Optional[float] = None) -> List[str]:
     """Import the split SMP connector model once per port and set it on its launch.
 
     The vendor ships one fused solid; github.com/d-s-t/wr-smp-connector
@@ -513,7 +619,7 @@ def place_connectors(hfss, frame, board_top: float, half_length: float,
     left the connectors offset from their launches. Aligning measured
     faces instead is self-correcting: the outer face lands port_space from
     the board edge, the underside sits on the board, and the body is
-    centred across it, whatever the file happens to use as its datum.
+    centred on its port slot, whatever the file happens to use as its datum.
     """
     from .. import paths
     from ..design import smp
@@ -525,8 +631,27 @@ def place_connectors(hfss, frame, board_top: float, half_length: float,
 
     _ensure_connector_dielectric_material(hfss, log)
 
+    int_count = int(round(float(count)))
+    resolved_half_side = (
+        half_side
+        if half_side is not None
+        else float((values or {}).get("pcb_side", 2.0 * half_length)) / 2.0
+    )
+    if int_count in smp.SUPPORTED_PORT_COUNTS:
+        port_values = dict(values) if values is not None else {
+            "port_count": int_count,
+            "pcb_length": 2.0 * half_length,
+            "pcb_side": 2.0 * resolved_half_side,
+            "port_space": port_space,
+        }
+        port_specs = smp.port_layout(port_values)
+    else:
+        port_specs = None
+
     placed: List[str] = []
-    for index in range(int(count)):
+    iterations = len(port_specs) if port_specs is not None else int_count
+    for index in range(iterations):
+        port = port_specs[index] if port_specs is not None else None
         sign = -1.0 if index == 0 else 1.0
         before = set(hfss.modeler.object_names)
         try:
@@ -578,13 +703,21 @@ def place_connectors(hfss, frame, board_top: float, half_length: float,
             # three bodies rotate and move as one list so the assembly
             # stays rigid.
             hfss.modeler.rotate(bodies, "X", smp.model_rotation_degrees())
-            # Turn it to face the board. The near connector is the far one
-            # through half a revolution about the up axis.
-            if sign < 0:
-                hfss.modeler.rotate(bodies, "Y", 180.0)
-
-            box = _combined_bounding_box(hfss, bodies)
-            move = smp.model_alignment(box, frame, board_top, half_length, port_space, sign)
+            if port is not None:
+                y_rot = _CONNECTOR_Y_ROTATION[port.side]
+                if y_rot:
+                    hfss.modeler.rotate(bodies, "Y", y_rot)
+                box = _combined_bounding_box(hfss, bodies)
+                move = connector_alignment(
+                    box, frame, board_top, port, half_length, resolved_half_side, port_space,
+                )
+            else:
+                # Turn it to face the board. The near connector is the far one
+                # through half a revolution about the up axis.
+                if sign < 0:
+                    hfss.modeler.rotate(bodies, "Y", 180.0)
+                box = _combined_bounding_box(hfss, bodies)
+                move = smp.model_alignment(box, frame, board_top, half_length, port_space, sign)
             hfss.modeler.move(bodies, move)
             log(f"Placed {prefix}: bounding box now {_combined_bounding_box(hfss, bodies)}")
         except Exception as exc:
@@ -1078,6 +1211,8 @@ def build_layout(hfss, combo_dir: str, dimensions_txt_content: str,
             port_space=v.get("port_space", 1.5),
             count=v.get("port_count", 2),
             log=log,
+            values=v,
+            half_side=pcb_side / 2.0,
         )
 
     # The wires come from the same layout file Altium placed the pads
@@ -1303,6 +1438,8 @@ def assign_materials_and_boundaries(hfss, mat_settings: dict, log=logger.info,
                 else:
                     unnamed.append(obj.name)
             objects_dict.setdefault(key, obj)
+            if key in ("connector", "connector_dielectric"):
+                objects_dict[obj.name] = obj
             if perfect_e_key and mat_settings.get(perfect_e_key):
                 hfss.assign_perfect_e(assignment=obj.name)
             elif perfect_e_key == "perfect_e_box":
@@ -1600,19 +1737,21 @@ def build_model(
     solver = registry.for_settings(analysis_settings)
 
     hfss = Hfss(
-        project=project_path,
-        version=aedt_version_for(aedt_version),
-        solution_type=solver.hfss_type,
-        new_desktop=False,
-        student_version=student_version,
-        non_graphical=not graphical,
-        # A run that died with its project open leaves an .aedt.lock behind,
-        # and PyAEDT refuses to reopen a locked project -- which would make
-        # that combo unresumable forever. The lock is only reached when the
-        # project is NOT already open in this session (PyAEDT attaches to it
-        # instead when it is), and these projects live in the run's own
-        # folder where nothing else opens them, so a lock here is a leftover.
-        remove_lock=True,
+        **aedt_session.hfss_open_kwargs(
+            project=project_path,
+            aedt_version=aedt_version,
+            student_version=student_version,
+            graphical=graphical,
+            solution_type=solver.hfss_type,
+            # A run that died with its project open leaves an .aedt.lock behind,
+            # and PyAEDT refuses to reopen a locked project -- which would make
+            # that combo unresumable forever. The lock is only reached when the
+            # project is NOT already open in this session (PyAEDT attaches to it
+            # instead when it is), and these projects live in the run's own
+            # folder where nothing else opens them, so a lock here is a leftover.
+            remove_lock=True,
+            log=log,
+        )
     )
     odesktop = hfss.odesktop
     autosave_was_on = _pause_autosave(odesktop, log)
@@ -1816,14 +1955,17 @@ def validate_saved_model(project_path: str, solution_type: str,
     """
     from ansys.aedt.core import Hfss
 
-    kwargs = dict(
-        project=project_path, version=aedt_version_for(aedt_version),
-        solution_type=solution_type, new_desktop=False, student_version=student_version,
-        non_graphical=not graphical, remove_lock=True,
-    )
     design = design_name_in_project(project_path)
-    if design:
-        kwargs["design"] = design
+    kwargs = aedt_session.hfss_open_kwargs(
+        project=project_path,
+        aedt_version=aedt_version,
+        student_version=student_version,
+        graphical=graphical,
+        solution_type=solution_type,
+        design=design,
+        remove_lock=True,
+        log=log,
+    )
     hfss = None
     try:
         hfss = Hfss(**kwargs)
@@ -2049,6 +2191,68 @@ def _remember_built_model(run, combo_id, project_path, object_names,
     return object_names
 
 
+def _resolve_combo_port_counts(run, combo_id: str) -> List[float]:
+    """Every `port_count` value known for `combo_id` across run state, config,
+    on-disk `dimensions.txt`, and (when none of those specify it) the shared
+    equations file. Used as a hard safety guard before remote HFSS queueing."""
+    found: List[float] = []
+    combo = (getattr(run, "state", None) or {}).get("combos", {}).get(combo_id) or {}
+    params = combo.get("params") or {}
+    config = getattr(run, "config", None) or {}
+    defaults = config.get("parameter_defaults") or {}
+
+    if "port_count" in params and params["port_count"] is not None:
+        found.append(float(params["port_count"]))
+    elif "port_count" in defaults and defaults["port_count"] is not None:
+        found.append(float(defaults["port_count"]))
+
+    combo_dir = run.combo_dir(combo_id) if hasattr(run, "combo_dir") else None
+    if combo_dir:
+        dim_path = os.path.join(combo_dir, "dimensions.txt")
+        if os.path.isfile(dim_path):
+            try:
+                vals = eq.get_numeric_parameters(eq.read_file(dim_path))
+                if "port_count" in vals:
+                    found.append(float(vals["port_count"]))
+            except (OSError, ValueError):
+                pass
+
+    if not found:
+        try:
+            from .. import paths
+            vals = eq.get_numeric_parameters(eq.read_file(str(paths.DEFAULT_EQUATIONS_FILE)))
+            if "port_count" in vals:
+                found.append(float(vals["port_count"]))
+        except (OSError, ValueError):
+            pass
+
+    return found
+
+
+def _assert_remote_hfss_allowed(run, combo_id: str) -> None:
+    """Hard-block CAD+PCB-only runs and any unsupported `port_count` (outside
+    `smp.SUPPORTED_PORT_COUNTS = (2, 6, 8)`) from reaching the remote HFSS queue."""
+    from ..design import smp
+
+    config = getattr(run, "config", None) or {}
+    analysis_settings = config.get("analysis_settings") or {}
+    if analysis_settings.get("skip_hfss") or analysis_settings.get("local_geometry_only"):
+        raise ValueError(
+            f"Refusing to queue {combo_id} to remote HFSS: run is in CAD+PCB-only mode "
+            "(skip_hfss is enabled)."
+        )
+    port_counts = _resolve_combo_port_counts(run, combo_id)
+    supported = {float(n) for n in smp.SUPPORTED_PORT_COUNTS}
+    bad = sorted({c for c in port_counts if c not in supported})
+    if bad:
+        formatted = ", ".join(f"{c:g}" for c in bad)
+        allowed = ", ".join(str(n) for n in smp.SUPPORTED_PORT_COUNTS)
+        raise ValueError(
+            f"Refusing to queue {combo_id} to remote HFSS: port_count = {formatted} is not "
+            f"supported on remote HFSS (supported port_count values: {allowed})."
+        )
+
+
 def queue_model(
     combo_id: str,
     step_paths: Dict[str, str],
@@ -2071,6 +2275,8 @@ def queue_model(
     if run.state["combos"][combo_id].get("task_id"):
         log(f"{combo_id} is already queued -- skipping.")
         return
+
+    _assert_remote_hfss_allowed(run, combo_id)
 
     run.update_combo(combo_id, handoff_status="running")
     combo_dir = run.combo_dir(combo_id)

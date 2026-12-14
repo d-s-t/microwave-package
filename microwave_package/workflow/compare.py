@@ -27,6 +27,7 @@ import pandas as pd
 from ..design import equations as eq
 from ..design import parameter_meta
 from ..hfss import model_builder, registry
+from ..hfss.driven import tdr
 from . import plotting
 from .run_manager import Run
 
@@ -208,6 +209,70 @@ def combined_results(entries: Sequence[Compared]) -> pd.DataFrame:
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True, sort=False)
+
+
+def combined_tdr(entries: Sequence[Compared]) -> Tuple[pd.DataFrame, List[str]]:
+    """Combine per-run TDR tables into one DataFrame tagged with each run's id
+    and display name, plus the display names of compared runs without TDR data.
+
+    Attaches swept and held parameter columns per combination so the comparison
+    page's filter panel scopes multi-combination TDR sweeps too.
+    """
+    swept = swept_names(entry.run for entry in entries)
+    shown = swept + other_names(entries, swept)
+    frames: List[pd.DataFrame] = []
+    missing: List[str] = []
+    for entry in entries:
+        df = tdr.load_run_tdr(entry.run)
+        if df.empty or not tdr.available_ports(df):
+            missing.append(entry.name)
+            continue
+        df = df.copy()
+        combos_meta = entry.run.state.get("combos", {})
+        held = entry.held
+        for name in shown:
+            column = parameter_meta.column_name(name)
+            if column in df.columns:
+                continue
+            if "combo_id" in df.columns:
+                def _param_val(cid, _name=name, _combos=combos_meta, _held=held):
+                    params = (_combos.get(str(cid)) or {}).get("params") or {}
+                    if _name in params:
+                        return parameter_meta.to_display(_name, params[_name])
+                    if _name in _held:
+                        return parameter_meta.to_display(_name, _held[_name])
+                    return float("nan")
+
+                vals = df["combo_id"].map(_param_val)
+                if vals.notna().any():
+                    df[column] = vals
+            elif name in held:
+                df[column] = parameter_meta.to_display(name, held[name])
+        df[plotting.RUN_ID_COLUMN] = entry.run_id
+        df[plotting.RUN_COLUMN] = entry.name
+        frames.append(df)
+    if not frames:
+        return pd.DataFrame(), missing
+    combined = pd.concat(frames, ignore_index=True, sort=False)
+    port_cols = tdr.sort_tdr_columns(tdr.tdr_columns(combined))
+    other_cols = [c for c in combined.columns if c not in port_cols]
+    return combined[other_cols + port_cols], missing
+
+
+def runs_without_tdr_port(df: pd.DataFrame, port: str) -> List[str]:
+    """Runs in ``df`` (by display name) that have no finite samples for ``port``."""
+    if df.empty or not port or port == "all" or plotting.RUN_COLUMN not in df.columns:
+        return []
+    cols = tdr.tdr_columns(df)
+    wanted_col = port if port in cols else tdr.tdr_column(port)
+    if wanted_col not in df.columns:
+        return [str(v) for v in pd.unique(df[plotting.RUN_COLUMN].dropna())]
+    missing = []
+    for run_name, grp in df.groupby(plotting.RUN_COLUMN, sort=False):
+        vals = pd.to_numeric(grp[wanted_col], errors="coerce")
+        if not vals.notna().any():
+            missing.append(str(run_name))
+    return missing
 
 
 def default_axes(df: pd.DataFrame, swept: List[str],
