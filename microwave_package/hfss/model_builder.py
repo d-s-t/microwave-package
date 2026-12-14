@@ -1689,6 +1689,8 @@ def reusable_model(run, combo_id: str, log=logger.info) -> Optional[Dict[str, st
 
     if combo.get("model_status") != "built":
         return None
+    if "verify_status" in combo and combo.get("verify_status") != "done":
+        return None
     names = combo.get("object_names")
     if not names:
         # Without the body names there is nothing to build a task from.
@@ -1910,12 +1912,26 @@ def build_model(
         if not closed:
             log(f"{combo_id}'s project unlocked despite that close error -- queueing it anyway.")
 
+        run.update_combo(
+            combo_id,
+            model_status="built",
+            model_error=None,
+            verify_status="verifying",
+            verify_error=None,
+        )
         problem = validate_saved_model(
             project_path, solver.hfss_type, aedt_version, student_version, graphical,
             vacuum=object_names.get("vacuum"), log=log,
         )
         if problem:
             log(f"{combo_id}: not queueing it -- {problem}")
+            run.update_combo(
+                combo_id,
+                model_status="built",
+                verify_status="failed",
+                verify_error=problem,
+                project_path=project_path,
+            )
             return
 
         object_names = _remember_built_model(
@@ -2182,6 +2198,9 @@ def _remember_built_model(run, combo_id, project_path, object_names,
     run.update_combo(
         combo_id,
         model_status="built",
+        model_error=None,
+        verify_status="done",
+        verify_error=None,
         project_path=project_path,
         object_names=object_names,
         ports=port_names,

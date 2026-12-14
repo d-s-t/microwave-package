@@ -514,7 +514,7 @@ class TestWebappCadPcbOnlyAndMultiport(_RunsRootCase):
             [p["key"] for p in status_data["progress"]["phases"]],
             ["layout", "geometry"],
         )
-        self.assertEqual(status_data["combos"][combo_id], "done,done,skipped,skipped,skipped,skipped,skipped")
+        self.assertEqual(status_data["combos"][combo_id], "done,done,skipped,skipped,skipped,skipped,skipped,skipped")
 
         # /runs.json reports 1/1 done and CAD+PCB-only pill (and preserves PR #160 payload shape).
         runs_payload = self.client.get("/runs.json").get_json()

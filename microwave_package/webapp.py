@@ -92,7 +92,7 @@ def _shown_run(run):
     return run
 
 
-_HFSS_PHASE_KEYS = frozenset({"model", "upload", "analysis", "download", "results"})
+_HFSS_PHASE_KEYS = frozenset({"model", "verify", "upload", "analysis", "download", "results"})
 
 
 def _is_cad_pcb_only(run_or_settings) -> bool:
@@ -2404,7 +2404,7 @@ def combo_details(run_id, combo_id):
         "swept": described(combo.get("params", {})),
         "pinned": described(run.parameter_defaults),
         # Every phase, in order, with the word for what it is doing --
-        # the same seven the row's bar is made of, spelled out.
+        # the same eight the row's bar is made of, spelled out.
         "status": [
             {"label": phase["label"], "what": phase["what"], "state": states[phase["key"]]}
             for phase in run_manager.PHASES
@@ -2414,7 +2414,8 @@ def combo_details(run_id, combo_id):
         # None once its results are in: whatever went wrong before a retry
         # succeeded is history, not something to show beside "Done".
         "error": None if combo.get("post_status") == "done" else (
-            combo.get("post_error") or combo.get("model_error") or combo.get("step_error")),
+            combo.get("post_error") or combo.get("verify_error")
+            or combo.get("model_error") or combo.get("step_error")),
         "results": results,
         "actions": {
             "parts_url": (url_for("combo_parts", run_id=run_id, combo_id=combo_id)

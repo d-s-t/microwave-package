@@ -19,7 +19,7 @@ sweep whose Altium half and SolidWorks half each take a minute now costs
 about as long as the slower of the two rather than their sum.
 
 Each stage records what it is doing on the run as it goes
-(`altium_status`, `step_status`, `model_status`), which is what the run
+(`altium_status`, `step_status`, `model_status`, `verify_status`), which is what the run
 page's per-combination bar is made of. With three programs working on
 three different combinations at once, "what stage is this run in" stops
 having a single answer -- the per-combination record is the answer.
@@ -405,8 +405,14 @@ class _AedtStage:
         if combo.get("task_id"):
             self._log(f"{combo_id} was already handed over (task {combo['task_id']}).")
             return True
-        if combo.get("model_status") != "built":
-            run.update_combo(combo_id, model_status="building")
+        if model_builder.reusable_model(run, combo_id, log=lambda _m: None) is None:
+            run.update_combo(
+                combo_id,
+                model_status="building",
+                model_error=None,
+                verify_status=None,
+                verify_error=None,
+            )
 
         settings = self._settings
         dimensions = eq.read_file(os.path.join(run.combo_dir(combo_id), "dimensions.txt"))
@@ -437,10 +443,12 @@ class _AedtStage:
         )
         if object_names is None:
             # build_model has already said which of its reasons it was.
-            run.update_combo(
-                combo_id, model_status="failed",
-                model_error="AEDT could not make this model ready -- see the run log.",
-            )
+            latest = run.state["combos"].get(combo_id, {})
+            if latest.get("verify_status") != "failed":
+                run.update_combo(
+                    combo_id, model_status="failed",
+                    model_error="AEDT could not make this model ready -- see the run log.",
+                )
             return False
 
         self._handoff(combo_id, object_names)
@@ -627,6 +635,7 @@ BUSY_FIELDS = {
     "altium_status": "running",
     "step_status": "running",
     "model_status": "building",
+    "verify_status": "verifying",
     "post_status": "running",
 }
 

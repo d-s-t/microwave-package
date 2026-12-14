@@ -198,19 +198,21 @@ class TestClearingStaleProgress(unittest.TestCase):
 
     def test_in_flight_markers_are_cleared(self):
         run = FakeRun("c1", altium_status="running", step_status="running",
-                      model_status="building", post_status="running")
+                      model_status="building", verify_status="verifying",
+                      post_status="running")
         stages.clear_stale_progress(run)
         for field in stages.BUSY_FIELDS:
             self.assertIsNone(run.state["combos"]["c1"][field], field)
 
     def test_finished_work_is_left_alone(self):
         run = FakeRun("c1", altium_status="done", step_status="done",
-                      model_status="built", post_status="failed")
+                      model_status="built", verify_status="done", post_status="failed")
         stages.clear_stale_progress(run)
         combo = run.state["combos"]["c1"]
         self.assertEqual(combo["altium_status"], "done")
         self.assertEqual(combo["step_status"], "done")
         self.assertEqual(combo["model_status"], "built")
+        self.assertEqual(combo["verify_status"], "done")
         self.assertEqual(combo["post_status"], "failed")
 
 
@@ -331,6 +333,90 @@ class TestSealingAnIdleLane(unittest.TestCase):
         lane.seal()
         lane.thread.join(timeout=10)
         self.assertFalse(lane.thread.is_alive())
+
+
+class TestAedtStageVerifyProgression(unittest.TestCase):
+    """Live progression through building -> verifying -> done / failed."""
+
+    def _run_with_build(self, validate_fn):
+        import types
+        from unittest import mock
+        from microwave_package.hfss import model_builder
+
+        tmp = tempfile.mkdtemp(prefix="aedt_verify_prog_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        combo_dir = os.path.join(tmp, "c1")
+        os.makedirs(combo_dir, exist_ok=True)
+        with open(os.path.join(combo_dir, "dimensions.txt"), "w", encoding="utf-8") as handle:
+            handle.write('"no_chip"= 0\n')
+
+        snapshots = []
+
+        class RecordingRun:
+            run_id = "run_test"
+            config = {}
+            parameter_defaults = {}
+
+            def __init__(self):
+                self.state = {"combos": {"c1": {"params": {}, "step_paths": {}}}}
+
+            def combo_dir(self, _cid):
+                return combo_dir
+
+            def update_combo(self, combo_id, **fields):
+                self.state["combos"][combo_id].update(fields)
+                snapshots.append(dict(self.state["combos"][combo_id]))
+
+        run = RecordingRun()
+        fake_hfss = mock.MagicMock()
+        fake_hfss.project_name = "run_test__c1"
+        fake_hfss.modeler.object_names = []
+        fake_hfss.boundaries = []
+        fake_hfss.modeler.oeditor.GetObjectsInGroup.return_value = []
+        fake_hfss.odesktop.GetAutoSaveEnabled.return_value = False
+        fake_solver = types.SimpleNamespace(
+            hfss_type="DrivenModal",
+            build_model=lambda *_a, **_k: ({"vacuum": "vacuum"}, ["1"]),
+        )
+        handoff = mock.Mock()
+
+        def observed_validate(*_args, **_kwargs):
+            snapshots.append(("during_validate", dict(run.state["combos"]["c1"])))
+            return validate_fn()
+
+        from microwave_package.hfss import aedt_session
+
+        stage = stages._AedtStage(run, {"solution_type": "DrivenModal"}, handoff, lambda _m: None)
+        with mock.patch.dict(os.environ, {model_builder.AEDT_LOCK_ENV: os.path.join(tmp, "aedt_session.lock")}), \
+                mock.patch("ansys.aedt.core.Hfss", return_value=fake_hfss), \
+                mock.patch.object(model_builder.registry, "for_settings", return_value=fake_solver), \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch.object(aedt_session, "aedt_session_state",
+                                  return_value=aedt_session.AedtSessionState()), \
+                mock.patch.object(model_builder, "validate_saved_model", side_effect=observed_validate):
+            ok = stage.build("c1")
+        return ok, run, snapshots, handoff
+
+    def test_build_then_verify_success_transitions(self):
+        ok, run, snapshots, handoff = self._run_with_build(lambda: None)
+        self.assertTrue(ok)
+        handoff.assert_called_once_with("c1", {"vacuum": "vacuum"})
+        during = next(item[1] for item in snapshots if isinstance(item, tuple) and item[0] == "during_validate")
+        self.assertEqual(during["model_status"], "built")
+        self.assertEqual(during["verify_status"], "verifying")
+        final = run.state["combos"]["c1"]
+        self.assertEqual(final["model_status"], "built")
+        self.assertEqual(final["verify_status"], "done")
+        self.assertIsNone(final["verify_error"])
+
+    def test_verify_failure_keeps_model_built_and_records_verify_failed(self):
+        ok, run, _snapshots, handoff = self._run_with_build(lambda: "dielectric bodies overlap")
+        self.assertFalse(ok)
+        handoff.assert_not_called()
+        final = run.state["combos"]["c1"]
+        self.assertEqual(final["model_status"], "built")
+        self.assertEqual(final["verify_status"], "failed")
+        self.assertEqual(final["verify_error"], "dielectric bodies overlap")
 
 
 if __name__ == "__main__":
