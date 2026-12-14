@@ -2397,6 +2397,18 @@ def _compared_view(entry) -> dict:
     }
 
 
+def _compare_plot_kinds(has_results: bool, smith_options: list, tdr_ready: bool) -> list:
+    """Plot modes offered on the comparison page's Plot section."""
+    kinds = []
+    if has_results:
+        kinds.append({"value": "cartesian", "label": "Cartesian"})
+        if smith_options:
+            kinds.append({"value": "smith", "label": "Smith chart"})
+    if tdr_ready:
+        kinds.append({"value": "tdr", "label": "TDR"})
+    return kinds
+
+
 @app.route("/compare")
 def compare_runs():
     """Several runs on one page: what they were made with and where that
@@ -2412,6 +2424,9 @@ def compare_runs():
     swept = compare.swept_names(runs)
     others = compare.other_names(entries, swept)
     df = compare.combined_results(entries)
+    tdr_df, _ = compare.combined_tdr(entries)
+    tdr_ports = tdr.available_ports(tdr_df) if not tdr_df.empty else []
+    tdr_ready = bool(tdr_ports)
 
     solution_types = list(dict.fromkeys(registry.solution_type_of(r.analysis_settings) for r in runs))
     if len(solution_types) > 1:
@@ -2430,6 +2445,40 @@ def compare_runs():
     table, table_note = compare.side_by_side(df, entries, swept)
     runs_param = ",".join(entry.run_id for entry in entries)
     views = [_compared_view(entry) for entry in entries]
+
+    smith_options = _smith_options(df) if not df.empty else []
+    plot_kinds = _compare_plot_kinds(not df.empty, smith_options, tdr_ready)
+    saved_options = dict((saved or {}).get("options", {}))
+    url_view = request.args.get("view", "").strip()
+    if url_view in ("cartesian", "smith", "tdr"):
+        saved_options["kind"] = url_view
+    url_tdr_port = request.args.get("tdr_port", "").strip()
+    if url_tdr_port:
+        saved_options["tdr_port"] = url_tdr_port
+    url_port = request.args.get("port", "").strip()
+    if url_port:
+        if url_view == "tdr" and not url_tdr_port:
+            saved_options["tdr_port"] = url_port
+        else:
+            saved_options["port"] = url_port
+
+    valid_kinds = [k["value"] for k in plot_kinds]
+    requested_kind = saved_options.get("kind", "")
+    if requested_kind in ("s11", "s22"):
+        requested_kind = "smith"
+    default_plot_kind = (
+        requested_kind if requested_kind in valid_kinds
+        else (valid_kinds[0] if valid_kinds else "cartesian")
+    )
+    valid_smith_ports = [o["value"] for o in smith_options]
+    requested_smith_port = (
+        saved_options.get("kind") if saved_options.get("kind") in ("s11", "s22")
+        else saved_options.get("port", "all")
+    )
+    default_smith_port = requested_smith_port if requested_smith_port in valid_smith_ports else "all"
+    requested_tdr_port = saved_options.get("tdr_port", "all")
+    default_tdr_port = requested_tdr_port if requested_tdr_port in tdr_ports else "all"
+
     return render_template(
         "compare.html",
         entries=views,
@@ -2441,7 +2490,13 @@ def compare_runs():
         unknown_values=(compare.NOT_RECORDED, compare.NOT_APPLICABLE),
         has_results=not df.empty,
         axis_options=plotting.axis_options(df, swept, others) if not df.empty else [],
-        smith_options=_smith_options(df) if not df.empty else [],
+        smith_options=smith_options,
+        plot_kinds=plot_kinds,
+        default_plot_kind=default_plot_kind,
+        default_smith_port=default_smith_port,
+        tdr_ready=tdr_ready,
+        tdr_ports=tdr_ports,
+        default_tdr_port=default_tdr_port,
         default_x=axes["x"],
         default_y=axes["y"],
         default_color=axes["color"] or "",
@@ -2454,7 +2509,7 @@ def compare_runs():
         runs_param=runs_param,
         change_url=url_for("index", compare=runs_param, **({"saved": saved["id"]} if saved else {})) + "#runs",
         saved=saved,
-        saved_options=(saved or {}).get("options", {}),
+        saved_options=saved_options,
         saved_list=saved_compares.listing(),
     )
 
@@ -2560,6 +2615,48 @@ def compare_plot():
     """The comparison's figure, for the axes, filter and theme asked for --
     the comparison page's counterpart of `run_plot`."""
     entries, _ = _compared_runs(request.args)
+    dark = request.args.get("theme") == "dark"
+    if request.args.get("view") == "tdr":
+        scheme = "dark" if dark else "light"
+        tdr_df, missing = compare.combined_tdr(entries)
+        if tdr_df.empty:
+            return Response(
+                tdr._empty_html("None of these runs has TDR data yet.", scheme),
+                mimetype="text/html",
+            )
+        tdr_df = plotting.apply_filters(tdr_df, _plot_filters(request.args))
+        if tdr_df.empty:
+            return Response(
+                tdr._empty_html(
+                    "Every point is filtered out -- tick a value back on to see the plot.",
+                    scheme,
+                ),
+                mimetype="text/html",
+            )
+        port = request.args.get("tdr_port") or request.args.get("port") or "all"
+        note_parts = []
+        if missing:
+            note_parts.append(f"No TDR data yet for {', '.join(missing)}.")
+        missing_port = compare.runs_without_tdr_port(tdr_df, port)
+        if missing_port:
+            port_label = tdr.port_label_from_column(port)
+            note_parts.append(f"No {port_label} TDR data for {', '.join(missing_port)}.")
+        references = {_port_impedance_ohm(entry.run) for entry in entries}
+        reference_ohm = _port_impedance_ohm(entries[0].run) if entries else tdr.DEFAULT_REFERENCE_OHM
+        if len(references) > 1:
+            note_parts.append(
+                f"Reference line uses {reference_ohm:g} ohm (the first run's port impedance)."
+            )
+        return Response(tdr.tdr_html(
+            tdr_df,
+            port=port,
+            reference_ohm=reference_ohm,
+            dark=dark,
+            plotlyjs_src=url_for("plotly_js"),
+            run_colours=plotting.run_colours([entry.name for entry in entries], dark),
+            note=" ".join(note_parts) if note_parts else None,
+        ), mimetype="text/html")
+
     df = compare.combined_results(entries)
     if df.empty:
         return Response(
@@ -2586,7 +2683,6 @@ def compare_plot():
             mimetype="text/html",
         )
 
-    dark = request.args.get("theme") == "dark"
     if request.args.get("view") == "smith":
         # Γ is referenced to each run's own port impedance already, so only
         # the ohm readout depends on it: the first run's is used, and says so.
