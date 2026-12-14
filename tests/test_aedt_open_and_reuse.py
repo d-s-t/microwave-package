@@ -445,13 +445,13 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
 
         fake_open_proj = mock.MagicMock()
         fake_open_proj.GetName.return_value = stem
-        fake_open_proj.GetPath.return_value = os.path.dirname(os.path.abspath(project))
+        fake_open_proj.GetTopDesignList.return_value = ["HFSSDesign1"]
         fake_open_proj.GetActiveDesign.return_value = fake_design
         fake_open_proj.SetActiveDesign.return_value = fake_design
 
         fake_odesktop = mock.MagicMock()
         fake_odesktop.GetProjects.return_value = [fake_open_proj]
-        fake_odesktop.GetProjectList.return_value = [stem]
+        fake_odesktop.GetProjectList.return_value = ["other_inactive_proj", stem]
         fake_odesktop.SetActiveProject.return_value = fake_open_proj
         fake_desktop = mock.MagicMock()
         fake_desktop.odesktop = fake_odesktop
@@ -467,6 +467,9 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["mode"], "gui_activated")
         startfile_mock.assert_not_called()
+        fake_odesktop.GetProjects.assert_not_called()
+        fake_open_proj.GetPath.assert_not_called()
+        fake_open_proj.GetActiveDesign.assert_not_called()
         fake_odesktop.SetActiveProject.assert_called_once_with(stem)
         fake_odesktop.OpenProject.assert_not_called()
         fake_open_proj.SetActiveDesign.assert_called_once_with("HFSSDesign1")
@@ -474,15 +477,14 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         fake_odesktop.RestoreWindow.assert_called_once()
         fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
 
-    def test_open_aedt_state_2c_get_project_list_stem_fallback_and_path_mismatch(self):
+    def test_open_aedt_state_2c_avoids_touching_inactive_projects_and_supports_fallbacks(self):
         project = self._create_project_file()
         stem = os.path.splitext(os.path.basename(project))[0]
         state = AedtSessionState(gui_processes=(GUI_PROC,))
 
-        # 1) When GetProjects() is empty/unimplemented, GetProjectList() stem activates it.
+        # 1) When GetProjectList() has only another project, open without touching GetProjects().
         fake_odesktop = mock.MagicMock()
-        fake_odesktop.GetProjects.return_value = []
-        fake_odesktop.GetProjectList.return_value = [stem]
+        fake_odesktop.GetProjectList.return_value = ["some_other_project"]
         fake_desktop = mock.MagicMock()
         fake_desktop.odesktop = fake_odesktop
 
@@ -492,19 +494,19 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
                 mock.patch("os.startfile", create=True) as startfile_mock:
             resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json()["mode"], "gui_activated")
-        fake_odesktop.SetActiveProject.assert_called_once_with(stem)
-        fake_odesktop.OpenProject.assert_not_called()
+        self.assertEqual(resp.get_json()["mode"], "gui_reused")
+        fake_odesktop.GetProjects.assert_not_called()
+        fake_odesktop.SetActiveProject.assert_not_called()
+        fake_odesktop.OpenProject.assert_called_once_with(os.path.abspath(project))
         startfile_mock.assert_not_called()
 
-        # 2) When GetProjects() reports a different directory with the same stem, do NOT falsely activate.
-        other_proj = mock.MagicMock()
-        other_proj.GetName.return_value = stem
-        other_proj.GetPath.return_value = os.path.join(paths.RUNS_ROOT, "completely_different_dir")
+        # 2) When GetProjectList() is empty, fall back to GetProjects()->GetName() without GetPath().
+        matched_proj = mock.MagicMock()
+        matched_proj.GetName.return_value = stem
         fake_odesktop.reset_mock()
         fake_desktop.reset_mock()
-        fake_odesktop.GetProjects.return_value = [other_proj]
-        fake_odesktop.GetProjectList.return_value = [stem]
+        fake_odesktop.GetProjects.return_value = [matched_proj]
+        fake_odesktop.GetProjectList.return_value = []
 
         with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
                 mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
@@ -512,9 +514,10 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
                 mock.patch("os.startfile", create=True) as startfile_mock:
             resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json()["mode"], "gui_reused")
-        fake_odesktop.SetActiveProject.assert_not_called()
-        fake_odesktop.OpenProject.assert_called_once_with(os.path.abspath(project))
+        self.assertEqual(resp.get_json()["mode"], "gui_activated")
+        matched_proj.GetPath.assert_not_called()
+        fake_odesktop.SetActiveProject.assert_called_once_with(stem)
+        fake_odesktop.OpenProject.assert_not_called()
         startfile_mock.assert_not_called()
 
     def test_open_aedt_state_2d_open_error_still_releases_desktop_and_returns_500(self):

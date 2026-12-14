@@ -516,10 +516,26 @@ def _rank_gui_processes(
 
 
 def _find_open_project_name(odesktop: Any, project_file: str) -> Optional[str]:
-    """Return the AEDT project name if `project_file` is already open in `odesktop`."""
-    abs_target = os.path.abspath(project_file)
-    norm_target = os.path.normcase(os.path.normpath(abs_target))
-    target_stem = os.path.splitext(os.path.basename(abs_target))[0]
+    """Return the AEDT project name if `project_file` is already open in `odesktop`.
+
+    Uses `odesktop.GetProjectList()` first (matching PyAEDT's `Desktop.load_project`)
+    and never invokes `GetPath()` on inactive `oProject` handles, because AEDT
+    logs ``Script macro error: The project is not activated`` when `GetPath()` is
+    called on a non-active project.
+    """
+    target_stem = os.path.splitext(os.path.basename(os.path.abspath(project_file)))[0]
+
+    get_list = getattr(odesktop, "GetProjectList", None)
+    if callable(get_list):
+        try:
+            names = [n for n in list(get_list() or ()) if isinstance(n, str) and n]
+        except Exception:
+            names = []
+        if names:
+            for name in names:
+                if name.lower() == target_stem.lower():
+                    return name
+            return None
 
     get_projects = getattr(odesktop, "GetProjects", None)
     if callable(get_projects):
@@ -527,49 +543,11 @@ def _find_open_project_name(odesktop: Any, project_file: str) -> Optional[str]:
             projects = list(get_projects() or ())
         except Exception:
             projects = []
-        saw_paths = False
         for proj in projects:
             try:
                 name = proj.GetName()
             except Exception:
                 continue
-            if not isinstance(name, str) or not name:
-                continue
-            proj_dir = ""
-            get_path = getattr(proj, "GetPath", None)
-            if callable(get_path):
-                try:
-                    raw_dir = get_path()
-                    if isinstance(raw_dir, str):
-                        proj_dir = raw_dir.strip()
-                except Exception:
-                    proj_dir = ""
-            if proj_dir:
-                saw_paths = True
-                candidate = (
-                    proj_dir
-                    if proj_dir.lower().endswith(".aedt")
-                    else os.path.join(proj_dir, f"{name}.aedt")
-                )
-                if os.path.normcase(os.path.normpath(os.path.abspath(candidate))) == norm_target:
-                    return name
-        if saw_paths:
-            return None
-        for proj in projects:
-            try:
-                name = proj.GetName()
-            except Exception:
-                continue
-            if isinstance(name, str) and name.lower() == target_stem.lower():
-                return name
-
-    get_list = getattr(odesktop, "GetProjectList", None)
-    if callable(get_list):
-        try:
-            names = list(get_list() or ())
-        except Exception:
-            names = []
-        for name in names:
             if isinstance(name, str) and name.lower() == target_stem.lower():
                 return name
 
@@ -638,7 +616,7 @@ def _editor_name_for_design(odesign: Any) -> str:
 
 
 def _focus_project_design(odesktop: Any, proj: Any, log: Callable[[str], None]) -> None:
-    """Activate `proj`'s active (or first) design and focus its editor viewport."""
+    """Activate `proj`'s first (or active) design and focus its editor viewport."""
     if proj is None:
         get_active_proj = getattr(odesktop, "GetActiveProject", None)
         if callable(get_active_proj):
@@ -653,26 +631,31 @@ def _focus_project_design(odesktop: Any, proj: Any, log: Callable[[str], None]) 
         odesign = None
         design_name: Optional[str] = None
 
-        get_active_design = getattr(proj, "GetActiveDesign", None)
-        if callable(get_active_design):
+        # Prefer GetTopDesignList() on the already-activated project rather than
+        # probing GetActiveDesign() before a design is selected.
+        get_top = getattr(proj, "GetTopDesignList", None)
+        if callable(get_top):
             try:
-                candidate = get_active_design()
-            except Exception:
-                candidate = None
-            if candidate is not None:
-                get_name = getattr(candidate, "GetName", None)
-                raw_name = get_name() if callable(get_name) else None
-                if isinstance(raw_name, str) and raw_name:
-                    odesign = candidate
-                    design_name = raw_name
-
-        if design_name is None:
-            get_top = getattr(proj, "GetTopDesignList", None)
-            if callable(get_top):
                 for entry in list(get_top() or ()):
                     if isinstance(entry, str) and entry.strip():
                         design_name = entry.strip().rsplit(";", 1)[-1]
                         break
+            except Exception:
+                design_name = None
+
+        if design_name is None:
+            get_active_design = getattr(proj, "GetActiveDesign", None)
+            if callable(get_active_design):
+                try:
+                    candidate = get_active_design()
+                except Exception:
+                    candidate = None
+                if candidate is not None:
+                    get_name = getattr(candidate, "GetName", None)
+                    raw_name = get_name() if callable(get_name) else None
+                    if isinstance(raw_name, str) and raw_name:
+                        odesign = candidate
+                        design_name = raw_name
 
         if design_name:
             set_active_design = getattr(proj, "SetActiveDesign", None)
