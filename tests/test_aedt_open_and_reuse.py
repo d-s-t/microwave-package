@@ -389,9 +389,17 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
     def test_open_aedt_state_2_gui_aedt_running_opens_new_project_via_pyaedt(self):
         project = self._create_project_file()
         state = AedtSessionState(gui_processes=(GUI_PROC,))
+        fake_design = mock.MagicMock()
+        fake_design.GetDesignType.return_value = "HFSS"
+        fake_proj = mock.MagicMock()
+        fake_proj.GetActiveDesign.return_value = None
+        fake_proj.GetTopDesignList.return_value = ["Inst;HFSSDesign1"]
+        fake_proj.SetActiveDesign.return_value = fake_design
+
         fake_odesktop = mock.MagicMock()
         fake_odesktop.GetProjects.return_value = []
         fake_odesktop.GetProjectList.return_value = []
+        fake_odesktop.OpenProject.return_value = fake_proj
         fake_desktop = mock.MagicMock()
         fake_desktop.odesktop = fake_odesktop
 
@@ -421,6 +429,8 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         )
         fake_odesktop.OpenProject.assert_called_once_with(os.path.abspath(project))
         fake_odesktop.SetActiveProject.assert_not_called()
+        fake_proj.SetActiveDesign.assert_called_once_with("HFSSDesign1")
+        fake_design.SetActiveEditor.assert_called_once_with("3D Modeler")
         fake_odesktop.RestoreWindow.assert_called_once()
         fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
 
@@ -429,13 +439,20 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         stem = os.path.splitext(os.path.basename(project))[0]
         state = AedtSessionState(gui_processes=(GUI_PROC,))
 
+        fake_design = mock.MagicMock()
+        fake_design.GetName.return_value = "HFSSDesign1"
+        fake_design.GetDesignType.return_value = "HFSS"
+
         fake_open_proj = mock.MagicMock()
         fake_open_proj.GetName.return_value = stem
         fake_open_proj.GetPath.return_value = os.path.dirname(os.path.abspath(project))
+        fake_open_proj.GetActiveDesign.return_value = fake_design
+        fake_open_proj.SetActiveDesign.return_value = fake_design
 
         fake_odesktop = mock.MagicMock()
         fake_odesktop.GetProjects.return_value = [fake_open_proj]
         fake_odesktop.GetProjectList.return_value = [stem]
+        fake_odesktop.SetActiveProject.return_value = fake_open_proj
         fake_desktop = mock.MagicMock()
         fake_desktop.odesktop = fake_odesktop
 
@@ -452,6 +469,8 @@ class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
         startfile_mock.assert_not_called()
         fake_odesktop.SetActiveProject.assert_called_once_with(stem)
         fake_odesktop.OpenProject.assert_not_called()
+        fake_open_proj.SetActiveDesign.assert_called_once_with("HFSSDesign1")
+        fake_design.SetActiveEditor.assert_called_once_with("3D Modeler")
         fake_odesktop.RestoreWindow.assert_called_once()
         fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
 

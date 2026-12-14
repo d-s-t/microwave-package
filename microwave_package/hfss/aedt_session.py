@@ -619,6 +619,76 @@ def _attach_gui_desktop(
     raise last_exc
 
 
+def _editor_name_for_design(odesign: Any) -> str:
+    """Return the AEDT editor name to focus for `odesign` (defaults to '3D Modeler')."""
+    get_type = getattr(odesign, "GetDesignType", None)
+    if callable(get_type):
+        try:
+            dtype = get_type()
+        except Exception:
+            dtype = None
+        if isinstance(dtype, str):
+            if dtype in ("HFSS 3D Layout Design", "HFSS3DLayout"):
+                return "Layout"
+            if dtype in ("Circuit Design", "Twin Builder", "Maxwell Circuit", "EMIT"):
+                return "SchematicEditor"
+            if dtype in ("ModelCreation", "RMxprt"):
+                return "Machine"
+    return "3D Modeler"
+
+
+def _focus_project_design(odesktop: Any, proj: Any, log: Callable[[str], None]) -> None:
+    """Activate `proj`'s active (or first) design and focus its editor viewport."""
+    if proj is None:
+        get_active_proj = getattr(odesktop, "GetActiveProject", None)
+        if callable(get_active_proj):
+            try:
+                proj = get_active_proj()
+            except Exception:
+                proj = None
+    if proj is None:
+        return
+
+    try:
+        odesign = None
+        design_name: Optional[str] = None
+
+        get_active_design = getattr(proj, "GetActiveDesign", None)
+        if callable(get_active_design):
+            try:
+                candidate = get_active_design()
+            except Exception:
+                candidate = None
+            if candidate is not None:
+                get_name = getattr(candidate, "GetName", None)
+                raw_name = get_name() if callable(get_name) else None
+                if isinstance(raw_name, str) and raw_name:
+                    odesign = candidate
+                    design_name = raw_name
+
+        if design_name is None:
+            get_top = getattr(proj, "GetTopDesignList", None)
+            if callable(get_top):
+                for entry in list(get_top() or ()):
+                    if isinstance(entry, str) and entry.strip():
+                        design_name = entry.strip().rsplit(";", 1)[-1]
+                        break
+
+        if design_name:
+            set_active_design = getattr(proj, "SetActiveDesign", None)
+            if callable(set_active_design):
+                activated = set_active_design(design_name)
+                if activated is not None:
+                    odesign = activated
+
+        if odesign is not None:
+            set_active_editor = getattr(odesign, "SetActiveEditor", None)
+            if callable(set_active_editor):
+                set_active_editor(_editor_name_for_design(odesign))
+    except Exception as exc:
+        log(f"Could not focus active design editor ({exc}).")
+
+
 def _open_or_activate_in_gui_aedt(
     project_file: str,
     gui_processes: Sequence[AedtProcess],
@@ -645,17 +715,19 @@ def _open_or_activate_in_gui_aedt(
                     f"Project {open_name} is already open in GUI AEDT (PID {proc.pid}); "
                     "activating it."
                 )
-                odesktop.SetActiveProject(open_name)
+                proj = odesktop.SetActiveProject(open_name)
                 mode = "gui_activated"
             else:
                 log(
                     f"Opening {os.path.basename(abs_project)} in already-open GUI AEDT "
                     f"(PID {proc.pid})."
                 )
-                opened = odesktop.OpenProject(abs_project)
-                if opened is False:
+                proj = odesktop.OpenProject(abs_project)
+                if proj is False:
                     raise RuntimeError(f"AEDT refused to open {abs_project}.")
                 mode = "gui_reused"
+
+            _focus_project_design(odesktop, proj, log)
 
             restore = getattr(odesktop, "RestoreWindow", None)
             if callable(restore):
