@@ -248,6 +248,10 @@ def _lid_port_count(values: Dict[str, float]) -> int:
     return int(round(_g(values, "port_count", 2.0)))
 
 
+def _lid_is_bare(values: Dict[str, float]) -> bool:
+    return _g(values, "no_chip", 0.0) > 0.5
+
+
 def _lid_relief_mid_x(values: Dict[str, float], inner_x: float) -> float:
     """X coordinate (mm) for the mid-channel/pocket relief cut and ray probe.
 
@@ -255,17 +259,22 @@ def _lid_relief_mid_x(values: Dict[str, float], inner_x: float) -> float:
     2-port template (`lid_inside.layout.json`). For 6-port and 8-port boards
     (which can be square 36x36 mm where `inner_x / 2` falls inside the chip
     pocket), place the cut midway between the inner feature boundary (chip
-    pocket or perpendicular Relief_Y) and the 1.0 mm deeper launch step.
+    pocket or perpendicular Relief_Y / Relief_Y_Bare) and the 1.0 mm deeper
+    launch step.
     """
     port_count = _lid_port_count(values)
     if port_count <= 2:
         return inner_x / 2.0
-    chip_pocket_x = _g(values, "chip_length", 6.3) / 2.0 + _g(values, "bonding_clearence", 0.6)
-    lo = chip_pocket_x
-    if port_count >= 8:
-        pitch = _g(values, "port_pitch", 8.0)
-        channel = _g(values, "route_width", 1.2)
-        lo = max(lo, (pitch + channel) / 2.0)
+    bare = _lid_is_bare(values)
+    pitch = _g(values, "port_pitch", 8.0)
+    channel = _g(values, "route_width", 1.2)
+    if bare:
+        lo = (pitch + channel) / 2.0
+    else:
+        chip_pocket_x = _g(values, "chip_length", 6.3) / 2.0 + _g(values, "bonding_clearence", 0.6)
+        lo = chip_pocket_x
+        if port_count >= 8:
+            lo = max(lo, (pitch + channel) / 2.0)
     hi = max(lo, inner_x - 1.0)
     return (lo + hi) / 2.0
 
@@ -279,6 +288,7 @@ def lid_layout(values: Dict[str, float], thickness_mm: float,
     from . import screws
 
     port_count = _lid_port_count(values)
+    bare = _lid_is_bare(values)
     pitch = _g(values, "port_pitch", 8.0)
     length = _g(values, "pcb_length", 50.0)
     side = _g(values, "pcb_side", 25.0)
@@ -308,8 +318,9 @@ def lid_layout(values: Dict[str, float], thickness_mm: float,
             Dim("h", (inner, 1.5), (outer, 1.5), "above", 0, port_len),
             Dim("v", (outer - port_len / 2, -port_len / 2), (outer - port_len / 2, port_len / 2), "right", 1, port_len),
             Dim("v", (inner / 2, -channel / 2), (inner / 2, channel / 2), "right", 0, channel),
-            Dim("h", (-3.5, 1.5), (3.5, 1.5), "above", 0, None),
         ]
+        if not bare:
+            inner_face.dims.append(Dim("h", (-3.5, 1.5), (3.5, 1.5), "above", 0, None))
     elif port_count == 6:
         mid_x = _lid_relief_mid_x(values, inner)
         mid_y = (chip_pocket_y + inner_y) / 2.0
@@ -329,8 +340,9 @@ def lid_layout(values: Dict[str, float], thickness_mm: float,
             Dim("h", (-pitch / 2 - port_wid / 2, (inner_y + outer_y) / 2),
                 (pitch / 2 - port_wid / 2, (inner_y + outer_y) / 2), "above", 1, pitch),
             Dim("h", (-half_ry, mid_y), (half_ry, mid_y), "below", 2, pitch + channel),
-            Dim("h", (-chip_pocket_x, 1.5), (chip_pocket_x, 1.5), "above", 0, None),
         ]
+        if not bare:
+            inner_face.dims.append(Dim("h", (-chip_pocket_x, 1.5), (chip_pocket_x, 1.5), "above", 0, None))
     else:
         # 8-port (2+2+2+2 paired windows on all four sides)
         mid_x = _lid_relief_mid_x(values, inner)
@@ -352,8 +364,9 @@ def lid_layout(values: Dict[str, float], thickness_mm: float,
             Dim("v", (pitch / 2, -outer_y), (pitch / 2, outer_y), "left", 1, 2 * outer_y),
             Dim("h", (-pitch / 2 - port_wid / 2, (inner_y + outer_y) / 2),
                 (pitch / 2 - port_wid / 2, (inner_y + outer_y) / 2), "above", 1, pitch),
-            Dim("h", (-chip_pocket_x, 1.5), (chip_pocket_x, 1.5), "above", 0, None),
         ]
+        if not bare:
+            inner_face.dims.append(Dim("h", (-chip_pocket_x, 1.5), (chip_pocket_x, 1.5), "above", 0, None))
     outer_face = View("*Top", "outer", 0.115, 0.125, scale, extent=(length, side))
     if plan is not None:
         (ax, ay), (bx, by) = plan.positions[0], plan.positions[3]
@@ -406,6 +419,7 @@ def relief_sections(values: Dict[str, float], thickness_mm: float, length: float
     h2 = thickness_mm / 2.0
     measured = measured or {}
     port_count = _lid_port_count(values)
+    bare = _lid_is_bare(values)
     pitch = _g(values, "port_pitch", 8.0)
     # The depths themselves are measured off the part (`measure_relief`), not
     # worked out from parameters: the deeper steps are not parameter-driven.
@@ -419,11 +433,12 @@ def relief_sections(values: Dict[str, float], thickness_mm: float, length: float
     g_lateral = (pitch + channel) / 2.0 if port_count >= 8 else 0.0
     h_lateral = pitch / 2.0 if port_count >= 8 else 0.0
     # key, label, axis, cut, section on the sheet, detail on the sheet, circle centre (lateral)
-    sections = (
+    sections = [
         ("sec_g", "G", "v", mid_x, (0.235, 0.212), (0.225, 0.098), g_lateral),
         ("sec_h", "H", "v", inner - 0.5, (0.315, 0.212), (0.290, 0.098), h_lateral),
-        ("sec_k", "K", "h", 2.0, (0.330, 0.158), (0.355, 0.098), -chip / 2.0),
-    )
+    ]
+    if not bare:
+        sections.append(("sec_k", "K", "h", 2.0, (0.330, 0.158), (0.355, 0.098), -chip / 2.0))
     views: List[View] = []
     for index, (key, label, axis, cut, at, detail_at, lateral) in enumerate(sections):
         view = View("*Bottom", key, at[0], at[1], scale, section_of="inner",
@@ -850,13 +865,15 @@ def measure_relief(model, inner: float,
 
     vals = values or {}
     port_count = _lid_port_count(vals)
+    bare = _lid_is_bare(vals)
     channel_x = _lid_relief_mid_x(vals, inner)
     end_z = _g(vals, "port_pitch", 8.0) / 2.0 if port_count >= 8 else 0.0
     found = {
         "channel": floor(channel_x, 0.0),          # mid-way along the channel / fanout relief pocket
         "end": floor(inner - 0.5, end_z),          # its last millimetre, before the connector pocket
-        "pocket": floor(2.0, 2.0),                 # the chip pocket, clear of the channel
     }
+    if not bare:
+        found["pocket"] = floor(2.0, 2.0)          # the chip pocket, clear of the channel
     return {k: v for k, v in found.items() if v is not None and v > 0}
 
 
