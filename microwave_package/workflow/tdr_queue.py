@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
-from ..hfss import model_builder, registry
+from ..hfss import aedt_session, model_builder, registry
 from ..hfss.driven import tdr
 from . import stages
 from .run_manager import Run
@@ -98,19 +98,17 @@ def extract_combo_tdr(
     """Open one solved ``.aedt`` under the AEDT lock, extract TDR, close with ``save=False``."""
     from ansys.aedt.core import Hfss
 
-    kwargs = {
-        "project": project_file,
-        "version": model_builder.aedt_version_for(analysis_settings.get("aedt_version")),
-        "new_desktop": False,
-        "student_version": analysis_settings.get("student_version", True),
-        "non_graphical": True,
-        "remove_lock": True,
-    }
     design_name = model_builder.design_name_in_project(project_file)
-    if design_name:
-        kwargs["design"] = design_name
-    if solution_type:
-        kwargs["solution_type"] = solution_type
+    kwargs = aedt_session.hfss_open_kwargs(
+        project=project_file,
+        aedt_version=analysis_settings.get("aedt_version"),
+        student_version=analysis_settings.get("student_version", True),
+        graphical=bool(analysis_settings.get("graphical", False)),
+        solution_type=solution_type,
+        design=design_name,
+        remove_lock=True,
+        log=log,
+    )
 
     hfss = Hfss(**kwargs)
     try:

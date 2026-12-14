@@ -1,0 +1,506 @@
+"""Tests for GitHub Issue #163: AEDT GUI session reuse and 'Open in AEDT'.
+
+All tests mock PyAEDT and OS process inspection / os.startfile so nothing
+touches or disturbs any live AEDT window on the host machine.
+
+Run: python -m unittest tests/test_aedt_open_and_reuse.py
+"""
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from microwave_package import paths, pipeline, webapp
+from microwave_package.design.sweep import SweepParameter
+from microwave_package.hfss import aedt_session, model_builder
+from microwave_package.hfss.aedt_session import AedtProcess, AedtSessionState
+from microwave_package.hfss.driven import tdr
+from microwave_package.workflow import postprocess, tdr_queue
+from microwave_package.workflow.run_manager import Run
+
+ROOT = Path(__file__).resolve().parent.parent
+
+GUI_PROC = AedtProcess(
+    pid=4812,
+    name="ansysedtsv.exe",
+    cmdline=(r"C:\Program Files\ANSYS Inc\v252\AnsysEM\ansysedtsv.exe", r"D:\runs\run__default.aedt"),
+    non_graphical=False,
+    student_version=True,
+    grpc_port=None,
+)
+
+HEADLESS_PROC = AedtProcess(
+    pid=9001,
+    name="ansysedtsv.exe",
+    cmdline=(r"C:\Program Files\ANSYS Inc\v252\AnsysEM\ansysedtsv.exe", "-ng", "-grpcsrv", "50052"),
+    non_graphical=True,
+    student_version=True,
+    grpc_port=50052,
+)
+
+LOCK_HOLDER_SCRIPT = """
+import os, sys, time
+from microwave_package.hfss import model_builder
+
+@model_builder.one_aedt_at_a_time
+def hold(seconds):
+    print("held", os.getpid(), flush=True)
+    time.sleep(seconds)
+
+hold(float(sys.argv[1]))
+"""
+
+
+def _fake_psutil_proc(pid, name, cmdline):
+    proc = mock.MagicMock()
+    proc.info = {"pid": pid, "name": name, "cmdline": cmdline}
+    proc.cmdline.return_value = cmdline
+    proc.name.return_value = name
+    return proc
+
+
+class TestAedtSessionDetection(unittest.TestCase):
+    def test_distinguishes_gui_vs_headless_and_ignores_ng_in_paths(self):
+        procs = [
+            _fake_psutil_proc(
+                4812,
+                "ansysedtsv.exe",
+                [r"C:\Program Files\ANSYS Inc\v252\AnsysEM\ansysedtsv.exe", r"D:\runs\long-ng-trace\r__c.aedt"],
+            ),
+            _fake_psutil_proc(
+                9001,
+                "ansysedtsv.exe",
+                [r"C:\Program Files\ANSYS Inc\v252\AnsysEM\ansysedtsv.exe", "-ng", "-grpcsrv", "127.0.0.1:50052"],
+            ),
+            _fake_psutil_proc(
+                9002,
+                "ansysedt.exe",
+                [r"C:\Program Files\ANSYS Inc\v252\AnsysEM\ansysedt.exe", "-NonGraphical", "-grpcsrv=50053"],
+            ),
+            _fake_psutil_proc(1234, "python.exe", ["python.exe", "webapp.py"]),
+        ]
+        with mock.patch("psutil.process_iter", return_value=procs):
+            all_state = aedt_session.aedt_session_state(version="2025.2", student_version=None)
+            sv_state = aedt_session.aedt_session_state(version="2025.2", student_version=True)
+            full_state = aedt_session.aedt_session_state(version="2025.2", student_version=False)
+            other_ver = aedt_session.aedt_session_state(version="2024.1", student_version=None)
+
+        self.assertEqual([p.pid for p in all_state.gui_processes], [4812])
+        self.assertEqual([p.pid for p in all_state.headless_processes], [9001, 9002])
+        self.assertEqual(all_state.headless_processes[0].grpc_port, 50052)
+        self.assertEqual(all_state.headless_processes[1].grpc_port, 50053)
+        self.assertTrue(all_state.has_gui)
+        self.assertTrue(all_state.has_headless)
+        self.assertFalse(all_state.headless_only)
+
+        self.assertEqual([p.pid for p in sv_state.gui_processes], [4812])
+        self.assertEqual([p.pid for p in sv_state.headless_processes], [9001])
+
+        self.assertEqual(full_state.gui_processes, ())
+        self.assertEqual([p.pid for p in full_state.headless_processes], [9002])
+        self.assertTrue(full_state.headless_only)
+
+        self.assertFalse(other_ver.any_running)
+
+    def test_fallback_to_pyaedt_active_sessions_when_psutil_fails(self):
+        def fake_active_sessions(version=None, student_version=False, non_graphical=None):
+            if student_version and non_graphical is False:
+                return {4812: 50051}
+            if student_version and non_graphical is True:
+                return {9001: 50052}
+            return {}
+
+        with mock.patch.object(aedt_session, "_list_via_psutil", side_effect=ImportError("no psutil")), \
+                mock.patch("ansys.aedt.core.desktop.active_sessions", side_effect=fake_active_sessions):
+            state = aedt_session.aedt_session_state(version="2025.2", student_version=True)
+
+        self.assertEqual([p.pid for p in state.gui_processes], [4812])
+        self.assertEqual(state.gui_processes[0].grpc_port, 50051)
+        self.assertEqual([p.pid for p in state.headless_processes], [9001])
+        self.assertEqual(state.headless_processes[0].grpc_port, 50052)
+
+
+class TestReuseOpenGuiAedt(unittest.TestCase):
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self.tmp = tempfile.mkdtemp(prefix="aedt_reuse_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        lock_file = os.path.join(self.tmp, "aedt_session.lock")
+        patcher = mock.patch.dict(os.environ, {model_builder.AEDT_LOCK_ENV: lock_file})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_resolve_non_graphical_reuses_gui_and_defaults_headless_otherwise(self):
+        messages = []
+        with mock.patch.object(aedt_session, "aedt_session_state",
+                               return_value=AedtSessionState(gui_processes=(GUI_PROC,))):
+            self.assertFalse(
+                aedt_session.resolve_non_graphical(
+                    graphical=False, version="2025.2", student_version=True, log=messages.append
+                )
+            )
+        self.assertTrue(any("4812" in m for m in messages), messages)
+
+        with mock.patch.object(aedt_session, "aedt_session_state",
+                               return_value=AedtSessionState(headless_processes=(HEADLESS_PROC,))):
+            self.assertTrue(
+                aedt_session.resolve_non_graphical(graphical=False, version="2025.2", student_version=True)
+            )
+            self.assertFalse(
+                aedt_session.resolve_non_graphical(graphical=True, version="2025.2", student_version=True)
+            )
+
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=AedtSessionState()):
+            self.assertTrue(
+                aedt_session.resolve_non_graphical(graphical=False, version="2025.2", student_version=True)
+            )
+
+    def test_validate_saved_model_reuses_gui_and_closes_only_its_project(self):
+        proj = os.path.join(self.tmp, "run_1__c1.aedt")
+        with open(proj, "w", encoding="utf-8") as handle:
+            handle.write("$begin 'HFSSModel'\n\tName='HFSSDesign1'\n$end 'HFSSModel'\n")
+
+        fake_hfss = mock.MagicMock()
+        fake_hfss.project_name = "run_1__c1"
+        fake_hfss.modeler.object_names = []
+        fake_hfss.modeler.solid_objects = []
+        fake_hfss.modeler.oeditor.GetObjectsInGroup.return_value = []
+        fake_hfss.validate_simple.return_value = True
+
+        for has_gui, expected_ng in ((True, False), (False, True)):
+            state = AedtSessionState(gui_processes=(GUI_PROC,)) if has_gui else AedtSessionState()
+            fake_hfss.reset_mock()
+            with mock.patch("ansys.aedt.core.Hfss", return_value=fake_hfss) as hfss_cls, \
+                    mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                    mock.patch.object(aedt_session, "aedt_session_state", return_value=state):
+                err = model_builder.validate_saved_model(
+                    proj, "DrivenModal", "2025.2", student_version=True, graphical=False, log=lambda _m: None
+                )
+            self.assertIsNone(err)
+            kwargs = hfss_cls.call_args.kwargs
+            self.assertEqual(kwargs["non_graphical"], expected_ng)
+            self.assertFalse(kwargs["new_desktop"])
+            self.assertFalse(kwargs["close_on_exit"])
+            fake_hfss.close_project.assert_called_once_with(name="run_1__c1", save=False)
+            fake_hfss.release_desktop.assert_not_called()
+
+    def test_build_model_reuses_open_gui_aedt_and_leaves_desktop_open(self):
+        combo_dir = os.path.join(self.tmp, "c1")
+        os.makedirs(combo_dir)
+        run = types.SimpleNamespace(
+            run_id="run_1",
+            config={},
+            state={"combos": {"c1": {}}},
+            combo_dir=lambda _cid: combo_dir,
+            update_combo=lambda *_a, **_k: None,
+        )
+        fake_hfss = mock.MagicMock()
+        fake_hfss.project_name = "run_1__c1"
+        fake_hfss.modeler.object_names = []
+        fake_hfss.boundaries = []
+        fake_hfss.modeler.oeditor.GetObjectsInGroup.return_value = []
+        fake_hfss.odesktop.GetAutoSaveEnabled.return_value = False
+
+        fake_solver = types.SimpleNamespace(
+            hfss_type="DrivenModal",
+            build_model=lambda *_a, **_k: ({"vacuum": "vacuum"}, ["1"]),
+        )
+        for has_gui, expected_ng in ((True, False), (False, True)):
+            state = AedtSessionState(gui_processes=(GUI_PROC,)) if has_gui else AedtSessionState()
+            fake_hfss.reset_mock()
+            with mock.patch("ansys.aedt.core.Hfss", return_value=fake_hfss) as hfss_cls, \
+                    mock.patch.object(model_builder.registry, "for_settings", return_value=fake_solver), \
+                    mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                    mock.patch.object(model_builder, "validate_saved_model", return_value=None), \
+                    mock.patch.object(aedt_session, "aedt_session_state", return_value=state):
+                result = model_builder.build_model(
+                    "c1", {}, "", run, {"solution_type": "DrivenModal"}, "2025.2",
+                    student_version=True, graphical=False, log=lambda _m: None,
+                )
+            self.assertEqual(result, {"vacuum": "vacuum"})
+            kwargs = hfss_cls.call_args.kwargs
+            self.assertEqual(kwargs["non_graphical"], expected_ng)
+            self.assertFalse(kwargs["new_desktop"])
+            self.assertFalse(kwargs["close_on_exit"])
+            fake_hfss.close_project.assert_called_once_with(name="run_1__c1", save=True)
+            fake_hfss.release_desktop.assert_not_called()
+
+    def test_postprocess_task_reuses_open_gui_aedt(self):
+        fake_hfss = mock.MagicMock()
+        fake_hfss.project_name = "run_1__c1"
+        fake_hfss.setup_names = ["Setup1"]
+        fake_solver = types.SimpleNamespace(value="DrivenModal", read_results=lambda *_a, **_k: [{"freq_ghz": 5.0}])
+        task = {
+            "project_file": os.path.join(self.tmp, "run_1__c1.aedt"),
+            "output_dir": self.tmp,
+            "solution_type": "DrivenModal",
+            "design_name": "HFSSDesign1",
+        }
+        for has_gui, expected_ng in ((True, False), (False, True)):
+            state = AedtSessionState(gui_processes=(GUI_PROC,)) if has_gui else AedtSessionState()
+            fake_hfss.reset_mock()
+            with mock.patch("ansys.aedt.core.Hfss", return_value=fake_hfss) as hfss_cls, \
+                    mock.patch.object(postprocess.registry, "get", return_value=fake_solver), \
+                    mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                    mock.patch.object(aedt_session, "aedt_session_state", return_value=state):
+                out = postprocess.postprocess_task(
+                    task, aedt_version="2025.2", student_version=True, graphical=False, log=lambda _m: None
+                )
+            self.assertEqual(out["row_count"], 1)
+            kwargs = hfss_cls.call_args.kwargs
+            self.assertEqual(kwargs["non_graphical"], expected_ng)
+            self.assertFalse(kwargs["new_desktop"])
+            self.assertFalse(kwargs["close_on_exit"])
+            fake_hfss.close_project.assert_called_once_with(name="run_1__c1", save=True)
+            fake_hfss.release_desktop.assert_not_called()
+
+    def test_extract_combo_tdr_reuses_open_gui_aedt(self):
+        proj = os.path.join(self.tmp, "run_1__c1.aedt")
+        with open(proj, "w", encoding="utf-8") as handle:
+            handle.write("$begin 'HFSSModel'\n\tName='HFSSDesign1'\n$end 'HFSSModel'\n")
+        fake_hfss = mock.MagicMock()
+        fake_hfss.project_name = "run_1__c1"
+
+        with mock.patch("ansys.aedt.core.Hfss", return_value=fake_hfss) as hfss_cls, \
+                mock.patch.object(tdr, "extract_and_save_tdr", return_value="ok"), \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch.object(aedt_session, "aedt_session_state",
+                                  return_value=AedtSessionState(gui_processes=(GUI_PROC,))):
+            tdr_queue.extract_combo_tdr(
+                proj, self.tmp, {"aedt_version": "2025.2", "student_version": True, "graphical": False},
+                "DrivenModal", log=lambda _m: None,
+            )
+        kwargs = hfss_cls.call_args.kwargs
+        self.assertFalse(kwargs["non_graphical"])
+        self.assertFalse(kwargs["new_desktop"])
+        self.assertFalse(kwargs["close_on_exit"])
+        fake_hfss.close_project.assert_called_once_with(name="run_1__c1", save=False)
+        fake_hfss.release_desktop.assert_not_called()
+
+
+class TestShutdownHeadlessSafety(unittest.TestCase):
+    def test_never_touches_gui_processes(self):
+        with mock.patch.object(aedt_session, "_release_headless_via_pyaedt") as release_mock:
+            ok = aedt_session.shutdown_headless_aedt([GUI_PROC], version="2025.2", log=lambda _m: None)
+        self.assertTrue(ok)
+        release_mock.assert_not_called()
+
+    def test_detaches_without_closing_if_pyaedt_connects_to_different_pid(self):
+        fake_desktop = mock.MagicMock()
+        fake_desktop.aedt_process_id = GUI_PROC.pid  # wrong PID!
+        with mock.patch("ansys.aedt.core.desktop.Desktop", return_value=fake_desktop), \
+                mock.patch("ansys.aedt.core.desktop._desktop_sessions", {}):
+            aedt_session._release_headless_via_pyaedt(HEADLESS_PROC, version="2025.2", log=lambda _m: None)
+        fake_desktop.release_desktop.assert_called_once_with(close_projects=False, close_on_exit=False)
+
+    def test_graceful_shutdown_closes_matching_headless_and_clears_cache(self):
+        fake_desktop = mock.MagicMock()
+        fake_desktop.aedt_process_id = HEADLESS_PROC.pid
+        sessions = {HEADLESS_PROC.pid: fake_desktop}
+        with mock.patch("ansys.aedt.core.desktop.Desktop", return_value=fake_desktop), \
+                mock.patch("ansys.aedt.core.desktop._desktop_sessions", sessions), \
+                mock.patch.object(aedt_session, "_wait_for_pid_exit", return_value=True):
+            ok = aedt_session.shutdown_headless_aedt([HEADLESS_PROC], version="2025.2", log=lambda _m: None)
+        self.assertTrue(ok)
+        fake_desktop.release_desktop.assert_called_once_with(close_projects=True, close_on_exit=True)
+        self.assertNotIn(HEADLESS_PROC.pid, sessions)
+
+    def test_falls_back_to_terminate_if_graceful_times_out(self):
+        fake_psutil_proc = mock.MagicMock()
+        with mock.patch.object(aedt_session, "_release_headless_via_pyaedt"), \
+                mock.patch.object(aedt_session, "_wait_for_pid_exit", side_effect=[False, True]), \
+                mock.patch.object(aedt_session, "_is_still_headless_aedt", return_value=True), \
+                mock.patch("psutil.Process", return_value=fake_psutil_proc):
+            ok = aedt_session.shutdown_headless_aedt([HEADLESS_PROC], version="2025.2", log=lambda _m: None)
+        self.assertTrue(ok)
+        fake_psutil_proc.terminate.assert_called_once()
+
+
+class TestComboProjectFileAndOpenInAedt(unittest.TestCase):
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        saved_runs = paths.RUNS_ROOT
+        paths.RUNS_ROOT = tempfile.mkdtemp(prefix="runs_open_aedt_")
+        self.addCleanup(setattr, paths, "RUNS_ROOT", saved_runs)
+        self.addCleanup(shutil.rmtree, paths.RUNS_ROOT, ignore_errors=True)
+
+        lock_dir = tempfile.mkdtemp(prefix="aedt_lock_open_")
+        self.addCleanup(shutil.rmtree, lock_dir, ignore_errors=True)
+        self.lock_file = os.path.join(lock_dir, "aedt_session.lock")
+        patcher = mock.patch.dict(os.environ, {model_builder.AEDT_LOCK_ENV: self.lock_file})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.client = webapp.app.test_client()
+        self.run = Run.create(
+            [SweepParameter(name="pedestal_depth", values=[0.0])],
+            dict(pipeline.DEFAULT_ANALYSIS_SETTINGS),
+        )
+        self.combo_id = next(iter(self.run.state["combos"]))
+
+    def _create_project_file(self, filename=None):
+        cdir = self.run.combo_dir(self.combo_id)
+        name = filename or f"{self.run.run_id}__{self.combo_id}.aedt"
+        path = os.path.join(cdir, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("$begin 'AnsoftProject'\n$end 'AnsoftProject'\n")
+        return path
+
+    def test_combo_project_file_uses_combo_path_without_creating_folders_and_falls_back(self):
+        # Before the combo directory exists, _combo_project_file must NOT create it.
+        combo_path = self.run.combo_path(self.combo_id)
+        self.assertFalse(os.path.exists(combo_path))
+        self.assertIsNone(webapp._combo_project_file(self.run, self.combo_id))
+        self.assertFalse(os.path.exists(combo_path))
+
+        # Fallback to any .aedt in combo_path works even on a run object with only combo_path.
+        custom = self._create_project_file("renamed_project.aedt")
+        minimal_run = types.SimpleNamespace(
+            run_id=self.run.run_id,
+            state=self.run.state,
+            combo_path=self.run.combo_path,
+        )
+        self.assertEqual(webapp._combo_project_file(minimal_run, self.combo_id), custom)
+
+    def test_open_aedt_state_1_no_aedt_running_launches_gui(self):
+        project = self._create_project_file()
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=AedtSessionState()), \
+                mock.patch.object(aedt_session, "shutdown_headless_aedt") as shutdown_mock, \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["path"], project)
+        self.assertEqual(data["mode"], "launched_gui")
+        shutdown_mock.assert_not_called()
+        startfile_mock.assert_called_once_with(project)
+
+    def test_open_aedt_state_2_gui_aedt_running_opens_in_existing_gui(self):
+        project = self._create_project_file()
+        state = AedtSessionState(gui_processes=(GUI_PROC,))
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
+                mock.patch.object(aedt_session, "shutdown_headless_aedt") as shutdown_mock, \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "existing_gui")
+        shutdown_mock.assert_not_called()
+        startfile_mock.assert_called_once_with(project)
+
+    def test_open_aedt_state_3_idle_headless_shuts_down_then_opens_gui(self):
+        project = self._create_project_file()
+        state = AedtSessionState(headless_processes=(HEADLESS_PROC,))
+        events = []
+
+        def fake_shutdown(procs, version=None, log=None):
+            events.append(("shutdown", [p.pid for p in procs]))
+            return True
+
+        def fake_startfile(path):
+            events.append(("startfile", path))
+
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
+                mock.patch.object(aedt_session, "shutdown_headless_aedt", side_effect=fake_shutdown), \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch("os.startfile", side_effect=fake_startfile, create=True):
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "restarted_gui")
+        self.assertEqual(events, [("shutdown", [HEADLESS_PROC.pid]), ("startfile", project)])
+
+    def test_open_aedt_state_3b_headless_shutdown_failure_returns_500_not_200(self):
+        self._create_project_file()
+        state = AedtSessionState(headless_processes=(HEADLESS_PROC,))
+        with mock.patch.object(aedt_session, "aedt_session_state", return_value=state), \
+                mock.patch.object(aedt_session, "shutdown_headless_aedt", return_value=False), \
+                mock.patch.object(model_builder, "aedt_version_for", return_value="2025.2"), \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+
+        self.assertEqual(resp.status_code, 500)
+        data = resp.get_json()
+        self.assertFalse(data["ok"])
+        self.assertIn("9001", data["error"])
+        startfile_mock.assert_not_called()
+
+    def test_open_aedt_state_4_busy_in_another_thread_returns_409(self):
+        self._create_project_file()
+        acquired = threading.Event()
+        release = threading.Event()
+
+        @model_builder.one_aedt_at_a_time
+        def busy_job():
+            acquired.set()
+            release.wait(timeout=5.0)
+
+        worker = threading.Thread(target=busy_job)
+        worker.start()
+        try:
+            self.assertTrue(acquired.wait(timeout=5.0))
+            with mock.patch.object(aedt_session, "shutdown_headless_aedt") as shutdown_mock, \
+                    mock.patch("os.startfile", create=True) as startfile_mock:
+                resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+
+        self.assertEqual(resp.status_code, 409)
+        data = resp.get_json()
+        self.assertFalse(data["ok"])
+        self.assertIn("busy", data["error"].lower())
+        shutdown_mock.assert_not_called()
+        startfile_mock.assert_not_called()
+
+    def test_open_aedt_state_4_busy_in_another_process_returns_409(self):
+        self._create_project_file()
+        env = dict(os.environ, PYTHONPATH=str(ROOT))
+        proc = subprocess.Popen(
+            [sys.executable, "-c", LOCK_HOLDER_SCRIPT, "5.0"],
+            cwd=str(ROOT), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+        def stop():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+            proc.stderr.close()
+        self.addCleanup(stop)
+
+        line = proc.stdout.readline().split()
+        self.assertEqual(line[:1], ["held"], proc.stderr.read() if line[:1] != ["held"] else "")
+        holder_pid = line[1]
+
+        with mock.patch.object(aedt_session, "shutdown_headless_aedt") as shutdown_mock, \
+                mock.patch("os.startfile", create=True) as startfile_mock:
+            resp = self.client.post(f"/runs/{self.run.run_id}/combos/{self.combo_id}/open-aedt")
+
+        self.assertEqual(resp.status_code, 409)
+        data = resp.get_json()
+        self.assertFalse(data["ok"])
+        self.assertIn("busy", data["error"].lower())
+        self.assertIn(holder_pid, data["error"])
+        shutdown_mock.assert_not_called()
+        startfile_mock.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

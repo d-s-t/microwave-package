@@ -13,6 +13,7 @@ solver rather than branched on. See registry.py for that contract.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import functools
 import inspect
@@ -31,7 +32,7 @@ from ansys_analyze_common import queue_common
 
 from ..design import equations as eq
 from ..workflow import queue_hold
-from . import registry
+from . import aedt_session, registry
 
 logger = logging.getLogger("microwave_package")
 
@@ -222,6 +223,64 @@ def _log_of(fn, args, kwargs) -> Callable[[str], None]:
     except TypeError:
         log = None
     return log if callable(log) else logger.info
+
+
+class AedtBusyError(RuntimeError):
+    """Raised when a non-blocking AEDT check finds AEDT currently in use."""
+
+    def __init__(self, holder: str):
+        self.holder = holder
+        super().__init__(
+            f"AEDT is currently busy with a background job ({holder}). "
+            "Try again once it finishes."
+        )
+
+
+@contextlib.contextmanager
+def try_aedt_lock(name: str):
+    """Acquire AEDT_LOCK and the cross-process AEDT file lock without waiting.
+
+    Raises `AedtBusyError` immediately if another thread in this process or
+    another process on this PC currently holds the AEDT lock.
+    """
+    global _aedt_depth, _aedt_lock_fd
+    if not AEDT_LOCK.acquire(blocking=False):
+        raise AedtBusyError(_holder_text(aedt_lock_path()))
+    acquired_file = False
+    try:
+        if _aedt_depth == 0:
+            path = aedt_lock_path()
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                if not _try_file_lock(fd):
+                    holder = _holder_text(path)
+                    raise AedtBusyError(holder)
+                info = json.dumps({
+                    "pid": os.getpid(),
+                    "function": name,
+                    "since": time.strftime("%H:%M:%S"),
+                }).encode("utf-8")
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+                os.write(fd, info[:_AEDT_INFO_BYTES])
+                _aedt_lock_fd = fd
+                acquired_file = True
+            except BaseException:
+                os.close(fd)
+                raise
+        _aedt_depth += 1
+        try:
+            yield
+        finally:
+            _aedt_depth -= 1
+            if _aedt_depth == 0 and acquired_file:
+                fd, _aedt_lock_fd = _aedt_lock_fd, None
+                _release_file_lock(fd)
+    finally:
+        AEDT_LOCK.release()
 
 
 def one_aedt_at_a_time(fn):
@@ -1600,19 +1659,21 @@ def build_model(
     solver = registry.for_settings(analysis_settings)
 
     hfss = Hfss(
-        project=project_path,
-        version=aedt_version_for(aedt_version),
-        solution_type=solver.hfss_type,
-        new_desktop=False,
-        student_version=student_version,
-        non_graphical=not graphical,
-        # A run that died with its project open leaves an .aedt.lock behind,
-        # and PyAEDT refuses to reopen a locked project -- which would make
-        # that combo unresumable forever. The lock is only reached when the
-        # project is NOT already open in this session (PyAEDT attaches to it
-        # instead when it is), and these projects live in the run's own
-        # folder where nothing else opens them, so a lock here is a leftover.
-        remove_lock=True,
+        **aedt_session.hfss_open_kwargs(
+            project=project_path,
+            aedt_version=aedt_version,
+            student_version=student_version,
+            graphical=graphical,
+            solution_type=solver.hfss_type,
+            # A run that died with its project open leaves an .aedt.lock behind,
+            # and PyAEDT refuses to reopen a locked project -- which would make
+            # that combo unresumable forever. The lock is only reached when the
+            # project is NOT already open in this session (PyAEDT attaches to it
+            # instead when it is), and these projects live in the run's own
+            # folder where nothing else opens them, so a lock here is a leftover.
+            remove_lock=True,
+            log=log,
+        )
     )
     odesktop = hfss.odesktop
     autosave_was_on = _pause_autosave(odesktop, log)
@@ -1816,14 +1877,17 @@ def validate_saved_model(project_path: str, solution_type: str,
     """
     from ansys.aedt.core import Hfss
 
-    kwargs = dict(
-        project=project_path, version=aedt_version_for(aedt_version),
-        solution_type=solution_type, new_desktop=False, student_version=student_version,
-        non_graphical=not graphical, remove_lock=True,
-    )
     design = design_name_in_project(project_path)
-    if design:
-        kwargs["design"] = design
+    kwargs = aedt_session.hfss_open_kwargs(
+        project=project_path,
+        aedt_version=aedt_version,
+        student_version=student_version,
+        graphical=graphical,
+        solution_type=solution_type,
+        design=design,
+        remove_lock=True,
+        log=log,
+    )
     hfss = None
     try:
         hfss = Hfss(**kwargs)

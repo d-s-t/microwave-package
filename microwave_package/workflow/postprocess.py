@@ -29,8 +29,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ansys_analyze_common import queue_common
 
-from ..hfss import registry
-from ..hfss.model_builder import aedt_version_for, close_project_safely, one_aedt_at_a_time
+from ..hfss import aedt_session, registry
+from ..hfss.model_builder import close_project_safely, one_aedt_at_a_time
 from . import field_images, resilient_io
 
 logger = logging.getLogger("microwave_package")
@@ -55,22 +55,19 @@ def postprocess_task(
     paths (see queue_common.resolve_path)."""
     from ansys.aedt.core import Hfss
 
-    kwargs = dict(
-        project=task["project_file"],
-        version=aedt_version_for(aedt_version),
-        new_desktop=False,
-        student_version=student_version,
-        non_graphical=not graphical,
-    )
-    if task.get("design_name"):
-        kwargs["design"] = task["design_name"]
-    if task.get("solution_type"):
-        kwargs["solution_type"] = task["solution_type"]
-
     # As in build_model: with the cross-process lock nothing else has this
     # project open, so a lock file here is a leftover of a crashed read-out,
     # and refusing to open it would make the combination unresumable.
-    kwargs["remove_lock"] = True
+    kwargs = aedt_session.hfss_open_kwargs(
+        project=task["project_file"],
+        aedt_version=aedt_version,
+        student_version=student_version,
+        graphical=graphical,
+        solution_type=task.get("solution_type"),
+        design=task.get("design_name"),
+        remove_lock=True,
+        log=log,
+    )
 
     hfss = Hfss(**kwargs)
     try:

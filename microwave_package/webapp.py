@@ -42,7 +42,7 @@ from . import paths, pipeline, pipeline_child
 from .design import parameter_meta
 from .design import equations as eq
 from .design.sweep import SweepParameter, expand_values, split_swept_and_fixed
-from .hfss import model_builder, registry, viewer_parts
+from .hfss import aedt_session, model_builder, registry, viewer_parts
 from .hfss.driven import ports, tdr
 from .hfss.driven import windows as fine_windows
 # The chip |E| heatmap is an eigenmode picture end to end -- the export,
@@ -1553,20 +1553,38 @@ def _run_disk_usage(run) -> int:
 def _combo_project_file(run, combo_id: str) -> Optional[str]:
     """The .aedt project for a combination, once one has been built (it is
     created when the model is queued, so it exists from `queue_status` on).
-    Falls back to any .aedt in the combo folder if the naming ever drifts."""
-    candidate = model_builder.project_file_for(run, combo_id)
-    if os.path.exists(candidate):
-        return candidate
-    matches = sorted(glob.glob(os.path.join(run.combo_dir(combo_id), "*.aedt")))
-    return matches[0] if matches else None
+    Uses `run.combo_path(combo_id)` so read-only lookups never create empty
+    combo folders, and falls back to any .aedt in the combo folder if the
+    naming ever drifts."""
+    combo = run.state.get("combos", {}).get(combo_id, {})
+    candidate_dirs = []
+    analysis_dir = combo.get("analysis_dir")
+    if analysis_dir and os.path.isdir(analysis_dir):
+        candidate_dirs.append(analysis_dir)
+    combo_path = run.combo_path(combo_id)
+    if os.path.isdir(combo_path) and combo_path not in candidate_dirs:
+        candidate_dirs.append(combo_path)
+
+    for folder in candidate_dirs:
+        for name in (f"{combo_id}.aedt", f"{run.run_id}__{combo_id}.aedt"):
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate):
+                return candidate
+        matches = sorted(glob.glob(os.path.join(folder, "*.aedt")))
+        if matches:
+            return matches[0]
+
+    recorded = combo.get("project_path")
+    if recorded and os.path.isfile(recorded):
+        return recorded
+    return None
 
 
 @app.route("/runs/<run_id>/combos/<combo_id>/open-aedt", methods=["POST"])
 def open_combo_in_aedt(run_id, combo_id):
     """Open one combination's AEDT project in a visible AEDT window on this
     machine. The web UI only ever binds to localhost, so "this machine" is
-    also the one with AEDT installed and the one the user is sitting at.
-    Read-only: it just hands the .aedt file to the OS to open."""
+    also the one with AEDT installed and the one the user is sitting at."""
     try:
         run = Run.load(run_id)
     except (OSError, ValueError):
@@ -1578,17 +1596,28 @@ def open_combo_in_aedt(run_id, combo_id):
     if not project_file:
         return jsonify(ok=False, error="no AEDT project has been built for this combination yet"), 404
 
-    opener = getattr(os, "startfile", None)
-    if opener is None:
-        return jsonify(ok=False, error="opening a project is only supported on Windows"), 400
+    settings = run.analysis_settings or {}
     try:
-        opener(project_file)  # hands the .aedt to its file association (AEDT), non-blocking
-    except OSError as exc:
+        result = aedt_session.open_project_in_gui_aedt(
+            project_file,
+            aedt_version=settings.get("aedt_version"),
+            student_version=settings.get("student_version", True),
+            log=logger.info,
+        )
+    except aedt_session.UnsupportedPlatformError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+    except model_builder.AedtBusyError as exc:
+        logger.info("Refusing to open %s in AEDT while busy: %s", project_file, exc)
+        return jsonify(ok=False, error=str(exc)), 409
+    except (OSError, RuntimeError) as exc:
         logger.warning("Could not open %s in AEDT: %s", project_file, exc)
         return jsonify(ok=False, error=f"could not launch AEDT ({exc})"), 500
 
-    logger.info("Opened %s in AEDT (combo %s of run %s)", project_file, combo_id, run_id)
-    return jsonify(ok=True, path=project_file)
+    logger.info(
+        "Opened %s in AEDT (combo %s of run %s, mode=%s)",
+        project_file, combo_id, run_id, result.get("mode"),
+    )
+    return jsonify(ok=True, path=project_file, mode=result.get("mode"))
 
 
 def _clear_queued_task(queue, task_id: str) -> None:
