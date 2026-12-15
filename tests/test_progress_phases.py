@@ -50,7 +50,30 @@ class TestOneCombinationsPhases(unittest.TestCase):
         states = phase_states(combo(altium_status="done", step_status="done",
                                     model_status="building"))
         self.assertEqual(states["model"], "running")
+        self.assertEqual(states["verify"], "pending")
         self.assertEqual(states["upload"], "pending")
+
+    def test_a_model_being_verified_shows_build_done_and_verify_running(self):
+        states = phase_states(combo(altium_status="done", step_status="done",
+                                    model_status="built", verify_status="verifying"))
+        self.assertEqual(states["model"], "done")
+        self.assertEqual(states["verify"], "running")
+        self.assertEqual(states["upload"], "pending")
+        self.assertEqual(combo_state(states), "running")
+
+    def test_a_verified_model_is_ready_for_upload(self):
+        states = phase_states(combo(altium_status="done", step_status="done",
+                                    model_status="built", verify_status="done"))
+        self.assertEqual(states["model"], "done")
+        self.assertEqual(states["verify"], "done")
+        self.assertEqual(states["upload"], "pending")
+
+    def test_an_interrupted_verify_stays_pending_when_key_was_cleared(self):
+        states = phase_states(combo(altium_status="done", step_status="done",
+                                    model_status="built", verify_status=None))
+        self.assertEqual(states["model"], "done")
+        self.assertEqual(states["verify"], "pending")
+        self.assertEqual(combo_state(states), "running")
 
     def test_a_queued_task_is_waiting_rather_than_running(self):
         """Handed over and out of this machine's hands, but nobody is
@@ -78,8 +101,8 @@ class TestOneCombinationsPhases(unittest.TestCase):
     def test_a_finished_combination_is_done_everywhere(self):
         states = phase_states(combo(
             altium_status="done", step_status="done", model_status="built",
-            handoff_status="done", task_id="t1", queue_status="done",
-            fetch_status="done", post_status="done",
+            verify_status="done", handoff_status="done", task_id="t1",
+            queue_status="done", fetch_status="done", post_status="done",
         ))
         self.assertEqual(set(states.values()), {"done"})
         self.assertEqual(combo_state(states), "done")
@@ -108,6 +131,13 @@ class TestFailureAnywhereCounts(unittest.TestCase):
     def test_a_failed_model_is_a_failed_combination(self):
         self.assertEqual(combo_state(phase_states(combo(model_status="failed"))), "failed")
 
+    def test_a_failed_verify_keeps_build_done_and_fails_combination(self):
+        states = phase_states(combo(altium_status="done", step_status="done",
+                                    model_status="built", verify_status="failed"))
+        self.assertEqual(states["model"], "done")
+        self.assertEqual(states["verify"], "failed")
+        self.assertEqual(combo_state(states), "failed")
+
     def test_a_failed_analysis_is_still_a_failed_combination(self):
         self.assertEqual(combo_state(phase_states(combo(queue_status="failed"))), "failed")
 
@@ -121,8 +151,15 @@ class TestRunsFromBeforeThePhasesExisted(unittest.TestCase):
                                     queue_status="in_progress"))
         self.assertEqual(states["layout"], "done")
         self.assertEqual(states["model"], "done")
+        self.assertEqual(states["verify"], "done")
         self.assertEqual(states["upload"], "done")
         self.assertEqual(states["analysis"], "running")
+
+    def test_a_legacy_built_combination_without_verify_status_counts_verify_done(self):
+        states = phase_states(combo(altium_status="done", step_status="done",
+                                    model_status="built"))
+        self.assertEqual(states["model"], "done")
+        self.assertEqual(states["verify"], "done")
 
     def test_a_post_processed_combination_reads_as_finished(self):
         states = phase_states(combo(step_status="done", task_id="t1",
@@ -190,6 +227,95 @@ class TestRunProgress(unittest.TestCase):
     def test_a_run_with_altium_off_does_not_show_a_layout_phase(self):
         progress = progress_of(state(combo(step_status="done")), {"use_altium": False})
         self.assertNotIn("layout", [phase["key"] for phase in progress["phases"]])
+
+    def test_verify_phase_counts_independently_of_model_build(self):
+        progress = progress_of(state(
+            combo(altium_status="done", step_status="done", model_status="built", verify_status="done"),
+            combo(altium_status="done", step_status="done", model_status="built", verify_status="verifying"),
+            combo(altium_status="done", step_status="done", model_status="built", verify_status="failed"),
+            combo(altium_status="done", step_status="done", model_status="building"),
+        ))
+        phases = {phase["key"]: phase for phase in progress["phases"]}
+        self.assertEqual(phases["model"]["done"], 3)
+        self.assertEqual(phases["model"]["running"], 1)
+        self.assertEqual(phases["verify"]["done"], 1)
+        self.assertEqual(phases["verify"]["running"], 1)
+        self.assertEqual(phases["verify"]["failed"], 1)
+        self.assertEqual(phases["verify"]["pending"], 1)
+
+
+class TestWebappSplitVerifyPhase(unittest.TestCase):
+    def setUp(self):
+        import logging
+        import tempfile
+        from microwave_package import paths, webapp
+        from microwave_package.design.sweep import SweepParameter
+        from microwave_package.workflow.run_manager import Run
+
+        logging.disable(logging.INFO)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        saved = paths.RUNS_ROOT
+        paths.RUNS_ROOT = tempfile.mkdtemp(prefix="runs_verify_")
+        self.addCleanup(setattr, paths, "RUNS_ROOT", saved)
+        self.webapp = webapp
+        self.client = webapp.app.test_client()
+        self.SweepParameter = SweepParameter
+        self.Run = Run
+
+    def test_status_json_details_json_and_page_expose_build_and_verify_phases(self):
+        run = self.Run.create(
+            [self.SweepParameter(name="pedestal_depth", values=[0.0, 1.0])],
+            dict(self.webapp.pipeline.DEFAULT_ANALYSIS_SETTINGS),
+        )
+        c1, c2 = list(run.state["combos"])
+        run.update_combo(c1, altium_status="done", step_status="done",
+                         model_status="built", verify_status="verifying")
+        run.update_combo(c2, altium_status="done", step_status="done",
+                         model_status="built", verify_status="failed",
+                         verify_error="dielectric bodies overlap")
+
+        status = self.client.get(f"/runs/{run.run_id}/status.json").get_json()
+        phase_items = [(p["key"], p["label"]) for p in status["progress"]["phases"]]
+        self.assertIn(("model", "AEDT model build"), phase_items)
+        self.assertIn(("verify", "AEDT model verify"), phase_items)
+        self.assertLess(phase_items.index(("model", "AEDT model build")),
+                        phase_items.index(("verify", "AEDT model verify")))
+        self.assertEqual(status["combos"][c1], "done,done,done,running,pending,pending,pending,pending")
+        self.assertEqual(status["combos"][c2], "done,done,done,failed,pending,pending,pending,pending")
+
+        details_c1 = self.client.get(f"/runs/{run.run_id}/combos/{c1}/details.json").get_json()
+        self.assertEqual(
+            [(s["label"], s["state"]) for s in details_c1["status"][2:4]],
+            [("AEDT model build", "done"), ("AEDT model verify", "running")],
+        )
+        self.assertIsNone(details_c1["error"])
+
+        details_c2 = self.client.get(f"/runs/{run.run_id}/combos/{c2}/details.json").get_json()
+        self.assertEqual(
+            [(s["label"], s["state"]) for s in details_c2["status"][2:4]],
+            [("AEDT model build", "done"), ("AEDT model verify", "failed")],
+        )
+        self.assertEqual(details_c2["error"], "dielectric bodies overlap")
+
+        page = self.client.get(f"/runs/{run.run_id}").get_data(as_text=True)
+        self.assertIn("AEDT model build", page)
+        self.assertIn("AEDT model verify", page)
+
+    def test_cad_pcb_only_skips_both_build_and_verify(self):
+        settings = dict(self.webapp.pipeline.DEFAULT_ANALYSIS_SETTINGS, skip_hfss=True)
+        run = self.Run.create([self.SweepParameter(name="pedestal_depth", values=[0.0])], settings)
+        cid = next(iter(run.state["combos"]))
+        run.update_combo(cid, altium_status="done", step_status="done")
+
+        status = self.client.get(f"/runs/{run.run_id}/status.json").get_json()
+        self.assertEqual([p["key"] for p in status["progress"]["phases"]], ["layout", "geometry"])
+        self.assertEqual(status["combos"][cid], "done,done,skipped,skipped,skipped,skipped,skipped,skipped")
+
+        details = self.client.get(f"/runs/{run.run_id}/combos/{cid}/details.json").get_json()
+        self.assertEqual(
+            [(s["label"], s["state"]) for s in details["status"][2:4]],
+            [("AEDT model build", "skipped"), ("AEDT model verify", "skipped")],
+        )
 
 
 if __name__ == "__main__":

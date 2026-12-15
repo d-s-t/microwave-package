@@ -50,9 +50,13 @@ PHASES = (
      "field": "step_status", "parallel": True,
      "states": {"running": "running", "done": "done", "failed": "failed",
                 "skipped": "skipped"}},
-    {"key": "model", "label": "AEDT model", "what": "the HFSS model, built on this machine",
+    {"key": "model", "label": "AEDT model build", "what": "the HFSS model, built on this machine",
      "field": "model_status",
      "states": {"building": "running", "built": "done", "failed": "failed"}},
+    {"key": "verify", "label": "AEDT model verify",
+     "what": "the saved HFSS model, reopened and validated on this machine",
+     "field": "verify_status",
+     "states": {"verifying": "running", "done": "done", "failed": "failed"}},
     {"key": "upload", "label": "Copy to queue", "what": "the project, copied to the shared queue",
      "field": "handoff_status", "waiting_label": "Waiting for the queue",
      "states": {"running": "running", "done": "done", "deferred": "waiting",
@@ -102,6 +106,12 @@ def phase_states(combo: dict, use_altium: bool = True) -> Dict[str, str]:
     # the one thing that proves it happened.
     if states["upload"] == "pending" and combo.get("task_id"):
         states["upload"] = "done"
+    # A run made before model verification had its own status field
+    # validated the model as part of building it: if the model was
+    # already marked built and no verify_status key exists, treat
+    # verification as done.
+    if states["verify"] == "pending" and "verify_status" not in combo and states["model"] == "done":
+        states["verify"] = "done"
 
     # Read backwards: anything a combination has reached is proof of
     # everything that had to happen first. Only the phases that cannot

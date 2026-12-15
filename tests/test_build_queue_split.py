@@ -88,6 +88,26 @@ class TestReusableModel(unittest.TestCase):
         model_builder.reusable_model(run, "c1", log=messages.append)
         self.assertTrue(any("rebuilding" in m for m in messages))
 
+    def test_a_failed_or_unfinished_verify_forces_a_rebuild(self):
+        run = FakeRun()
+        project = os.path.join(run.combo_dir("c1"), "m.aedt")
+        open(project, "w").close()
+        for bad_verify in ("failed", "verifying", None):
+            run.update_combo("c1", model_status="built", verify_status=bad_verify,
+                             project_path=project, object_names={"pcb": "pcb_substrate"})
+            self.assertIsNone(model_builder.reusable_model(run, "c1", log=lambda _m: None))
+
+    def test_a_verified_model_is_reused(self):
+        run = FakeRun()
+        project = os.path.join(run.combo_dir("c1"), "m.aedt")
+        open(project, "w").close()
+        run.update_combo("c1", model_status="built", verify_status="done",
+                         project_path=project, object_names={"pcb": "pcb_substrate"})
+        self.assertEqual(
+            model_builder.reusable_model(run, "c1", log=lambda _m: None),
+            {"pcb": "pcb_substrate"},
+        )
+
 
 class TestRememberBuiltModel(unittest.TestCase):
     def test_records_what_a_later_handoff_will_need(self):
