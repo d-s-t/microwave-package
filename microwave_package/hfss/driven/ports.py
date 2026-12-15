@@ -765,14 +765,37 @@ def _launch_wave_ports(hfss, layout, impedance: float, anchors: List[tuple],
 
     # Subtract surrounding metal bodies from each PEC cap so HFSS never sees
     # conductor-on-conductor solid intersections (material override only handles
-    # metal-in-dielectric).
+    # metal-in-dielectric). Match all via block bodies (`pcb_vias`, `pcb_vias_2`, ...)
+    # and skip conductors whose bounding box cannot reach a given cap.
     conductors = [
-        name for name in ("pcb_copper_top", "pcb_copper_bottom", "pcb_vias", "lid_inside", "box")
-        if name in hfss.modeler.object_names
+        name for name in hfss.modeler.object_names
+        if name in ("pcb_copper_top", "pcb_copper_bottom", "lid_inside", "box")
+        or name == "pcb_vias"
+        or name.startswith("pcb_vias_")
     ]
     if conductors:
+        def _bbox(obj_name: str):
+            try:
+                box = getattr(hfss.modeler[obj_name], "bounding_box", None)
+                return box if box is not None and len(box) == 6 else None
+            except Exception:
+                return None
+
+        cond_boxes = {name: _bbox(name) for name in conductors}
         for cap_name in caps:
-            hfss.modeler.subtract(cap_name, conductors, keep_originals=True)
+            cap_box = _bbox(cap_name)
+            if cap_box is None:
+                tools = conductors
+            else:
+                tools = [
+                    name for name in conductors
+                    if cond_boxes[name] is None or all(
+                        cap_box[i] < cond_boxes[name][i + 3] and cond_boxes[name][i] < cap_box[i + 3]
+                        for i in range(3)
+                    )
+                ]
+            if tools:
+                hfss.modeler.subtract(cap_name, tools, keep_originals=True)
 
     for port_id, side, u, v, _nx, _ny in anchors:
         port_name = f"port_{port_id}"

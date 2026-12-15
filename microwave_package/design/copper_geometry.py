@@ -703,22 +703,14 @@ def _name_each(modeler, parts: Sequence[str], name: str) -> List[str]:
 
 def _join_vias(modeler, parts: Sequence[str], planned: int, name: str,
                log=logger.info) -> List[str]:
-    """Join one layer's via bodies into one body called `name`.
+    """Name each via-block body so `MATERIAL_RULES` matches all of them without
+    running an expensive cross-block `unite()`.
 
-    One unite of the via blocks, a few dozen bodies. The long boolean that
-    `_via_post` describes was over thousands of single posts. The joined
-    body keeps the first block's name, so it is renamed `name`, which is
-    what the material rules match on.
-
-    `planned` is how many bodies the blocks should have made, one each.
-    More than that means a block was cloned one post at a time (see
-    `_replicate`). Those are not joined, since uniting thousands of single
-    posts is the boolean the blocks exist to avoid; they are named apart.
-
-    A refused unite -- or one AEDT raises on, which PyAEDT re-raises unless
-    its error handler is on -- leaves the blocks apart, named `name`,
-    `name_2`... as they were. Either way the run log gets one line: the
-    bodies before and after, and the seconds the unite took.
+    Each block built by `_replicate` is already a disjoint set of octagonal posts
+    (united internally via `DuplicateAlongLine(..., attach=True)`). Uniting dozens
+    of blocks into one body cost ~8-90 s in Parasolid while keeping them as
+    `name`, `name_2`, ... gives identical material assignment, Perfect-E
+    boundaries, and material-override meshing.
     """
     parts = [p for p in parts if p]
     if not parts:
@@ -726,31 +718,12 @@ def _join_vias(modeler, parts: Sequence[str], planned: int, name: str,
     before = len(parts)
     if before == 1:
         modeler[parts[0]].name = name
-        log(f"{name}: 1 via body before the unite, 1 after; no unite was needed.")
+        log(f"{name}: 1 via body; no unite was needed.")
         return [name]
-    if before > planned:
-        names = _name_each(modeler, parts, name)
-        log(f"{name}: {before} via bodies before the unite, {len(names)} after; "
-            "no unite was tried, since a block was cloned one post at a time.")
-        return names
 
-    apart = "the blocks stay apart, each still named for its via material rule."
-    started = time.perf_counter()
-    try:
-        united = _unite_or_warn(modeler, parts, f"the {before} via blocks of {name!r}",
-                                log, consequence=apart)
-    except Exception as exc:
-        log(f"WARNING: AEDT raised {exc!r} uniting the via blocks of {name!r}; {apart}")
-        united = False
-    seconds = time.perf_counter() - started
-
-    if united:
-        modeler[parts[0]].name = name
-        names = [name]
-    else:
-        names = _name_each(modeler, parts, name)
-    log(f"{name}: {before} via bodies before the unite, {len(names)} after; "
-        f"the unite took {seconds:.2f} s.")
+    names = _name_each(modeler, parts, name)
+    log(f"{name}: {before} via bodies kept apart ({names[0]}..{names[-1]}); "
+        "skipped cross-block unite.")
     return names
 
 
@@ -1287,41 +1260,47 @@ def _inside(u: float, v: float, points) -> bool:
 
 def copper_reaching_corners(copper: BoardCopper, half_length: float, half_side: float,
                             radius: float) -> Tuple[bool, bool]:
-    """Whether any plane-type copper, and any via, reaches a rounded corner.
+    """Whether any plane-type copper, and any via, extends outside the rounded
+    board outline at a corner.
 
     Returns `(planes, vias)`. Planes are tracks, pads and regions on either
-    layer; vias are the posts. Each is decided from its bounding box, which
-    is conservative (see `pcb_outline`), so the caller only has to clip the
-    bodies behind a True: a clean board with no feature near a corner pays
-    for no boolean at all.
+    layer; vias are the posts. Uses exact signed distance to the rounded
+    outline (`pcb_outline.clearance_inside`) rather than a bounding-box check
+    against the R x R corner square, so vias and already-rounded ground planes
+    that sit cleanly inside the corner arc do not trigger expensive false-
+    positive corner booleans.
     """
+    if radius <= 0:
+        return False, False
     from . import pcb_outline
 
-    def hits(bounds) -> bool:
-        return pcb_outline.reaches_corner(bounds, half_length, half_side, radius)
+    def point_outside(u: float, v: float) -> bool:
+        return pcb_outline.clearance_inside(u, v, half_length, half_side, radius) < -COINCIDENT_MM
 
     planes = False
     for track in copper.tracks:
         half = track.width / 2.0
-        if hits((min(track.x1, track.x2) - half, min(track.y1, track.y2) - half,
-                 max(track.x1, track.x2) + half, max(track.y1, track.y2) + half)):
-            planes = True
-    for pad in copper.pads:
-        xs = [u for u, _v in pad.corners()]
-        ys = [v for _u, v in pad.corners()]
-        if hits((min(xs), min(ys), max(xs), max(ys))):
-            planes = True
-    for region in copper.regions:
-        if not region.points:
-            continue
-        xs = [u for u, _v in region.points]
-        ys = [v for _u, v in region.points]
-        if hits((min(xs), min(ys), max(xs), max(ys))):
-            planes = True
+        for u, v in ((track.x1, track.y1), (track.x2, track.y2)):
+            if any(point_outside(u + du, v + dv)
+                   for du in (-half, half) for dv in (-half, half)):
+                planes = True
+                break
+        if planes:
+            break
+    if not planes:
+        for pad in copper.pads:
+            if any(point_outside(u, v) for u, v in pad.corners()):
+                planes = True
+                break
+    if not planes:
+        for region in copper.regions:
+            if any(point_outside(u, v) for u, v in region.points):
+                planes = True
+                break
 
     vias = any(
-        hits((via.x - via.diameter / 2.0, via.y - via.diameter / 2.0,
-              via.x + via.diameter / 2.0, via.y + via.diameter / 2.0))
+        pcb_outline.clearance_inside(via.x, via.y, half_length, half_side, radius)
+        < via.diameter / 2.0 + 1e-6
         for via in copper.vias
     )
     return planes, vias

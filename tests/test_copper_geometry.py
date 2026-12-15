@@ -421,53 +421,23 @@ class TestBuildingCopper(unittest.TestCase):
                         bottom_face=STACK.pcb_bottom, thickness=STACK.copper_thickness,
                         prefix="pcb", log=messages.append)
 
-    def test_several_via_blocks_are_joined_into_one_body(self):
-        """One unite of the blocks, and one body with every post in it,
-        named for the via material rule. The run log gets the count and
-        the seconds the unite took."""
+    def test_several_via_blocks_are_kept_apart_and_named_for_material_rule(self):
+        """Via blocks stay apart as `pcb_vias`, `pcb_vias_2`, ... without a
+        cross-block `unite()`, and every name matches the via material rule."""
         from microwave_package.hfss import model_builder
 
         modeler, messages = FakeModeler(), []
         created = self._build_vias(modeler, messages)
-        self.assertEqual(created["pcb_vias"], ["pcb_vias"])
-        self.assertEqual(modeler.unites, [["cyl1", "cyl2"]], "the two blocks, in one unite")
-        self.assertEqual(len(modeler.carried("cyl1")), 3, "all three posts in the one body")
-        self.assertEqual(modeler.carried("cyl2"), [], "the second block is no body of its own")
-        rule = next(r for r in model_builder.MATERIAL_RULES if r[1] == "pcb_vias")
-        self.assertIn(rule[0], created["pcb_vias"][0])
-        line = next(m for m in messages if m.startswith("pcb_vias:"))
-        self.assertRegex(line, r"^pcb_vias: 2 via bodies before the unite, 1 after; "
-                               r"the unite took \d+\.\d{2} s\.$")
-
-    def test_a_refused_via_join_leaves_the_blocks_apart_and_named(self):
-        """AEDT undoes a refused unite, so nothing folds into the first
-        block: the two are still bodies, each named for the rule, and the
-        run log says what was left."""
-        class Refusing(FakeModeler):
-            def unite(self, parts):
-                self.unites.append(list(parts))
-                return False
-
-        modeler, messages = Refusing(), []
-        created = self._build_vias(modeler, messages)
         self.assertEqual(created["pcb_vias"], ["pcb_vias", "pcb_vias_2"])
+        self.assertEqual(modeler.unites, [], "no cross-block unite for vias")
         self.assertEqual(len(modeler.carried("cyl1")), 2)
         self.assertEqual(len(modeler.carried("cyl2")), 1)
-        self.assertTrue(any(m.startswith("WARNING") and "via blocks" in m for m in messages))
-        self.assertTrue(any(m.startswith("pcb_vias: 2 via bodies before the unite, 2 after;")
-                            for m in messages))
-
-    def test_a_via_join_that_aedt_raises_on_leaves_the_blocks_apart(self):
-        """PyAEDT re-raises an AEDT error unless its error handler is on.
-        The blocks are still there, so the build goes on with them."""
-        class Raising(FakeModeler):
-            def unite(self, parts):
-                raise RuntimeError("Failed to execute gRPC AEDT command: Unite")
-
-        messages = []
-        created = self._build_vias(Raising(), messages)
-        self.assertEqual(created["pcb_vias"], ["pcb_vias", "pcb_vias_2"])
-        self.assertTrue(any(m.startswith("WARNING") and "gRPC" in m for m in messages))
+        rule = next(r for r in model_builder.MATERIAL_RULES if r[1] == "pcb_vias")
+        for body_name in created["pcb_vias"]:
+            self.assertIn(rule[0], body_name)
+        line = next(m for m in messages if m.startswith("pcb_vias:"))
+        self.assertIn("2 via bodies kept apart", line)
+        self.assertIn("skipped cross-block unite", line)
 
     def test_the_via_body_is_named_for_its_rule_not_plainly_via(self):
         """The name is what the material rules match on. The first rule
@@ -1150,9 +1120,10 @@ class TestBuildingInBlocks(unittest.TestCase):
 
 
 class TestLaunchStudyViasJoin(unittest.TestCase):
-    def test_the_launch_studys_vias_join_into_one_body_too(self):
-        """The LaunchStudy draws its board through `build` as well, so its
-        vias come out as one body by the same route."""
+    def test_the_launch_studys_vias_keep_blocks_apart_for_material_rule(self):
+        """The LaunchStudy draws its board through `build` as well, naming
+        all via blocks under `pcb_vias*` without a cross-block unite."""
+        from microwave_package.hfss import model_builder
         from microwave_package.hfss.launch import geometry as launch_geometry
 
         # The baseline of test_launch_geometry.py.
@@ -1162,11 +1133,15 @@ class TestLaunchStudyViasJoin(unittest.TestCase):
         board = launch_geometry.board(launch)
         self.assertGreater(len(board.vias), 1)
         messages = []
-        created = cg.build(FakeModeler(), board, FRAME, top_face=STACK.pcb_top,
+        modeler = FakeModeler()
+        created = cg.build(modeler, board, FRAME, top_face=STACK.pcb_top,
                            bottom_face=STACK.pcb_bottom, thickness=STACK.copper_thickness,
                            prefix="pcb", log=messages.append)
-        self.assertEqual(created["pcb_vias"], ["pcb_vias"])
-        self.assertTrue(any(m.startswith("pcb_vias:") and " after; " in m for m in messages))
+        self.assertEqual(created["pcb_vias"][0], "pcb_vias")
+        self.assertTrue(all(n == "pcb_vias" or n.startswith("pcb_vias_") for n in created["pcb_vias"]))
+        rule = next(r for r in model_builder.MATERIAL_RULES if r[1] == "pcb_vias")
+        self.assertTrue(all(rule[0] in n for n in created["pcb_vias"]))
+        self.assertTrue(any(m.startswith("pcb_vias:") for m in messages))
 
 
 class TestExportedLayoutIsSane(unittest.TestCase):

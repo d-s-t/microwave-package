@@ -144,16 +144,22 @@ class TestWhatReachesACorner(unittest.TestCase):
 
 
 class TestCopperAtCorners(unittest.TestCase):
-    def test_a_via_at_the_corner_is_clipped_and_a_central_one_is_not(self):
-        at_corner = cg.BoardCopper("pcb", vias=[cg.Via(X - 0.5, Y - 0.5, 0.3, 0.1)])
+    def test_a_via_inside_corner_square_but_clear_of_arc_is_not_clipped(self):
+        # (X - 0.5, Y - 0.5) is inside the 1x1 corner square, but 0.293 mm
+        # inside the arc (> via radius 0.15 mm), so it does not need clipping.
+        clear_in_square = cg.BoardCopper("pcb", vias=[cg.Via(X - 0.5, Y - 0.5, 0.3, 0.1)])
+        crossing_arc = cg.BoardCopper("pcb", vias=[cg.Via(X - 0.3, Y - 0.3, 0.3, 0.1)])
         central = cg.BoardCopper("pcb", vias=[cg.Via(0.0, 0.0, 0.3, 0.1)])
-        self.assertEqual(cg.copper_reaching_corners(at_corner, X, Y, R), (False, True))
+        self.assertEqual(cg.copper_reaching_corners(clear_in_square, X, Y, R), (False, False))
+        self.assertEqual(cg.copper_reaching_corners(crossing_arc, X, Y, R), (False, True))
         self.assertEqual(cg.copper_reaching_corners(central, X, Y, R), (False, False))
 
-    def test_a_ground_plane_across_the_board_is_clipped(self):
-        plane = cg.BoardCopper("pcb", regions=[cg.Region("top", (
+    def test_a_ground_plane_across_the_board_is_clipped_unless_already_rounded(self):
+        sharp_plane = cg.BoardCopper("pcb", regions=[cg.Region("top", (
             (-X, -Y), (X, -Y), (X, Y), (-X, Y)))])
-        self.assertEqual(cg.copper_reaching_corners(plane, X, Y, R), (True, False))
+        rounded_plane = cg.BoardCopper("pcb", regions=[cg.Region("top", tuple(po.outline_points(X, Y, R, steps=8)))])
+        self.assertEqual(cg.copper_reaching_corners(sharp_plane, X, Y, R), (True, False))
+        self.assertEqual(cg.copper_reaching_corners(rounded_plane, X, Y, R), (False, False))
 
     def test_a_track_in_the_middle_is_left_alone(self):
         track = cg.BoardCopper("pcb", tracks=[cg.Track("top", -10, 0, 10, 0, 0.5)])

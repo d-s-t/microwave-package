@@ -79,15 +79,88 @@ def _import_screw(hfss, length: int, name: str, log) -> str:
     return name
 
 
+def _import_and_trim_screw(hfss, model: int, trim: float, tag: str, log) -> None:
+    """Import one vendor screw model, trim its tip to length at the origin."""
+    _import_screw(hfss, model, tag, log)
+    if trim > 1e-6:
+        cutter = hfss.modeler.create_box(
+            origin=[-3.0, -2.0, -3.0],
+            sizes=[6.0, trim + 2.0, 6.0],
+        )
+        cutter.name = f"{tag}_trim"
+        hfss.modeler.subtract(tag, [cutter.name], keep_originals=False)
+
+
+def _duplicate_screw(modeler, source: str, target: str, delta: List[float], log) -> bool:
+    """Clone `source` by `delta` via `duplicate_along_line` (no clipboard Copy/Paste)."""
+    dup = getattr(modeler, "duplicate_along_line", None)
+    if dup is None:
+        return False
+    before = set(modeler.object_names)
+    try:
+        result = dup(source, delta, clones=2, attach=False, duplicate_assignment=False)
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARNING: could not duplicate {source} for {target} ({exc}); importing separately.")
+        return False
+
+    added = [n for n in modeler.object_names if n not in before]
+    if not added and isinstance(result, tuple) and len(result) > 1 and result[1]:
+        added = list(result[1])
+    ok = result[0] if isinstance(result, tuple) else bool(result)
+    if not ok or len(added) != 1:
+        log(f"WARNING: duplicating {source} for {target} produced {added!r}; importing separately.")
+        return False
+    modeler[added[0]].name = target
+    return True
+
+
+def _lid_needs_countersink(modeler, frame, u: float, v: float, screws,
+                           lid_bottom: float, lid_top: float) -> bool:
+    """True unless `lid_inside` already carries the clearance bore and countersink
+    at `(u, v)` (e.g. SolidWorks `lid_inside.STEP` already cuts 2.3 mm / 4.28 mm CSK)."""
+    probe = getattr(modeler, "get_bodynames_from_position", None)
+    if probe is None:
+        return True
+
+    clear_r = screws.clearance_diameter / 2.0
+    bore_r = max(0.0, clear_r - 0.02)
+    bore_w = lid_bottom + min(0.05, max(1e-4, (lid_top - lid_bottom) / 4.0))
+
+    dz = min(0.05, max(1e-4, screws.countersink_depth / 3.0))
+    cone_r = max(0.0, screw_plan.COUNTERSINK_DIAMETER / 2.0 - 2.0 * dz)
+    cone_w = lid_top - dz
+
+    points = [(u, v, (lid_bottom + lid_top) / 2.0)]
+    for du, dv in ((bore_r, 0.0), (-bore_r, 0.0), (0.0, bore_r), (0.0, -bore_r)):
+        points.append((u + du, v + dv, bore_w))
+    for du, dv in ((cone_r, 0.0), (-cone_r, 0.0), (0.0, cone_r), (0.0, -cone_r)):
+        points.append((u + du, v + dv, cone_w))
+
+    for pu, pv, pw in points:
+        try:
+            names = probe(frame.point(pu, pv, pw))
+        except Exception:  # noqa: BLE001 -- unknown: cut, as before
+            return True
+        if "lid_inside" in names:
+            return True
+    return False
+
+
 def build_screws(hfss, frame, stack, values, log=logger.info) -> Optional[List[str]]:
     """Cut the holes and stand the four screws up. Returns their names, or
     None when `screws_on` is off.
 
-    The copper round each hole is not cut here: the Altium board is drawn
-    without it, and `copper.txt` carries it into the model (see
-    GenerateFromParams.pas, AddScrewBlocks). Raises ValueError, naming what
-    to change, if the lid is too thin for the head, the screw is longer
-    than any model, or it would come out of the box.
+    `lid_inside.STEP` already carries SolidWorks's 2.3 mm clearance bore and
+    4.28 mm countersink, so `lid_inside` is cut only when a corner still has
+    metal inside the bore/countersink (legacy STEPs or widened clearance).
+    `box.STEP` carries only the 1.6 mm tap drill and is cut to the 2.0 mm screw
+    shank so the screw never overlaps `box`; `pcb_substrate` is built solid and
+    cut to `screw_clearance_diameter`. Copper keep-outs are already in `copper.txt`.
+
+    The vendor screw STEP is imported and trimmed once (`screw_1`) and cloned
+    to the remaining corners via `duplicate_along_line`. Raises ValueError,
+    naming what to change, if the lid is too thin for the head, the screw is
+    longer than any model, or it would come out of the box.
     """
     screws = screw_plan.plan(values)
     if screws is None:
@@ -125,38 +198,51 @@ def build_screws(hfss, frame, stack, values, log=logger.info) -> Optional[List[s
     shank_r = screw_plan.SCREW_DIAMETER / 2.0
     clear_r = screws.clearance_diameter / 2.0
 
-    names: List[str] = []
+    box_holes: List[str] = []
+    pcb_holes: List[str] = []
+    lid_sinks: List[str] = []
     for index, (u, v) in enumerate(screws.positions, start=1):
         tag = f"screw_{index}"
-
-        # box: down from the floor top to the tip, at the screw's own
-        # diameter
-        hole = _hole_tool(modeler, frame, u, v, shank_r, tip, floor_top, f"{tag}_box_hole")
-        modeler.subtract("box", [hole], keep_originals=False)
-
+        # box: down from the floor top to the tip, at the screw's own diameter
+        box_holes.append(_hole_tool(modeler, frame, u, v, shank_r, tip, floor_top, f"{tag}_box_hole"))
         # board: the clearance hole through the substrate
-        pcb_hole = _hole_tool(modeler, frame, u, v, clear_r,
-                              stack.pcb_bottom - OVERSHOOT, stack.pcb_top + OVERSHOOT,
-                              f"{tag}_pcb_hole")
-        modeler.subtract("pcb_substrate", [pcb_hole], keep_originals=False)
+        pcb_holes.append(_hole_tool(modeler, frame, u, v, clear_r,
+                                    stack.pcb_bottom - OVERSHOOT, stack.pcb_top + OVERSHOOT,
+                                    f"{tag}_pcb_hole"))
+        # lid: clearance bore and countersink only when not already present in STEP
+        if _lid_needs_countersink(modeler, frame, u, v, screws, lid_bottom, lid_top):
+            lid_sinks.append(_countersink_tool(modeler, frame, u, v, screws, lid_top, lid_bottom, f"{tag}_sink"))
 
-        # lid: clearance bore and countersink
-        sink = _countersink_tool(modeler, frame, u, v, screws, lid_top, lid_bottom, f"{tag}_sink")
-        modeler.subtract("lid_inside", [sink], keep_originals=False)
+    modeler.subtract("box", box_holes, keep_originals=False)
+    modeler.subtract("pcb_substrate", pcb_holes, keep_originals=False)
+    cut_parts = ["box", "pcb_substrate"]
+    if lid_sinks:
+        modeler.subtract("lid_inside", lid_sinks, keep_originals=False)
+        cut_parts.append("lid_inside")
 
-        # the screw. The model sits on the origin with its tip at Y = 0 and
-        # its flat top at Y = model; cut the tip off to length, then move
-        # it so the top is flush with the lid and the axis is on the corner.
-        _import_screw(hfss, model, tag, log)
-        if trim > 1e-6:
-            cutter = modeler.create_box(origin=[-3.0, -2.0, -3.0],
-                                        sizes=[6.0, trim + 2.0, 6.0])
-            cutter.name = f"{tag}_trim"
-            modeler.subtract(tag, [cutter.name], keep_originals=False)
-        x, _, z = frame.point(u, v, 0.0)
-        modeler.move([tag], [x, lid_top - model, z])
+    # Import and trim the first screw once at the origin (tip at Y = 0, flat top
+    # at Y = model), move it onto corner 1, then clone it onto the remaining corners.
+    names: List[str] = []
+    first_u, first_v = screws.positions[0]
+    first_tag = "screw_1"
+    _import_and_trim_screw(hfss, model, trim, first_tag, log)
+    x1, _, z1 = frame.point(first_u, first_v, 0.0)
+    modeler.move([first_tag], [x1, lid_top - model, z1])
+    names.append(first_tag)
+
+    cloned = 0
+    for index, (u, v) in enumerate(screws.positions[1:], start=2):
+        tag = f"screw_{index}"
+        xk, _, zk = frame.point(u, v, 0.0)
+        if _duplicate_screw(modeler, first_tag, tag, [xk - x1, 0.0, zk - z1], log):
+            cloned += 1
+        else:
+            _import_and_trim_screw(hfss, model, trim, tag, log)
+            modeler.move([tag], [xk, lid_top - model, zk])
         names.append(tag)
 
-    log(f"Cut the screw holes in box, lid_inside, pcb_substrate and the copper, and imported "
-        f"{', '.join(names)}.")
+    skipped_lid = "" if lid_sinks else " (lid_inside already had matching holes)"
+    clone_note = f", cloned {cloned}" if cloned else ""
+    log(f"Cut the screw holes in {', '.join(cut_parts)}{skipped_lid}; "
+        f"placed {', '.join(names)} (imported once{clone_note}).")
     return names

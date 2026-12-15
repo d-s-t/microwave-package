@@ -600,11 +600,79 @@ def connector_alignment(
     return [dx, dy, dz]
 
 
+def _import_connector_bodies(hfss, model, log) -> Optional[List[str]]:
+    """Import the SMP STEP once and return the newly created object names, or None."""
+    before = set(hfss.modeler.object_names)
+    try:
+        hfss.modeler.import_3d_cad(
+            str(model),
+            healing=True,
+            refresh_all_ids=True,
+            import_materials=False,
+            group_by_assembly=False,
+            create_group=False,
+            separate_disjoints_lumped_object=False,
+        )
+    except Exception as exc:
+        log(f"WARNING: could not import the SMP model ({exc}); no connector placed.")
+        return None
+
+    new_objects = [n for n in hfss.modeler.object_names if n not in before]
+    if not new_objects:
+        log("WARNING: importing the SMP model added no object; no connector placed.")
+        return None
+    return new_objects
+
+
+def _duplicate_connector_bodies(hfss, base_bodies: List[str], offset: List[float], log) -> Optional[List[str]]:
+    """Clone already-imported and X-rotated connector bodies without clipboard Copy/Paste."""
+    dup = getattr(hfss.modeler, "duplicate_along_line", None)
+    if dup is None:
+        return None
+    before = set(hfss.modeler.object_names)
+    try:
+        result = dup(base_bodies, offset, clones=2, attach=False, duplicate_assignment=False)
+    except Exception as exc:
+        log(f"WARNING: could not duplicate connector bodies ({exc}); importing SMP STEP separately.")
+        return None
+
+    added = [n for n in hfss.modeler.object_names if n not in before]
+    if not added and isinstance(result, tuple) and len(result) > 1 and result[1]:
+        added = list(result[1])
+    ok = result[0] if isinstance(result, tuple) else bool(result)
+    if not ok or len(added) != len(base_bodies):
+        return None
+    return added
+
+
+def _name_connector_bodies(hfss, new_objects: List[str], prefix: str, log):
+    """Classify and rename imported/cloned connector bodies into (bodies, conductors, dielectric)."""
+    classified = _classify_connector_bodies(hfss, new_objects)
+    if classified is None:
+        log(
+            f"WARNING: the SMP model imported {len(new_objects)} bodies, not 3; "
+            "treating them all as connector conductors."
+        )
+        bodies = []
+        for i, obj_name in enumerate(new_objects):
+            body = prefix if i == 0 else f"{prefix}_{i}"
+            hfss.modeler[obj_name].name = body
+            bodies.append(body)
+        return bodies, list(bodies), None
+
+    outer, centre, diel = classified
+    hfss.modeler[outer].name = f"{prefix}_outer"
+    hfss.modeler[centre].name = f"{prefix}_center"
+    hfss.modeler[diel].name = f"{prefix}_dielectric"
+    bodies = [f"{prefix}_outer", f"{prefix}_center", f"{prefix}_dielectric"]
+    return bodies, [f"{prefix}_outer", f"{prefix}_center"], f"{prefix}_dielectric"
+
+
 def place_connectors(hfss, frame, board_top: float, half_length: float,
                      port_space: float, count: int, log=logger.info,
                      values: Optional[Dict[str, float]] = None,
                      half_side: Optional[float] = None) -> List[str]:
-    """Import the split SMP connector model once per port and set it on its launch.
+    """Import the split SMP connector model once, clone for remaining ports, and set on launches.
 
     The vendor ships one fused solid; github.com/d-s-t/wr-smp-connector
     splits it into three named bodies -- outer conductor, centre conductor
@@ -650,59 +718,46 @@ def place_connectors(hfss, frame, board_top: float, half_length: float,
 
     placed: List[str] = []
     iterations = len(port_specs) if port_specs is not None else int_count
-    for index in range(iterations):
+    if iterations <= 0:
+        return placed
+
+    first_objects = _import_connector_bodies(hfss, model, log)
+    if first_objects is None:
+        return placed
+
+    first_bodies, first_conds, first_diel = _name_connector_bodies(hfss, first_objects, "connector_1", log)
+    can_clone = first_diel is not None and getattr(hfss.modeler, "duplicate_along_line", None) is not None
+    x_rot = smp.model_rotation_degrees()
+    if can_clone:
+        # Stand connector_1 upright before cloning so each clone starts in the
+        # canonical upright (+Y mating, -X pin) orientation and skips repeating rotate-X.
+        try:
+            hfss.modeler.rotate(first_bodies, "X", x_rot)
+        except Exception:
+            can_clone = False
+
+    entries = [(0, first_bodies, first_conds, first_diel, can_clone)]
+    for index in range(1, iterations):
+        prefix = f"connector_{index + 1}"
+        cloned = _duplicate_connector_bodies(hfss, first_bodies, [10.0 * index, 0.0, 0.0], log) if can_clone else None
+        if cloned is not None:
+            bodies, conds, diel = _name_connector_bodies(hfss, cloned, prefix, log)
+            entries.append((index, bodies, conds, diel, True))
+        else:
+            new_objects = _import_connector_bodies(hfss, model, log)
+            if new_objects is None:
+                # Place whatever was already created before returning.
+                break
+            bodies, conds, diel = _name_connector_bodies(hfss, new_objects, prefix, log)
+            entries.append((index, bodies, conds, diel, False))
+
+    for index, bodies, conductor_bodies, dielectric, already_stood_up in entries:
         port = port_specs[index] if port_specs is not None else None
         sign = -1.0 if index == 0 else 1.0
-        before = set(hfss.modeler.object_names)
-        try:
-            hfss.modeler.import_3d_cad(
-                str(model),
-                healing=True,
-                refresh_all_ids=True,
-                import_materials=False,
-                group_by_assembly=False,
-                create_group=False,
-                separate_disjoints_lumped_object=False,
-            )
-        except Exception as exc:
-            log(f"WARNING: could not import the SMP model ({exc}); no connector placed.")
-            return placed
-
-        new_objects = [n for n in hfss.modeler.object_names if n not in before]
-        if not new_objects:
-            log("WARNING: importing the SMP model added no object; no connector placed.")
-            return placed
-
         prefix = f"connector_{index + 1}"
-        classified = _classify_connector_bodies(hfss, new_objects)
-        if classified is None:
-            # Not the three-body split we expect. Name whatever arrived so
-            # the `connector` rule still catches it, treat it all as brass,
-            # and carry on.
-            log(
-                f"WARNING: the SMP model imported {len(new_objects)} bodies, not 3; "
-                "treating them all as connector conductors."
-            )
-            bodies = []
-            for i, obj_name in enumerate(new_objects):
-                body = prefix if i == 0 else f"{prefix}_{i}"
-                hfss.modeler[obj_name].name = body
-                bodies.append(body)
-            conductor_bodies, dielectric = list(bodies), None
-        else:
-            outer, centre, diel = classified
-            hfss.modeler[outer].name = f"{prefix}_outer"
-            hfss.modeler[centre].name = f"{prefix}_center"
-            hfss.modeler[diel].name = f"{prefix}_dielectric"
-            bodies = [f"{prefix}_outer", f"{prefix}_center", f"{prefix}_dielectric"]
-            conductor_bodies = [f"{prefix}_outer", f"{prefix}_center"]
-            dielectric = f"{prefix}_dielectric"
-
         try:
-            # Stand it up: the model has Z up, the assembly has Y up. The
-            # three bodies rotate and move as one list so the assembly
-            # stays rigid.
-            hfss.modeler.rotate(bodies, "X", smp.model_rotation_degrees())
+            if not already_stood_up:
+                hfss.modeler.rotate(bodies, "X", x_rot)
             if port is not None:
                 y_rot = _CONNECTOR_Y_ROTATION[port.side]
                 if y_rot:
@@ -712,8 +767,6 @@ def place_connectors(hfss, frame, board_top: float, half_length: float,
                     box, frame, board_top, port, half_length, resolved_half_side, port_space,
                 )
             else:
-                # Turn it to face the board. The near connector is the far one
-                # through half a revolution about the up axis.
                 if sign < 0:
                     hfss.modeler.rotate(bodies, "Y", 180.0)
                 box = _combined_bounding_box(hfss, bodies)
@@ -726,8 +779,6 @@ def place_connectors(hfss, frame, board_top: float, half_length: float,
                 "It is in the model at the wrong place."
             )
 
-        # Vendor materials, set here rather than through the rule table:
-        # brass on the conductors, LCP on the bead, no perfect-E boundary.
         for body in conductor_bodies:
             try:
                 hfss.modeler[body].material_name = CONNECTOR_CONDUCTOR_MATERIAL
@@ -1135,10 +1186,16 @@ def build_layout(hfss, combo_dir: str, dimensions_txt_content: str,
         )
         remember_sheets(made, stack.copper_thickness, copper)
         _log_unclassified(hfss, 'building the copper', log)
-        for _n in [n for ns in made.values() for n in ns]:
-            _o = hfss.modeler[_n]
-            log(f"  copper {_n}: volume {_o.volume}, faces {len(_o.faces)}, "
-                f"bbox {[round(x, 3) for x in _o.bounding_box]}, solve_inside {_o.solve_inside}")
+        for _k, _ns in made.items():
+            if _k.endswith("_vias"):
+                if _ns:
+                    span = f"{_ns[0]}..{_ns[-1]}" if len(_ns) > 1 else _ns[0]
+                    log(f"  copper {_k}: {len(_ns)} via body/bodies ({span})")
+                continue
+            for _n in _ns:
+                _o = hfss.modeler[_n]
+                log(f"  copper {_n}: volume {_o.volume}, "
+                    f"bbox {[round(x, 3) for x in _o.bounding_box]}, solve_inside {_o.solve_inside}")
         # The bottom copper gets a hole the size of the opening, blind or through
         # (see copper_geometry.clear_cavity_area). The Altium generator cuts the same
         # hole since 2026-11-10; this cut also removes the back plane that a copper.txt

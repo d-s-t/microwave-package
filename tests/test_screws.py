@@ -262,21 +262,37 @@ class TestTheAltiumBoardHasItsHoles(unittest.TestCase):
 # --- the HFSS builder, against a recorder -------------------------------
 
 class FakeBody:
-    def __init__(self, name, box=None):
-        self.name = name
+    def __init__(self, name, box=None, owner=None):
+        self._name = name
+        self._owner = owner
         self.bounding_box = box
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        old = self._name
+        self._name = value
+        if self._owner is not None and old in self._owner.bodies:
+            self._owner.bodies.pop(old, None)
+            self._owner.bodies[value] = self
 
 
 class FakeModeler:
-    """Records what would have been imported, cut and moved. An imported
+    """Records what would have been imported, cut, cloned, and moved. An imported
     screw model is a body of its own file's length, tip on the origin."""
 
-    def __init__(self, lid, box):
-        self.bodies = {"lid_inside": FakeBody("lid_inside", list(lid)),
-                       "box": FakeBody("box", list(box))}
+    def __init__(self, lid, box, *, lid_has_holes=False):
+        self.bodies = {
+            "lid_inside": FakeBody("lid_inside", list(lid), owner=self),
+            "box": FakeBody("box", list(box), owner=self),
+        }
         self.cylinders, self.cones, self.boxes = [], [], []
-        self.subtractions, self.unites, self.moves, self.imports = [], [], [], []
+        self.subtractions, self.unites, self.moves, self.imports, self.duplicates = [], [], [], [], []
         self._n = 0
+        self._lid_has_holes = lid_has_holes
 
     @property
     def object_names(self):
@@ -287,7 +303,7 @@ class FakeModeler:
 
     def _make(self, store, record):
         self._n += 1
-        body = FakeBody(f"obj{self._n}")
+        body = FakeBody(f"obj{self._n}", owner=self)
         self.bodies[body.name] = body
         store.append((body, record))
         return body
@@ -300,27 +316,75 @@ class FakeModeler:
                                            top=top_radius, height=height))
 
     def create_box(self, origin, sizes, **kw):
-        return self._make(self.boxes, dict(origin=origin, sizes=sizes))
+        body = self._make(self.boxes, dict(origin=origin, sizes=sizes))
+        body.bounding_box = [origin[0], origin[1], origin[2],
+                             origin[0] + sizes[0], origin[1] + sizes[1], origin[2] + sizes[2]]
+        return body
 
     def import_3d_cad(self, path):
         self.imports.append(path)
         length = int(os.path.basename(path).split("M2x")[1].split("_")[0])
         self._n += 1
-        self.bodies[f"imported{self._n}"] = FakeBody(f"imported{self._n}", [-1, 0, -1, 1, length, 1])
+        name = f"imported{self._n}"
+        self.bodies[name] = FakeBody(name, [-1, 0, -1, 1, length, 1], owner=self)
+
+    def duplicate_along_line(self, assignment, vector, clones=2, attach=False,
+                             duplicate_assignment=True, **kw):
+        self.duplicates.append((assignment, list(vector), clones, attach))
+        src = self.bodies[assignment]
+        dx, dy, dz = vector
+        x0, y0, z0, x1, y1, z1 = src.bounding_box
+        self._n += 1
+        clone_name = f"{assignment}_clone{self._n}"
+        self.bodies[clone_name] = FakeBody(
+            clone_name, [x0 + dx, y0 + dy, z0 + dz, x1 + dx, y1 + dy, z1 + dz], owner=self,
+        )
+        return True, [clone_name]
+
+    def get_bodynames_from_position(self, point):
+        if not self._lid_has_holes:
+            return ["lid_inside"]
+        # Simulate SolidWorks lid_inside.STEP with 2.3 mm thru + 4.28 mm x 90 deg CSK at the 4 corners.
+        lid_bottom, lid_top = self.bodies["lid_inside"].bounding_box[1], self.bodies["lid_inside"].bounding_box[4]
+        if point[1] < lid_bottom - 1e-6 or point[1] > lid_top + 1e-6:
+            return []
+        depth = (screws.COUNTERSINK_DIAMETER - 2.3) / 2.0
+        if point[1] >= lid_top - depth:
+            hole_r = 2.3 / 2.0 + (point[1] - (lid_top - depth))
+        else:
+            hole_r = 2.3 / 2.0
+        for u, v in screws.plan(fit()).positions:
+            cx, _, cz = FRAME.point(u, v, 0.0)
+            if ((point[0] - cx) ** 2 + (point[2] - cz) ** 2) ** 0.5 < hole_r:
+                return []
+        return ["lid_inside"]
 
     def unite(self, names):
         self.unites.append(list(names))
 
     def subtract(self, target, tools, keep_originals=True):
         self.subtractions.append((target, list(tools), keep_originals))
+        if target in self.bodies and self.bodies[target].bounding_box is not None:
+            for tool in tools:
+                if tool in self.bodies and self.bodies[tool].bounding_box is not None:
+                    tb = self.bodies[tool].bounding_box
+                    bb = self.bodies[target].bounding_box
+                    if tb[1] <= bb[1] and tb[4] > bb[1]:
+                        bb[1] = tb[4]
 
     def move(self, names, vector):
         self.moves.append((list(names), list(vector)))
+        dx, dy, dz = vector
+        for name in names:
+            bb = self.bodies[name].bounding_box
+            if bb is not None:
+                self.bodies[name].bounding_box = [bb[0] + dx, bb[1] + dy, bb[2] + dz,
+                                                  bb[3] + dx, bb[4] + dy, bb[5] + dz]
 
 
 class FakeHfss:
-    def __init__(self, lid, box):
-        self.modeler = FakeModeler(lid, box)
+    def __init__(self, lid, box, *, lid_has_holes=False):
+        self.modeler = FakeModeler(lid, box, lid_has_holes=lid_has_holes)
 
 
 FRAME = cg.Frame(x_offset=26.0, z_offset=13.5)
@@ -332,8 +396,8 @@ LID = (0, 3.416, 0, 52, 4.916, 27)      # 1.5 mm thick, resting on the copper
 BOX = (0, 0.0, 0, 52, 6.0, 27)
 
 
-def build(values=None, lid=LID, box=BOX):
-    hfss = FakeHfss(lid, box)
+def build(values=None, lid=LID, box=BOX, *, lid_has_holes=False):
+    hfss = FakeHfss(lid, box, lid_has_holes=lid_has_holes)
     names = screw_builder.build_screws(
         hfss, FRAME, STACK, values or fit(), log=lambda _m: None)
     return hfss, names
@@ -348,21 +412,25 @@ class TestTheBuilder(unittest.TestCase):
         self.assertEqual(hfss.modeler.imports, [])
         self.assertEqual(hfss.modeler.subtractions, [])
 
-    def test_the_vendor_model_is_imported_not_drawn(self):
+    def test_the_vendor_model_is_imported_once_and_cloned_to_other_corners(self):
         hfss, names = build()
         self.assertEqual(names, ["screw_1", "screw_2", "screw_3", "screw_4"])
-        self.assertEqual(len(hfss.modeler.imports), 4)
-        for path in hfss.modeler.imports:
-            self.assertTrue(os.path.isfile(path), path)
-            self.assertIn("ISO_10642_M2x", path)
+        self.assertEqual(len(hfss.modeler.imports), 1)
+        self.assertTrue(os.path.isfile(hfss.modeler.imports[0]), hfss.modeler.imports[0])
+        self.assertIn("ISO_10642_M2x", hfss.modeler.imports[0])
+        self.assertEqual(len(hfss.modeler.duplicates), 3)
+        for src, _vec, clones, attach in hfss.modeler.duplicates:
+            self.assertEqual(src, "screw_1")
+            self.assertEqual(clones, 2)
+            self.assertFalse(attach)
 
-    def test_the_screw_is_cut_to_length_from_the_next_model_up(self):
-        """Lid top 7.416, board underside 5.5, 3 mm engagement: 4.916 mm,
-        from the M2x5, shortened by 0.084 mm."""
+    def test_the_screw_is_cut_to_length_once_before_cloning(self):
+        """Lid top 4.916, board underside 3.0, 3 mm engagement: 4.916 mm,
+        from the M2x5, shortened once by 0.084 mm."""
         hfss, _ = build()
         self.assertTrue(all("M2x5_" in p for p in hfss.modeler.imports))
         trims = [r for _, r in hfss.modeler.boxes]
-        self.assertEqual(len(trims), 4)
+        self.assertEqual(len(trims), 1)
         self.assertAlmostEqual(trims[0]["sizes"][1], 0.084 + 2.0, places=3)
 
     def test_a_model_of_exactly_the_length_is_not_cut(self):
@@ -370,28 +438,70 @@ class TestTheBuilder(unittest.TestCase):
         self.assertEqual(hfss.modeler.boxes, [])
 
     def test_the_top_ends_up_flush_with_the_lid(self):
-        """Moved up by lid top minus the model's length, since its top
-        is at Y = length."""
+        """Every screw's top ends at lid_top (4.916 mm) and bottom at tip (0.0 mm)."""
         hfss, _ = build()
-        for _, vector in hfss.modeler.moves:
-            self.assertAlmostEqual(vector[1], 4.916 - 5)
+        self.assertEqual(len(hfss.modeler.moves), 1)
+        self.assertAlmostEqual(hfss.modeler.moves[0][1][1], 4.916 - 5)
+        for name in ("screw_1", "screw_2", "screw_3", "screw_4"):
+            bb = hfss.modeler[name].bounding_box
+            self.assertAlmostEqual(bb[4], 4.916, places=6)
+            self.assertAlmostEqual(bb[1], 0.0, places=6)
 
-    def test_it_is_moved_onto_each_corner(self):
+    def test_it_is_moved_and_cloned_onto_each_corner(self):
         hfss, _ = build()
-        xs = sorted(round(v[0], 3) for _, v in hfss.modeler.moves)
+        centers = sorted(
+            (round((hfss.modeler[n].bounding_box[0] + hfss.modeler[n].bounding_box[3]) / 2.0, 3),
+             round((hfss.modeler[n].bounding_box[2] + hfss.modeler[n].bounding_box[5]) / 2.0, 3))
+            for n in ("screw_1", "screw_2", "screw_3", "screw_4")
+        )
         inset = fit()["screw_inset"]
-        near, far = 26.0 - (25.0 - inset), 26.0 + (25.0 - inset)
-        self.assertEqual(xs, [round(near, 3)] * 2 + [round(far, 3)] * 2)
+        expected = sorted(
+            (round(FRAME.point(u, v, 0.0)[0], 3), round(FRAME.point(u, v, 0.0)[2], 3))
+            for u, v in screws.plan(fit()).positions
+        )
+        self.assertEqual(centers, expected)
+        near_x, far_x = 26.0 - (25.0 - inset), 26.0 + (25.0 - inset)
+        self.assertEqual([c[0] for c in centers], [round(near_x, 3)] * 2 + [round(far_x, 3)] * 2)
 
     def test_the_screws_take_the_box_material_by_name(self):
         rule = next(r for r in model_builder.MATERIAL_RULES if r[0] in "screw_1")
         self.assertEqual(rule[2:], ("mat_box", "perfect_e_box"))
 
-    def test_every_part_is_cut_at_every_corner(self):
+    def test_every_part_is_cut_at_every_corner_in_batched_subtracts(self):
         hfss, _ = build()
-        targets = [t for t, _, _ in hfss.modeler.subtractions]
+        by_target = {t: tools for t, tools, _ in hfss.modeler.subtractions}
         for part in ("box", "pcb_substrate", "lid_inside"):
-            self.assertEqual(targets.count(part), 4, part)
+            self.assertIn(part, by_target)
+            self.assertEqual(len(by_target[part]), 4, part)
+
+    def test_lid_inside_is_skipped_when_step_already_carries_countersunk_holes(self):
+        hfss, _ = build(lid_has_holes=True)
+        targets = [t for t, _, _ in hfss.modeler.subtractions]
+        self.assertIn("box", targets)
+        self.assertIn("pcb_substrate", targets)
+        self.assertNotIn("lid_inside", targets)
+        self.assertEqual(hfss.modeler.cones, [])
+        self.assertEqual(hfss.modeler.unites, [])
+        # 4 box holes + 4 pcb holes = 8 cylinders (no 4 lid bore cylinders).
+        self.assertEqual(len(hfss.modeler.cylinders), 8)
+
+    def test_lid_inside_is_still_cut_when_clearance_exceeds_solidworks_hole(self):
+        hfss, _ = build(values=fit(screw_clearance_diameter=2.6), lid_has_holes=True)
+        by_target = {t: tools for t, tools, _ in hfss.modeler.subtractions}
+        self.assertIn("lid_inside", by_target)
+        self.assertEqual(len(by_target["lid_inside"]), 4)
+        self.assertEqual(len(hfss.modeler.cones), 4)
+
+    def test_fallback_imports_separately_when_duplicate_along_line_unavailable(self):
+        class NoDupModeler(FakeModeler):
+            duplicate_along_line = None
+
+        hfss_nodup = FakeHfss(LID, BOX, lid_has_holes=True)
+        hfss_nodup.modeler = NoDupModeler(LID, BOX, lid_has_holes=True)
+        names = screw_builder.build_screws(
+            hfss_nodup, FRAME, STACK, fit(), log=lambda _m: None)
+        self.assertEqual(names, ["screw_1", "screw_2", "screw_3", "screw_4"])
+        self.assertEqual(len(hfss_nodup.modeler.imports), 4)
 
     def test_the_box_is_cut_to_the_screws_own_diameter(self):
         """The tap drill is for the drawing; the model must not overlap."""
