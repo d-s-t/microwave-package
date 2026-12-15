@@ -423,7 +423,9 @@ def make_pcb(run, combo_id: str, log: Callable[[str], None]) -> None:
     if not os.path.isfile(pcbdoc) or not os.path.isfile(copper_path):
         log("redrawing the board in Altium (this combination kept no PcbDoc)")
         ok, reason = altium_generation.generate_for_combo(
-            run.combo_dir(combo_id), values, materials=materials, log=log)
+            run.combo_dir(combo_id), values, materials=materials, log=log,
+            force_altium=True,
+        )
         if not ok:
             raise RuntimeError(reason)
         if not os.path.isfile(pcbdoc):

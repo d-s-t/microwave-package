@@ -238,13 +238,14 @@ class _AltiumStage:
     """
 
     def __init__(self, run, original_content, parameter_defaults, materials, log,
-                 *, chip_connections: str = "") -> None:
+                 *, chip_connections: str = "", force_altium: bool = False) -> None:
         self._run = run
         self._original = original_content
         self._defaults = parameter_defaults or {}
         self._materials = materials
         self._log = log
         self._chip_connections = chip_connections or ""
+        self._force_altium = bool(force_altium)
         # Board fingerprint -> the combination whose folder already holds
         # those boards (see altium_generation.board_fingerprint).
         self._drawn: Dict[str, str] = {}
@@ -284,11 +285,13 @@ class _AltiumStage:
             return True
 
         run.update_combo(combo_id, altium_status="running")
+        extra_kwargs = {"force_altium": True} if self._force_altium else {}
         ok, reason = _call_with_optional_chip_connections(
             altium_generation.generate_for_combo,
             run.combo_dir(combo_id), values,
             materials=self._materials, log=self._log,
             chip_connections=self._chip_connections,
+            **extra_kwargs,
         )
         run.update_combo(
             combo_id,
@@ -529,6 +532,7 @@ def run_local_stages(
             run, original_content, parameter_defaults,
             analysis_settings.get("materials"), _prefixed(log, "Altium"),
             chip_connections=str(analysis_settings.get("chip_connections") or ""),
+            force_altium=bool(analysis_settings.get("force_altium", False)),
         )
         upstream.append(_Lane("Altium", altium.build, stop_event=stop_event, abort=abort))
     else:

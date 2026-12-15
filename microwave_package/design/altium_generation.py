@@ -996,23 +996,12 @@ def _board_corner_points(
     screw_block_s: float,
 ) -> List[Tuple[float, float]]:
     """Exact match for `AddPlaneCorner` / `AddCorner` in GenerateFromParams.pas."""
-    sx = 1.0 if cx > 0.0 else -1.0
-    sy = 1.0 if cy > 0.0 else -1.0
-    if screw_block_s > 0.0 and abs(abs(cx) - half_l) < 1e-4 and abs(abs(cy) - half_s) < 1e-4:
-        xn = sx * (abs(screw_u) - screw_block_s)
-        yn = sy * (abs(screw_v) - screw_block_s)
-        if arrive_horizontal:
-            return [(xn, cy), (xn, yn), (cx, yn)]
-        return [(cx, yn), (xn, yn), (xn, cy)]
-    if pcb_r > 0.0 and abs(abs(cx) - half_l) < 1e-4 and abs(abs(cy) - half_s) < 1e-4:
-        cu = cx - sx * pcb_r
-        cv = cy - sy * pcb_r
-        pts: List[Tuple[float, float]] = []
-        for k in range(9):
-            theta = (math.pi / 2.0) * (k if arrive_horizontal else (8 - k)) / 8.0
-            pts.append((cu + sx * pcb_r * math.sin(theta), cv + sy * pcb_r * math.cos(theta)))
-        return pts
-    return [(cx, cy)]
+    from . import copper_2port
+
+    return copper_2port.plane_corner_points(
+        cx, cy, arrive_horizontal, half_l, half_s, pcb_r,
+        screw_u, screw_v, screw_block_s,
+    )
 
 
 def _perimeter_coord(port: Any, half_l: float, half_s: float) -> float:
@@ -1141,12 +1130,9 @@ def _port_edge_chain(
 def _point_to_segment_dist(
     px: float, py: float, x1: float, y1: float, x2: float, y2: float,
 ) -> float:
-    dx, dy = x2 - x1, y2 - y1
-    seg_sq = dx * dx + dy * dy
-    if seg_sq < 1e-18:
-        return math.hypot(px - x1, py - y1)
-    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / seg_sq))
-    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+    from . import copper_2port
+
+    return copper_2port.point_to_segment_dist(px, py, x1, y1, x2, y2)
 
 
 def _build_package_regions(
@@ -1639,27 +1625,50 @@ def measure_footprint(
 
 # --- the per-combination stage ----------------------------------------
 
+FORCE_ALTIUM_2PORT_ENV = "MICROWAVE_ALTIUM_2PORT"
+
+
+def use_python_2port(port_count: int, *, force_altium: bool = False) -> bool:
+    """Whether 2-port copper should be generated directly in Python."""
+    if port_count != 2 or force_altium:
+        return False
+    return os.environ.get(FORCE_ALTIUM_2PORT_ENV, "").strip().lower() not in ("1", "true", "yes")
+
+
+def _cleanup_stale_ports_file(ports_file: Path) -> None:
+    """Remove any leftover multi-port sidecar without waiting on an unrelated Altium job."""
+    if _ALTIUM_IN_USE.acquire(blocking=False):
+        try:
+            with contextlib.suppress(OSError):
+                if ports_file.is_file():
+                    ports_file.unlink()
+        finally:
+            _ALTIUM_IN_USE.release()
+
+
 def generate_for_combo(
     combo_dir: str,
     values: Dict[str, float],
     materials: Optional[Dict[str, str]] = None,
     log: Callable[[str], None] = logger.info,
     chip_connections: Optional[str] = None,
+    *,
+    force_altium: bool = False,
 ) -> Tuple[bool, str]:
-    """Regenerate the boards for one combination and leave a copper.txt
+    """Generate the boards for one combination and leave a copper.txt
     in `combo_dir`. Returns (ok, reason).
 
-    Two Altium calls rather than one: the generator writes the boards,
-    then the exporter reads them back and dumps their copper. Keeping
-    them separate means a layout can be regenerated and inspected
-    without an export, and -- more usefully when something breaks -- the
-    report says which of the two failed.
+    For 2-port boards (unless `force_altium=True` or
+    `MICROWAVE_ALTIUM_2PORT=1`), builds `copper.txt` and `bonds.txt`
+    directly in Python (`design.copper_2port`) without starting Altium.
+    Multi-port boards and lazy manufacturing `.PcbDoc` generation still
+    use Altium (`GenerateFromParams` + `ExportCopper`).
 
     A failure here is returned rather than raised. One combination whose
     layout cannot be built should be recorded and skipped, exactly as a
     failed STEP already is, not abort the whole sweep.
     """
-    from . import chip_routing, constraints
+    from . import bonds as bond_layout, chip_routing, constraints, copper_2port
     from .. import paths
 
     # Cheaper to refuse here than to let Altium build a board that is
@@ -1688,6 +1697,27 @@ def generate_for_combo(
         # failure, not the run's: it used to escape as an exception and end
         # the whole sweep.
         return False, f"layout cannot be built: {exc}"
+
+    if use_python_2port(port_count, force_altium=force_altium):
+        started = time.perf_counter()
+        bond_list = bond_layout.layout(
+            values, params["pcb_cpw_gap"], params["chip_cpw_gap"], params.get("chip_pad_gap")
+        )
+        copper_text = copper_2port.generate_copper_text(values, params, bond_list)
+        os.makedirs(combo_dir, exist_ok=True)
+        destination = os.path.join(combo_dir, "copper.txt")
+        with open(destination, "w", encoding="utf-8") as dst:
+            dst.write(copper_text)
+        bond_layout.write_file(os.path.join(combo_dir, "bonds.txt"), bond_list)
+        combo_ports = os.path.join(combo_dir, "ports.txt")
+        with contextlib.suppress(OSError):
+            if os.path.isfile(combo_ports):
+                os.remove(combo_ports)
+        _cleanup_stale_ports_file(paths.ALTIUM_OUT_DIR / "ports.txt")
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        log(f"2-port copper generated in Python ({elapsed_ms:.1f} ms) -> {destination}")
+        return True, ""
+
     from . import smp
 
     # Held from the parameter file to the copy out of generated/:
@@ -1708,8 +1738,6 @@ def generate_for_combo(
         # The bond layout is computed once and shared: Altium places the pads
         # from it and HFSS builds the wires from it, so the two cannot drift
         # apart when a parameter changes.
-        from . import bonds as bond_layout
-
         os.makedirs(paths.ALTIUM_OUT_DIR, exist_ok=True)
         bond_layout.write_file(
             str(paths.ALTIUM_BONDS_FILE),
