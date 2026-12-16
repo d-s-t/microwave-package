@@ -154,12 +154,15 @@ class TestCopperAtCorners(unittest.TestCase):
         self.assertEqual(cg.copper_reaching_corners(crossing_arc, X, Y, R), (False, True))
         self.assertEqual(cg.copper_reaching_corners(central, X, Y, R), (False, False))
 
-    def test_a_ground_plane_across_the_board_is_clipped_unless_already_rounded(self):
+    def test_a_ground_plane_across_the_board_is_clipped_even_when_rounded_by_chords(self):
+        # Even an 8-chord rounded ground plane has corner vertices quantized to
+        # ExportCopper precision (~5 nm outside the exact arc), so planes reaching
+        # the corner square must be clipped to avoid touching `box` cavity walls.
         sharp_plane = cg.BoardCopper("pcb", regions=[cg.Region("top", (
             (-X, -Y), (X, -Y), (X, Y), (-X, Y)))])
         rounded_plane = cg.BoardCopper("pcb", regions=[cg.Region("top", tuple(po.outline_points(X, Y, R, steps=8)))])
         self.assertEqual(cg.copper_reaching_corners(sharp_plane, X, Y, R), (True, False))
-        self.assertEqual(cg.copper_reaching_corners(rounded_plane, X, Y, R), (False, False))
+        self.assertEqual(cg.copper_reaching_corners(rounded_plane, X, Y, R), (True, False))
 
     def test_a_track_in_the_middle_is_left_alone(self):
         track = cg.BoardCopper("pcb", tracks=[cg.Track("top", -10, 0, 10, 0, 0.5)])

@@ -1260,41 +1260,44 @@ def _inside(u: float, v: float, points) -> bool:
 
 def copper_reaching_corners(copper: BoardCopper, half_length: float, half_side: float,
                             radius: float) -> Tuple[bool, bool]:
-    """Whether any plane-type copper, and any via, extends outside the rounded
-    board outline at a corner.
+    """Whether any plane-type copper, and any via, reaches a rounded corner.
 
     Returns `(planes, vias)`. Planes are tracks, pads and regions on either
-    layer; vias are the posts. Uses exact signed distance to the rounded
-    outline (`pcb_outline.clearance_inside`) rather than a bounding-box check
-    against the R x R corner square, so vias and already-rounded ground planes
-    that sit cleanly inside the corner arc do not trigger expensive false-
-    positive corner booleans.
+    layer; vias are the posts. Planes use the conservative corner-square check
+    (`pcb_outline.reaches_corner`) so even 8-chord rounded copper polygons whose
+    5-decimal-place Altium vertices sit a few nanometres outside the exact
+    cavity arc still get clipped to match `box` and `pcb_substrate`. Vias use
+    exact `pcb_outline.clearance_inside` so vias cleanly inside the arc do not
+    trigger expensive false-positive corner booleans across thousands of posts.
     """
     if radius <= 0:
         return False, False
     from . import pcb_outline
 
-    def point_outside(u: float, v: float) -> bool:
-        return pcb_outline.clearance_inside(u, v, half_length, half_side, radius) < -COINCIDENT_MM
+    def hits(bounds) -> bool:
+        return pcb_outline.reaches_corner(bounds, half_length, half_side, radius)
 
     planes = False
     for track in copper.tracks:
         half = track.width / 2.0
-        for u, v in ((track.x1, track.y1), (track.x2, track.y2)):
-            if any(point_outside(u + du, v + dv)
-                   for du in (-half, half) for dv in (-half, half)):
-                planes = True
-                break
-        if planes:
+        if hits((min(track.x1, track.x2) - half, min(track.y1, track.y2) - half,
+                 max(track.x1, track.x2) + half, max(track.y1, track.y2) + half)):
+            planes = True
             break
     if not planes:
         for pad in copper.pads:
-            if any(point_outside(u, v) for u, v in pad.corners()):
+            xs = [u for u, _v in pad.corners()]
+            ys = [v for _u, v in pad.corners()]
+            if hits((min(xs), min(ys), max(xs), max(ys))):
                 planes = True
                 break
     if not planes:
         for region in copper.regions:
-            if any(point_outside(u, v) for u, v in region.points):
+            if not region.points:
+                continue
+            xs = [u for u, _v in region.points]
+            ys = [v for _u, v in region.points]
+            if hits((min(xs), min(ys), max(xs), max(ys))):
                 planes = True
                 break
 

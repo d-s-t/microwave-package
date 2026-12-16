@@ -141,7 +141,7 @@ def _lid_needs_countersink(modeler, frame, u: float, v: float, screws,
             names = probe(frame.point(pu, pv, pw))
         except Exception:  # noqa: BLE001 -- unknown: cut, as before
             return True
-        if "lid_inside" in names:
+        if names and "lid_inside" in names:
             return True
     return False
 

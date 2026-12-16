@@ -311,8 +311,10 @@ class TestLaunchWavePortsMultiBlockVias(unittest.TestCase):
 
 
 class TestRoundedCornerViaFalsePositive(unittest.TestCase):
-    def test_realistic_corner_vias_do_not_trigger_clip_to_outline(self):
-        # Mimic real boards: vias sit inside the 1 mm corner square but >0.25 mm clear of the arc.
+    def test_realistic_corner_vias_do_not_trigger_clip_to_outline_while_planes_do(self):
+        # Mimic real boards: vias sit inside the 1 mm corner square but >0.25 mm clear of the arc,
+        # while the rounded ground plane reaches the corner square (where 5 nm ExportCopper rounding
+        # can protrude past the exact SolidWorks box cavity arc) and must still be clipped.
         hl, hs, r = 25.0, 12.5, 1.0
         vias = [
             cg.Via(24.0, 11.863, 0.3, 0.15),
@@ -320,12 +322,14 @@ class TestRoundedCornerViaFalsePositive(unittest.TestCase):
             cg.Via(24.0, -11.863, 0.3, 0.15),
             cg.Via(-24.0, -11.863, 0.3, 0.15),
         ]
+        # Quantized 5-decimal-place rounded plane (as ExportCopper writes it).
+        pts = tuple((round(u, 5), round(v, 5)) for u, v in po.outline_points(hl, hs, r, steps=8))
         board = cg.BoardCopper(
             name="package",
             vias=vias,
-            regions=[cg.Region("top", tuple(po.outline_points(hl, hs, r, steps=8)))],
+            regions=[cg.Region("top", pts)],
         )
-        self.assertEqual(cg.copper_reaching_corners(board, hl, hs, r), (False, False))
+        self.assertEqual(cg.copper_reaching_corners(board, hl, hs, r), (True, False))
 
 
 if __name__ == "__main__":
