@@ -311,7 +311,7 @@ def one_aedt_at_a_time(fn):
 # default of vacuum, which is indistinguishable from a real choice.
 MATERIAL_FALLBACKS = {
     "mat_box": "aluminum",
-    "mat_pcb": "Rogers TMM 10i (tm)",
+    "mat_pcb": "Rogers RO3003 (tm)",
     "mat_chip": "silicon",
     "mat_vacuum": "vacuum",
     "mat_conductor_pcb": "copper",

@@ -12,7 +12,7 @@ DUROID = "Rogers RT/duroid 5880 (tm)"
 
 def values(trace, route_width=None):
     base = eq.get_numeric_parameters(eq.read_file(str(paths.DEFAULT_EQUATIONS_FILE)))
-    v = {**base, "cpw_trace_width": trace, "no_chip": 1.0, "pedestal_depth": 0.0}
+    v = {**base, "cpw_trace_width": trace, "pcb_width": 0.381, "no_chip": 1.0, "pedestal_depth": 0.0}
     if route_width is not None:
         v["route_width"] = route_width
     return v
@@ -35,7 +35,8 @@ class TestRouteWidth(unittest.TestCase):
         self.assertIsNone(constraints.check_layout(values(0.5, 1.2), DUROID))
 
     def test_the_shipped_defaults_are_unaffected(self):
-        self.assertIsNone(constraints.check_layout(values(0.2)))
+        self.assertIsNone(constraints.check_layout(
+            eq.get_numeric_parameters(eq.read_file(str(paths.DEFAULT_EQUATIONS_FILE)))))
 
     def test_the_message_says_what_to_change(self):
         reason = constraints.check_layout(values(0.5, 0.5), DUROID)

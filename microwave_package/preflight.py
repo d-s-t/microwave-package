@@ -271,7 +271,7 @@ MANUAL_CHECKS = [
 ]
 
 
-def run(values: Optional[Dict[str, float]] = None, mat_pcb: str = "Rogers TMM 10i (tm)",
+def run(values: Optional[Dict[str, float]] = None, mat_pcb: str = "Rogers RO3003 (tm)",
         mat_chip: str = "silicon", fab: Optional[Dict[str, float]] = None,
         has_chip: Optional[bool] = None) -> List[Check]:
     values = _values(values) if values is None or "pcb_length" not in values else dict(values)
@@ -337,7 +337,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         overrides[name.strip()] = float(value)
     if args.no_chip:
         overrides["no_chip"] = 1.0
-    mat_pcb = args.mat_pcb or (CANDIDATE_PCB if args.candidate else "Rogers TMM 10i (tm)")
+    mat_pcb = args.mat_pcb or (CANDIDATE_PCB if args.candidate else "Rogers RO3003 (tm)")
     fab = {k.strip(): float(v) for k, _, v in (f.partition("=") for f in args.fab)}
     values = _values(overrides)
     checks = run(values, mat_pcb, args.mat_chip, fab)

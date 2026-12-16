@@ -1,8 +1,8 @@
-"pcb_length"= 50.0	' length of the chip in the direction of the feadline
+"pcb_length"= 40.0	' length of the chip in the direction of the feadline
 
 "pcb_side"= 25   	' length of the chip in the other direction
 
-"pcb_width"= 0.381	' thickness of the PCB (381 um)
+"pcb_width"= 0.508	' thickness of the PCB (508 um)
 
 "wall_width"= 1 	' minimal width from the box walls
 
@@ -30,7 +30,7 @@
 
 "cavity_clearance"= 0.1	' per-side wiggle room between the die and the PCB opening it drops into
 
-"pedestal_depth"= 0.5	' depth of the pedestal under the chip
+"pedestal_depth"= 2.0	' depth of the pedestal under the chip
 
 "chip_leg"= 0.8 	' size of the legs the chip lay on in case there is pedestal
 
@@ -84,7 +84,7 @@
 
 "vent_depth" = 0.3 ' depth of each vent groove, down from the top face of the box floor (the face the PCB rests on)
 
-"cpw_trace_width"= 0.2	' width of the CPW signal trace on the PCB (the gap is solved for 50 ohm, not typed)
+"cpw_trace_width"= 0.48	' width of the CPW signal trace on the PCB (the gap is solved for 50 ohm, not typed)
 
 "chip_trace_width"= 0.2	' width of the CPW signal trace on the die, with its own gap solved for 50 ohm on the silicon; a width that suits the PCB (0.4 mm on RT/duroid 5880) is not a CPW on a 0.381 mm die, so the die's does not follow cpw_trace_width
 

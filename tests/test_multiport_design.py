@@ -33,6 +33,7 @@ from microwave_package.workflow import simple_pdf
 from tests.test_copper_geometry import FRAME, STACK, FakeModeler
 
 TMM = "Rogers TMM 10i (tm)"
+RO3003 = "Rogers RO3003 (tm)"
 
 
 def defaults(**overrides):
@@ -76,8 +77,11 @@ class TestMultiportParameters(unittest.TestCase):
     def test_default_txt_preserves_two_port_defaults_and_adds_port_pitch(self):
         v = defaults()
         self.assertEqual(v["port_count"], 2)
-        self.assertEqual(v["pcb_length"], 50.0)
+        self.assertEqual(v["pcb_length"], 40.0)
         self.assertEqual(v["pcb_side"], 25.0)
+        self.assertEqual(v["pcb_width"], 0.508)
+        self.assertEqual(v["pedestal_depth"], 2.0)
+        self.assertEqual(v["cpw_trace_width"], 0.48)
         self.assertEqual(v["port_space"], 6.0)
         self.assertEqual(v["port_pitch"], 8.0)
 
@@ -107,9 +111,10 @@ class TestPortLayout(unittest.TestCase):
         self.assertEqual((j1.angle_deg, j2.angle_deg), (90.0, 270.0))
         self.assertEqual((j1.inboard_dir, j2.inboard_dir), ((1.0, 0.0), (-1.0, 0.0)))
 
-        origin = smp.launch_origin(25.0, 6.0)
-        centre = smp.launch_centre(25.0, 6.0)
-        inner = smp.launch_inner_edge(25.0, 6.0)
+        half_l = v["pcb_length"] / 2.0
+        origin = smp.launch_origin(half_l, v["port_space"])
+        centre = smp.launch_centre(half_l, v["port_space"])
+        inner = smp.launch_inner_edge(half_l, v["port_space"])
         self.assertAlmostEqual(j1.x, -origin)
         self.assertAlmostEqual(j2.x, origin)
         self.assertEqual((j1.y, j2.y), (0.0, 0.0))
@@ -300,23 +305,23 @@ class TestMultiportConstraints(unittest.TestCase):
         ]
         for v in cases:
             with self.subTest(n=v["port_count"], L=v["pcb_length"], S=v["pcb_side"], nc=v["no_chip"]):
-                self.assertIsNone(constraints.check_layout(v, TMM))
+                self.assertIsNone(constraints.check_layout(v, RO3003))
                 self.assertIsNone(constraints.check_smp_window(v))
 
     def test_unsupported_port_count_and_nonpositive_pitch_are_refused(self):
         for bad in (1, 3, 4, 10, 2.5):
-            reason = constraints.check_layout(defaults(port_count=bad), TMM)
+            reason = constraints.check_layout(defaults(port_count=bad), RO3003)
             self.assertIsNotNone(reason)
             self.assertIn("port_count", reason)
         reason = constraints.check_layout(
-            defaults(port_count=6, pcb_length=40.0, pcb_side=40.0, port_pitch=0.0), TMM
+            defaults(port_count=6, pcb_length=40.0, pcb_side=40.0, port_pitch=0.0), RO3003
         )
         self.assertIsNotNone(reason)
         self.assertIn("port_pitch", reason)
 
     def test_50x25_with_six_ports_and_default_port_space_is_refused(self):
         """pcb_side=25 (half=12.5) cannot hold a +-y SMP window/launch outside the die."""
-        reason = constraints.check_layout(defaults(port_count=6), TMM)
+        reason = constraints.check_layout(defaults(port_count=6), RO3003)
         self.assertIsNotNone(reason)
         self.assertIn("pcb_side", reason)
 
@@ -326,7 +331,7 @@ class TestMultiportConstraints(unittest.TestCase):
         reason = constraints.check_smp_window(v)
         self.assertIsNotNone(reason)
         self.assertIn("port_pitch", reason)
-        self.assertIsNotNone(constraints.check_layout(v, TMM))
+        self.assertIsNotNone(constraints.check_layout(v, RO3003))
 
     def test_wide_port_pitch_colliding_with_corner_screws_is_refused(self):
         """Pushing paired ports outward hits the M2 corner screw countersink/keep-out."""
@@ -351,7 +356,7 @@ class TestMultiportConstraints(unittest.TestCase):
         """50x25 with port_space=2.0 puts launch_inner - clear at 4.10 mm vs bonding 3.75 mm
         (0.35 mm free < trace + 2*gap), so the paired +-y fanout cannot fit."""
         v = defaults(port_count=6, pcb_length=50.0, pcb_side=25.0, port_space=2.0, port_pitch=8.0)
-        reason = constraints.check_layout(v, TMM)
+        reason = constraints.check_layout(v, RO3003)
         self.assertIsNotNone(reason)
         self.assertIn("fanout", reason)
 
@@ -360,7 +365,7 @@ class TestMultiportConstraints(unittest.TestCase):
             port_count=8, pcb_length=40.0, pcb_side=40.0,
             chip_length=2.2, chip_side=2.2, pedestal_size=2.0, pedestal_corner_radius=0.5,
         )
-        reason = constraints.check_layout(v, TMM)
+        reason = constraints.check_layout(v, RO3003)
         self.assertIsNotNone(reason)
         self.assertIn("die", reason)
 
@@ -452,8 +457,8 @@ class TestMultiportExports(unittest.TestCase):
         # Both 0/180 deg (0.48x1.4) and 90/270 deg (1.4x0.48) SMP pad apertures exist
         self.assertIn("R,0.48X1.4", top)
         self.assertIn("R,1.4X0.48", top)
-        # Diagonal 45-deg tracks use a circular aperture of 0.2 mm
-        self.assertIn("C,0.2", top)
+        # Diagonal 45-deg tracks use a circular aperture of cpw_trace_width (0.48 mm)
+        self.assertIn("C,0.48", top)
         # Vertical & horizontal stubs + 45-deg pad + top region all emit G36..G37 regions
         self.assertGreater(top.count("G36*"), 16)
         self.assertEqual(top.count("G36*"), top.count("G37*"))

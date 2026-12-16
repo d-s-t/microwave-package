@@ -11,7 +11,7 @@ DUROID = "Rogers RT/duroid 5880 (tm)"
 
 def values(trace):
     base = eq.get_numeric_parameters(eq.read_file(str(paths.DEFAULT_EQUATIONS_FILE)))
-    return {**base, "cpw_trace_width": trace, "no_chip": 1.0, "pedestal_depth": 0.0}
+    return {**base, "cpw_trace_width": trace, "pcb_width": 0.381, "no_chip": 1.0, "pedestal_depth": 0.0}
 
 
 def gap_um(trace):
@@ -36,7 +36,9 @@ class TestMinimumGap(unittest.TestCase):
         self.assertGreater(gap_um(0.5), 1000.0 * constraints.MIN_CPW_GAP)
 
     def test_the_default_substrate_is_unaffected(self):
-        self.assertIsNone(constraints.check_layout(values(0.2)))
+        self.assertIsNone(constraints.check_layout(values(0.2), "Rogers TMM 10i (tm)"))
+        self.assertIsNone(constraints.check_layout(eq.get_numeric_parameters(
+            eq.read_file(str(paths.DEFAULT_EQUATIONS_FILE)))))
 
 
 if __name__ == "__main__":

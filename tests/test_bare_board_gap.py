@@ -58,7 +58,7 @@ class TestTheChipBoardRunsOfTheBoxStudy(unittest.TestCase):
     as 29 mm, so copper.txt had the die's grounds at |y| from 3 to 29.5 mm -- no ground beside
     the line, and a metal sheet reaching 26 mm past the die into the PCB, lid and walls."""
 
-    CANDIDATE = dict(route_width=1.0, route_clearence=0.2)
+    CANDIDATE = dict(route_width=1.0, route_clearence=0.2, pcb_width=0.381)
 
     def test_the_die_gets_a_real_cpw(self):
         v = values(0.4, False, **self.CANDIDATE)

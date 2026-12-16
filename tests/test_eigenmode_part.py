@@ -158,7 +158,8 @@ class TestCreatingAnEigenmodePart(RunsRoot):
         self.assertEqual(s["reference_plane"], "launch")
 
     def test_connectors_kept_are_terminated_in_the_port_impedance_too(self):
-        child = companion.create_eigenmode_part(self.parent, self.combos)
+        parent = self.driven(launch_connectors="kept")
+        child = companion.create_eigenmode_part(parent, list(parent.state["combos"]))
         self.assertEqual(child.analysis_settings["connector_termination_ohm"], 50.0)
         self.assertEqual(child.analysis_settings["modes"], companion.MAX_EIGEN_MODES)
 

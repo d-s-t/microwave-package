@@ -596,7 +596,7 @@ def run_script(
 
 def build_params(
     values: Dict[str, float],
-    mat_pcb: str = "Rogers TMM 10i (tm)",
+    mat_pcb: str = "Rogers RO3003 (tm)",
     mat_chip: str = "silicon",
     target_z0: float = 50.0,
 ) -> Dict[str, float]:
@@ -1684,7 +1684,7 @@ def generate_for_combo(
     try:
         params = build_params(
             values,
-            mat_pcb=materials.get("mat_pcb", "Rogers TMM 10i (tm)"),
+            mat_pcb=materials.get("mat_pcb", "Rogers RO3003 (tm)"),
             mat_chip=materials.get("mat_chip", "silicon"),
         )
         ports_plan = (
@@ -1852,7 +1852,7 @@ def board_fingerprint(values: Dict[str, float],
     try:
         params = build_params(
             values,
-            mat_pcb=materials.get("mat_pcb", "Rogers TMM 10i (tm)"),
+            mat_pcb=materials.get("mat_pcb", "Rogers RO3003 (tm)"),
             mat_chip=materials.get("mat_chip", "silicon"),
         )
         bond_list = bond_layout.layout(values, params["pcb_cpw_gap"], params["chip_cpw_gap"],

@@ -126,16 +126,17 @@ REFERENCE_PLANES = [
     },
 ]
 
-DEFAULT_REFERENCE_PLANE = REFERENCE_PLANE_CONNECTOR
+DEFAULT_REFERENCE_PLANE = REFERENCE_PLANE_LAUNCH
 
 # What the connectors are for the planes that terminate them (every plane
 # but `connector`). "kept" is the real connector with a matched port in its
-# bore; the other two take the connector out of the measurement, so the
-# line runs on past the lumped port to a board edge with nothing behind it.
+# bore; the other modes take the connector out of the measurement, so the
+# line runs on past the port to a board edge with nothing behind it.
 CONNECTORS_KEPT = "kept"
 CONNECTORS_VACUUM = "vacuum"
 CONNECTORS_REMOVED = "removed"
 CONNECTORS_DIELECTRIC = "dielectric"
+DEFAULT_LAUNCH_CONNECTORS = CONNECTORS_REMOVED
 CONNECTOR_MODES = [
     {"value": CONNECTORS_KEPT, "label": "Kept, terminated",
      "help": "The real connectors, each with a matched port in its bore."},
@@ -220,11 +221,8 @@ def place_ports(hfss, layout, analysis_settings: Dict[str, Any], log=logger.info
     connectors = analysis_settings.get("launch_connectors", CONNECTORS_KEPT) or CONNECTORS_KEPT
     if connectors not in {m["value"] for m in CONNECTOR_MODES}:
         raise PortPlacementError(f"Unknown launch_connectors {connectors!r}.")
-    if connectors != CONNECTORS_KEPT and plane == REFERENCE_PLANE_CONNECTOR:
-        raise PortPlacementError(
-            "launch_connectors other than 'kept' needs a lumped plane (launch, bonds or chip): "
-            "the connector plane's port is in the connector."
-        )
+    if plane == REFERENCE_PLANE_CONNECTOR:
+        connectors = CONNECTORS_KEPT
     if plane != REFERENCE_PLANE_CONNECTOR and plane in {p["value"] for p in REFERENCE_PLANES}:
         if connectors == CONNECTORS_KEPT:
             _terminate_connectors(hfss, impedance, log=log)

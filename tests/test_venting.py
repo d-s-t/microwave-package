@@ -119,7 +119,7 @@ class TestTheCheck(unittest.TestCase):
         self.assertIn("vent_width", venting.check(values(vent_width=0.1)))
 
     def test_too_deep_for_the_floor(self):
-        self.assertIn("floor", venting.check(values(vent_depth=1.1, screw_engagement=1.2)))
+        self.assertIn("floor", venting.check(values(vent_depth=1.1, screw_engagement=1.2, pedestal_depth=0.5)))
 
     def test_layout_check_reports_it(self):
         self.assertIn("vent", constraints.check_layout(values(vent_width=0.1)) or "")
