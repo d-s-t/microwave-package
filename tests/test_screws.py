@@ -353,7 +353,7 @@ class FakeModeler:
             hole_r = 2.3 / 2.0 + (point[1] - (lid_top - depth))
         else:
             hole_r = 2.3 / 2.0
-        for u, v in screws.plan(fit()).positions:
+        for u, v in screws.plan(_builder_values()).positions:
             cx, _, cz = FRAME.point(u, v, 0.0)
             if ((point[0] - cx) ** 2 + (point[2] - cz) ** 2) ** 0.5 < hole_r:
                 return []
@@ -396,10 +396,14 @@ LID = (0, 3.416, 0, 52, 4.916, 27)      # 1.5 mm thick, resting on the copper
 BOX = (0, 0.0, 0, 52, 6.0, 27)
 
 
+def _builder_values(**overrides):
+    return fit(pcb_length=50.0, pcb_width=0.381, pedestal_depth=0.5, **overrides)
+
+
 def build(values=None, lid=LID, box=BOX, *, lid_has_holes=False):
     hfss = FakeHfss(lid, box, lid_has_holes=lid_has_holes)
     names = screw_builder.build_screws(
-        hfss, FRAME, STACK, values or fit(), log=lambda _m: None)
+        hfss, FRAME, STACK, values or _builder_values(), log=lambda _m: None)
     return hfss, names
 
 
@@ -454,10 +458,11 @@ class TestTheBuilder(unittest.TestCase):
              round((hfss.modeler[n].bounding_box[2] + hfss.modeler[n].bounding_box[5]) / 2.0, 3))
             for n in ("screw_1", "screw_2", "screw_3", "screw_4")
         )
-        inset = fit()["screw_inset"]
+        bv = _builder_values()
+        inset = bv["screw_inset"]
         expected = sorted(
             (round(FRAME.point(u, v, 0.0)[0], 3), round(FRAME.point(u, v, 0.0)[2], 3))
-            for u, v in screws.plan(fit()).positions
+            for u, v in screws.plan(bv).positions
         )
         self.assertEqual(centers, expected)
         near_x, far_x = 26.0 - (25.0 - inset), 26.0 + (25.0 - inset)

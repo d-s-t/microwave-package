@@ -261,7 +261,7 @@ class TestSettingsPlumbing(unittest.TestCase):
         defaults = registry.all_defaults()
         self.assertEqual(defaults["fine_halfwidth_linewidths"], 0.5)
         self.assertEqual(defaults["fine_points_per_linewidth"], 20.0)
-        self.assertEqual(defaults["fine_windows"], "auto")
+        self.assertEqual(defaults["fine_windows"], "off")
         self.assertEqual(defaults["adapt_at"], "f_stop")
 
     def test_text_fields_are_stripped_and_selects_still_validated(self):

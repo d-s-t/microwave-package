@@ -33,6 +33,7 @@ TMM = "Rogers TMM 10i (tm)"
 
 def defaults(**changes):
     values = eq.get_numeric_parameters(eq.read_file(str(paths.DEFAULT_EQUATIONS_FILE)))
+    values.update({"pcb_length": 50.0, "pcb_width": 0.381, "cpw_trace_width": 0.2})
     values.update(changes)
     return values
 
@@ -135,6 +136,9 @@ class TestWindow(unittest.TestCase):
     def test_the_layout_check_passes_the_defaults_and_refuses_a_window_too_small(self):
         self.assertIsNone(constraints.check_layout(defaults(), TMM))
         self.assertIn("smp_window_extra", constraints.check_layout(defaults(smp_window_extra=0.1), TMM))
+        shipped = eq.get_numeric_parameters(eq.read_file(str(paths.DEFAULT_EQUATIONS_FILE)))
+        self.assertIsNone(constraints.check_layout(shipped))
+        self.assertIn("smp_window_extra", constraints.check_layout({**shipped, "smp_window_extra": 0.1}))
 
     def test_the_lid_volume_change_the_script_must_find_with_no_reliefs_is_minus_13p294778(self):
         # Each window's hole grows from 5.1 mm square to 5.6 mm with R1 corners (the corners give back

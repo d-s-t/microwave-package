@@ -117,8 +117,8 @@ class TestStartingFromTheParentsGeometry(RunsRoot):
         for name in ("box", "lid_inside"):
             step[name] = os.path.join(folder, f"{combo}_{name}.STEP")
             open(step[name], "w").write(name)
-        for name in ("dimensions.txt", "copper.txt"):
-            open(os.path.join(folder, name), "w").write(name)
+        open(os.path.join(folder, "dimensions.txt"), "w").write("dimensions.txt")
+        open(os.path.join(folder, "copper.txt"), "w").write("board=package\n")
         parent.update_combo(combo, step_paths=step, step_status="done", altium_status="done")
 
         child = companion.create_refinement(parent, "12:13", [combo])

@@ -496,10 +496,11 @@ def _solve_settings_from_form(form) -> dict:
     recoverable from a wrong number and not from a form that will not
     submit.
     """
-    solution_type = form.get("solution_type") or registry.default_solution_type()
+    default_type = pipeline.DEFAULT_ANALYSIS_SETTINGS["solution_type"]
+    solution_type = form.get("solution_type") or default_type
     if not registry.is_known(solution_type):
         logger.warning("Unknown solution type %r from the form; using the default.", solution_type)
-        solution_type = registry.default_solution_type()
+        solution_type = default_type
 
     settings = {"solution_type": solution_type, **registry.all_defaults()}
     # A pair solves both types, so both types' controls count.
@@ -521,6 +522,8 @@ def _solve_settings_from_form(form) -> dict:
     # solution type (Eigenmode, DrivenModal, or CAD+PCB-only).
     if "chip_connections" in form:
         settings["chip_connections"] = form.get("chip_connections", "").strip()
+    if settings.get("reference_plane") == ports.REFERENCE_PLANE_CONNECTOR:
+        settings["launch_connectors"] = ports.CONNECTORS_KEPT
     return settings
 
 

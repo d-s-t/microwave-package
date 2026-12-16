@@ -660,12 +660,12 @@ def _run_stages(run: Run, queue: Optional["queue_common.QueuePaths"], log=logger
 # `solution_type` decides which half is ever read. See that module for
 # why the unused half is kept rather than stripped.
 DEFAULT_ANALYSIS_SETTINGS = {
-    "solution_type": registry.default_solution_type(),
+    "solution_type": DRIVEN_MODAL,
     **registry.all_defaults(),
     # Solve Eigenmode AND Driven Modal for every combination, as a pair of
     # runs (see workflow/companion.py). Which solution type the form or
     # command line picked only matters with this off.
-    "run_both": True,
+    "run_both": False,
     # Build only local CAD (SolidWorks STEP), Altium PCB, manufacturing
     # previews, and layout preview -- skipping AEDT model building and remote
     # HFSS queueing. Opt-in for any supported port_count (2, 6, or 8).
@@ -681,7 +681,7 @@ DEFAULT_ANALYSIS_SETTINGS = {
     "use_altium": True,
     "materials": {
         "mat_box": "aluminum",
-        "mat_pcb": "Rogers TMM 10i (tm)",
+        "mat_pcb": "Rogers RO3003 (tm)",
         "mat_chip": "silicon",
         "mat_vacuum": "vacuum",
         "perfect_e_box": True,
@@ -837,7 +837,7 @@ def build_analysis_settings(args: argparse.Namespace) -> dict:
         **solver,
         "run_both": getattr(args, "run_both", False),
         "skip_hfss": getattr(args, "skip_hfss", False),
-        "fine_windows": getattr(args, "fine_windows", "auto"),
+        "fine_windows": getattr(args, "fine_windows", "off"),
         "fine_windows_manual": getattr(args, "fine_windows_manual", ""),
         "adapt_at": getattr(args, "adapt_at", "f_stop"),
         "solution_type": args.solution_type,
@@ -848,7 +848,7 @@ def build_analysis_settings(args: argparse.Namespace) -> dict:
         "sweep_points": args.sweep_points,
         "port_impedance_ohm": args.port_impedance_ohm,
         "reference_plane": args.reference_plane,
-        "chip_connections": getattr(args, "chip_connections", ""),
+        "chip_connections": getattr(args, "chip_connections", "1-2"),
         "aedt_version": args.aedt_version,
         "student_version": args.student_version,
         "graphical": args.graphical,
@@ -873,6 +873,8 @@ def build_analysis_settings(args: argparse.Namespace) -> dict:
     # which of the five settings it then changed. Web-made runs have neither.
     settings["solver_preset"] = preset
     settings["solver_overrides"] = [key for key in solver_presets.SOLVER_KEYS if key in overrides]
+    if settings.get("reference_plane") == ports.REFERENCE_PLANE_CONNECTOR:
+        settings["launch_connectors"] = ports.CONNECTORS_KEPT
     return settings
 
 
@@ -900,7 +902,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--solution-type", choices=[t["value"] for t in registry.solution_types()],
-        default=registry.default_solution_type(),
+        default=DRIVEN_MODAL,
         help="Eigenmode reports resonant frequencies and Q; DrivenModal drives the "
              "two ports and reports S11/S21. The settings below are grouped by which "
              "one they apply to -- the other group is ignored.",
@@ -910,7 +912,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-delta-f", type=float, default=None, help="Maximum Delta Frequency Per Pass (%%); default from --preset, else 3.0")
     parser.add_argument("--min-freq-safety-factor", type=float, default=0.1)
     # DrivenModal settings.
-    parser.add_argument("--f-start-ghz", type=float, default=1.0, help="Frequency sweep start")
+    parser.add_argument("--f-start-ghz", type=float, default=0.1, help="Frequency sweep start")
     parser.add_argument("--f-stop-ghz", type=float, default=20.0, help="Frequency sweep stop")
     parser.add_argument("--sweep-points", type=int, default=401, help="Frequency points reported by the sweep")
     parser.add_argument("--max-delta-s", type=float, default=None, help="Maximum Delta S Per Pass; default from --preset, else 0.02")
@@ -925,7 +927,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
              "'chip' puts one on the die's CPW just inboard of where the bonds land.",
     )
     parser.add_argument(
-        "--fine-windows", choices=["auto", "off"], default="auto",
+        "--fine-windows", choices=["auto", "off"], default="off",
         help="Driven sweep: add a narrow, densely sampled window around each eigenmode "
              "(needs the paired Eigenmode run) beside the coarse sweep.")
     parser.add_argument(
@@ -936,11 +938,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Driven sweep: refine the mesh at the top of the sweep, or just above the "
              "highest eigenmode in it.")
     parser.add_argument(
-        "--no-pair", dest="run_both", action="store_false", default=True,
-        help="Solve only --solution-type. By default every combination is solved twice, "
-             "as an Eigenmode run and then a Driven Modal run on the same geometry.")
+        "--pair", dest="run_both", action="store_true", default=False,
+        help="Solve every combination twice, as an Eigenmode run and then a Driven Modal "
+             "run on the same geometry.")
     parser.add_argument(
-        "--chip-connections", default="", metavar="SPEC",
+        "--no-pair", dest="run_both", action="store_false",
+        help="Solve only --solution-type (default).")
+    parser.add_argument(
+        "--chip-connections", default="1-2", metavar="SPEC",
         help="On-chip port-to-port routing pairs (e.g. '1-2,3-4,5-6' for 6-port, '1-2,6-8' for "
              "8-port, or 'none' for open pads). Blank uses the default (1-2 for 2-port, open "
              "pads for 6/8-port).",
@@ -962,7 +967,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--graphical", action="store_true", help="Show the AEDT UI while building")
     parser.add_argument("--poll-seconds", type=float, default=10.0, help="Queue status poll interval")
     parser.add_argument("--mat-box", type=str, default="aluminum")
-    parser.add_argument("--mat-pcb", type=str, default="Rogers TMM 10i (tm)")
+    parser.add_argument("--mat-pcb", type=str, default="Rogers RO3003 (tm)")
     parser.add_argument("--mat-chip", type=str, default="silicon")
     parser.add_argument("--mat-vacuum", type=str, default="vacuum")
     parser.add_argument("--no-perfect-e-box", dest="perfect_e_box", action="store_false", default=True)

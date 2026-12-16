@@ -223,8 +223,16 @@ class TestCreateRunOptInAndGuard(_RunsRootCase):
         )
         self.assertFalse(pipeline.is_cad_pcb_only(run.analysis_settings))
         self.assertFalse(run.analysis_settings["skip_hfss"])
+        self.assertFalse(run.analysis_settings["run_both"])
         self.assertEqual(registry.solution_type_of(run.analysis_settings), DRIVEN_MODAL)
-        self.assertIn("eigen_run_id", run.config)
+        self.assertNotIn("eigen_run_id", run.config)
+
+        paired = pipeline.create_run(
+            [SweepParameter(name="pedestal_depth", values=[0.0, 1.0])],
+            _settings(run_both=True),
+            {},
+        )
+        self.assertIn("eigen_run_id", paired.config)
 
     def test_port_count_two_explicit_skip_hfss_creates_single_run(self):
         run = pipeline.create_run(

@@ -96,13 +96,20 @@ class TestBadInput(unittest.TestCase):
         self.assertEqual(settings["f_stop_ghz"], registry.all_defaults()["f_stop_ghz"])
 
     def test_an_unknown_solution_type_falls_back_to_the_default(self):
+        from microwave_package import pipeline
         settings = webapp._solve_settings_from_form(form(solution_type="Bogus"))
-        self.assertEqual(settings["solution_type"], registry.default_solution_type())
+        self.assertEqual(settings["solution_type"], pipeline.DEFAULT_ANALYSIS_SETTINGS["solution_type"])
 
-    def test_a_submission_with_no_solution_type_is_an_eigenmode_run(self):
+    def test_a_submission_with_no_solution_type_is_a_driven_modal_run(self):
         self.assertEqual(
-            webapp._solve_settings_from_form(form())["solution_type"], "Eigenmode"
+            webapp._solve_settings_from_form(form())["solution_type"], "DrivenModal"
         )
+
+    def test_connector_plane_submission_normalizes_launch_connectors_to_kept(self):
+        settings = webapp._solve_settings_from_form(form(
+            solution_type="DrivenModal", reference_plane="connector", launch_connectors="removed",
+        ))
+        self.assertEqual(settings["launch_connectors"], ports.CONNECTORS_KEPT)
 
 
 class TestTheFormItself(unittest.TestCase):
@@ -120,9 +127,9 @@ class TestTheFormItself(unittest.TestCase):
         html = self.client.get("/").get_data(as_text=True)
         self.assertIn('data-solution-type="Eigenmode"', html)
         self.assertIn('data-solution-type="DrivenModal"', html)
-        # The default is an eigenmode run, so the driven panel is the
+        # The default is a driven-modal run, so the eigenmode panel is the
         # hidden one.
-        self.assertRegex(html, r'data-solution-type="DrivenModal"\s+hidden')
+        self.assertRegex(html, r'data-solution-type="Eigenmode"\s+hidden')
 
     def test_no_setting_name_appears_twice(self):
         """A duplicated name would submit twice, and the value read back

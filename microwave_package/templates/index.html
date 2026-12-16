@@ -546,7 +546,7 @@
     <legend>What to solve</legend>
     <label class="solve-choice">
       <input type="checkbox" name="run_both" id="run-both"
-             {% if settings.get('run_both', True) %}checked{% endif %}>
+             {% if settings.get('run_both', False) %}checked{% endif %}>
       Both, on the same geometry</label>
     <p class="muted setting-note">Every combination is solved as an Eigenmode run first and then a
       Driven Modal run (two runs, linked on their pages -- an HFSS design has one solution type).

@@ -29,7 +29,7 @@ class TestPresetChoices(unittest.TestCase):
     def test_an_empty_submission_falls_back_to_the_usual_defaults(self):
         materials = webapp._materials_from_form(form())
         self.assertEqual(materials["mat_box"], "aluminum")
-        self.assertEqual(materials["mat_pcb"], "Rogers TMM 10i (tm)")
+        self.assertEqual(materials["mat_pcb"], "Rogers RO3003 (tm)")
         self.assertEqual(materials["mat_chip"], "silicon")
         self.assertEqual(materials["mat_vacuum"], "vacuum")
         self.assertEqual(materials["mat_conductor_pcb"], "copper")

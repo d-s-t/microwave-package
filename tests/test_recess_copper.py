@@ -167,10 +167,10 @@ class TestTheCreatePath(unittest.TestCase):
         self.assertEqual(self.runs_on_disk(), [])
 
     def test_a_pair_is_refused_whole_and_neither_half_is_made(self):
-        # run_both (the default) makes an Eigenmode and a Driven run on one geometry
-        self.assertTrue(self.settings()["run_both"])
+        # run_both defaults to False; with run_both=True it makes an Eigenmode and a Driven run on one geometry
+        self.assertFalse(self.settings()["run_both"])
         with self.assertRaises(ValueError):
-            pipeline.create_run([sweep("pedestal_depth", 0.5)], self.settings(),
+            pipeline.create_run([sweep("pedestal_depth", 0.5)], self.settings(run_both=True),
                                 {"pcb_width": BLIND_BOARD, "pedestal_size": 6.6})
         self.assertEqual(self.runs_on_disk(), [])
 

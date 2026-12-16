@@ -26,10 +26,11 @@ class TestAutomaticChecks(unittest.TestCase):
         self.assertEqual(checks["cryo.cte"].status, WARN)          # 5880's 237 ppm/degC z expansion
         self.assertIn("237", checks["cryo.cte"].detail)
         self.assertEqual(checks["cpw.gap"].status, PASS)
-        self.assertIn("125 um", checks["cpw.gap"].detail)
+        self.assertIn("102 um", checks["cpw.gap"].detail)
 
-    def test_the_default_trace_on_5880_fails_the_layout_check_with_the_reason(self):
-        values = preflight._values({"route_width": 1.0, "route_clearence": 0.2})
+    def test_a_narrow_trace_on_5880_fails_the_layout_check_with_the_reason(self):
+        values = preflight._values({"cpw_trace_width": 0.2, "pcb_width": 0.381,
+                                    "route_width": 1.0, "route_clearence": 0.2})
         checks = by_id(preflight.run(values, DUROID))
         self.assertEqual(checks["layout.build"].status, FAIL)
         self.assertIn("100 um minimum", checks["layout.build"].detail)

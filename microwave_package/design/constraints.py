@@ -1095,7 +1095,7 @@ def check_layout(values: Dict[str, float], mat_pcb: Optional[str] = None,
 
     `mat_pcb` is the run's PCB material: the CPW gap is solved from its
     permittivity, so a check made with another one refuses boards that can be
-    built and accepts ones that cannot. Left out, it is the default TMM 10i.
+    built and accepts ones that cannot. Left out, it is the default RO3003.
     `mat_chip` is the die's, likewise (default silicon).
 
     The gap is solved for the line under the lid (`lid_cover`), so a relief
@@ -1162,7 +1162,7 @@ def check_layout(values: Dict[str, float], mat_pcb: Optional[str] = None,
         gap = cpw.solve_gap_for_z0(
             trace_width=trace,
             substrate_height=get("pcb_width", 0.381),
-            eps_r=cpw.permittivity_of(mat_pcb or "Rogers TMM 10i (tm)"),
+            eps_r=cpw.permittivity_of(mat_pcb or "Rogers RO3003 (tm)"),
             conductor_thickness=get("copper_thickness"),
             **lid_cover(values),
         )

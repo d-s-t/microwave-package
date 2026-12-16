@@ -79,8 +79,8 @@ class SubstrateNames(unittest.TestCase):
         self.assertEqual(run_facets.short_substrate("sapphire"), "sapphire")
 
     def test_a_run_without_a_recorded_substrate_is_built_on_the_default(self):
-        self.assertEqual(facets_of({})["substrate"], "TMM 10i")
-        self.assertEqual(facets_of({"analysis_settings": {"materials": {"mat_pcb": ""}}})["substrate"], "TMM 10i")
+        self.assertEqual(facets_of({})["substrate"], "RO3003")
+        self.assertEqual(facets_of({"analysis_settings": {"materials": {"mat_pcb": ""}}})["substrate"], "RO3003")
 
     def test_solution_labels_are_the_form_names(self):
         self.assertEqual(run_facets.solution_label("DrivenModal"), "Driven Modal")
@@ -259,11 +259,11 @@ class PairedRuns(unittest.TestCase):
 class MissingKeys(EquationFilesOnDisk):
     def test_an_empty_record_does_not_raise(self):
         facets = facets_of({}, self.run_dir, stage="complete")
-        self.assertEqual(facets["substrate"], "TMM 10i")
+        self.assertEqual(facets["substrate"], "RO3003")
         self.assertEqual(facets["solution"], "Eigenmode")  # the default solver
         rows = run_facets.geometry_rows(facet_inputs({}), self.run_dir)
         self.assertTrue(all(row["text"] for row in rows))
-        self.assertEqual(run_facets.title_chips(facet_inputs({}), self.run_dir)[0], "TMM 10i")
+        self.assertEqual(run_facets.title_chips(facet_inputs({}), self.run_dir)[0], "RO3003")
 
     def test_a_setting_nothing_records_says_not_recorded(self):
         """With no record and no equation file to say, the chip and pedestal

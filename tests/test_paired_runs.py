@@ -74,11 +74,14 @@ class TestCreatingAPair(RunsRoot):
                 [SweepParameter(name="port_count", values=[1.0, 2.0])], settings(run_both=True), {})
         self.assertEqual(set(os.listdir(paths.RUNS_ROOT)), before)
 
-    def test_the_cli_pairs_by_default_and_no_pair_turns_it_off(self):
+    def test_the_cli_does_not_pair_by_default_and_pair_turns_it_on(self):
         with mock.patch("sys.argv", ["pipeline"]):
             args = pipeline.parse_args()
+        self.assertFalse(pipeline.build_analysis_settings(args)["run_both"])
+        with mock.patch("sys.argv", ["pipeline", "--pair"]):
+            args = pipeline.parse_args()
         self.assertTrue(pipeline.build_analysis_settings(args)["run_both"])
-        with mock.patch("sys.argv", ["pipeline", "--no-pair"]):
+        with mock.patch("sys.argv", ["pipeline", "--pair", "--no-pair"]):
             args = pipeline.parse_args()
         self.assertFalse(pipeline.build_analysis_settings(args)["run_both"])
 

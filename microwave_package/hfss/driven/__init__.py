@@ -20,7 +20,7 @@ from . import ports, results, setup
 DRIVEN_MODAL = "DrivenModal"
 
 FIELDS: List[Dict[str, Any]] = [
-    {"name": "f_start_ghz", "label": "Sweep start (GHz)", "kind": "float", "default": 1.0},
+    {"name": "f_start_ghz", "label": "Sweep start (GHz)", "kind": "float", "default": 0.1},
     {"name": "f_stop_ghz", "label": "Sweep stop (GHz)", "kind": "float", "default": 20.0},
     {
         "name": "sweep_points", "label": "Sweep points", "kind": "int", "default": 401,
@@ -44,7 +44,7 @@ FIELDS: List[Dict[str, Any]] = [
     },
     {
         "name": "fine_windows", "label": "Fine windows around the eigenmodes", "kind": "select",
-        "default": "auto",
+        "default": "off",
         "options": [
             {"value": "auto", "label": "Automatic",
              "help": "When this run is paired with an Eigenmode run, every mode "
@@ -117,7 +117,7 @@ FIELDS: List[Dict[str, Any]] = [
     },
     {
         "name": "launch_connectors", "label": "Connectors (lumped planes)", "kind": "select",
-        "default": ports.CONNECTORS_KEPT, "options": ports.CONNECTOR_MODES,
+        "default": ports.DEFAULT_LAUNCH_CONNECTORS, "options": ports.CONNECTOR_MODES,
     },
     {
         "name": "launch_port_style", "label": "Launch port style", "kind": "select",
@@ -125,7 +125,7 @@ FIELDS: List[Dict[str, Any]] = [
     },
     {
         "name": "chip_connections", "label": "Chip port connections", "kind": "text",
-        "default": "",
+        "default": "1-2",
         "help": "Non-crossing port pairs routed on the die, e.g. '1-2,3-4,5-6' (6-port) "
                 "or '1-2,6-8' (8-port). Blank = default ('1-2' for 2-port, unconnected "
                 "stubs for 6/8-port); 'none' = unconnected stubs.",

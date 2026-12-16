@@ -45,7 +45,7 @@ class TestBondsFollowEachLine(unittest.TestCase):
                 self.assertAlmostEqual(abs(b.chip_y), 0.05)    # die: its trace / 4
 
     def test_the_board_and_die_pads_coincide_when_the_traces_do(self):
-        v = defaults()
+        v = defaults(cpw_trace_width=0.2)
         for b in bonds.layout(v, 0.247, 0.169):
             if b.kind == bonds.SIGNAL:
                 self.assertEqual(b.pcb_y, b.chip_y)

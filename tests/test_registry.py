@@ -135,8 +135,30 @@ class TestDefaults(unittest.TestCase):
         for name in registry.all_defaults():
             self.assertIn(name, pipeline.DEFAULT_ANALYSIS_SETTINGS)
 
-    def test_a_new_run_is_an_eigenmode_run(self):
-        self.assertEqual(pipeline.DEFAULT_ANALYSIS_SETTINGS["solution_type"], EIGENMODE)
+    def test_a_new_run_is_a_driven_modal_run(self):
+        self.assertEqual(pipeline.DEFAULT_ANALYSIS_SETTINGS["solution_type"], DRIVEN_MODAL)
+
+    def test_pipeline_and_cli_defaults_match_ro3003_driven_defaults(self):
+        expected = {
+            "solution_type": DRIVEN_MODAL,
+            "run_both": False,
+            "f_start_ghz": 0.1,
+            "fine_windows": "off",
+            "reference_plane": "launch",
+            "launch_connectors": "removed",
+            "launch_port_style": "wave_12p6",
+            "chip_connections": "1-2",
+        }
+        for key, value in expected.items():
+            self.assertEqual(pipeline.DEFAULT_ANALYSIS_SETTINGS[key], value, key)
+        self.assertEqual(pipeline.DEFAULT_ANALYSIS_SETTINGS["materials"]["mat_pcb"], "Rogers RO3003 (tm)")
+        cli = pipeline.build_analysis_settings(pipeline.parse_args([]))
+        for key, value in expected.items():
+            self.assertEqual(cli[key], value, key)
+        self.assertEqual(cli["materials"]["mat_pcb"], "Rogers RO3003 (tm)")
+
+        conn_cli = pipeline.build_analysis_settings(pipeline.parse_args(["--reference-plane", "connector"]))
+        self.assertEqual(conn_cli["launch_connectors"], "kept")
 
 
 class TestCoerce(unittest.TestCase):

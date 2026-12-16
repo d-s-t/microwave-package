@@ -473,7 +473,7 @@ class FieldParts(RunsRoot):
 
     def test_what_cannot_be_drawn_says_why(self):
         cases = (
-            (dict(frequency="0.5"), "inside the run's band"),
+            (dict(frequency="0.05"), "inside the run's band"),
             (dict(frequency="soon"), "as a number"),
             (dict(quantities=()), "Tick at least one"),
             (dict(quantities=("X",)), "Tick at least one"),
@@ -721,7 +721,7 @@ class FieldPartPages(RunsRoot):
 
     def test_a_bad_frequency_is_sent_back_to_the_section_with_the_reason(self):
         response = self.client.post(f"/runs/{self.parent.run_id}/field-images", data={
-            "frequency": "0.5", "combo": [self.combo], "quantity": ["E"]})
+            "frequency": "0.05", "combo": [self.combo], "quantity": ["E"]})
         self.assertEqual(response.status_code, 302)
         self.assertIn("#field-images", response.headers["Location"])
         self.assertIn("band", response.headers["Location"])
