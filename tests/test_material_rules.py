@@ -1061,5 +1061,59 @@ class TestPinMesher(unittest.TestCase):
         self.assertTrue(any("WARNING" in m for m in messages))
 
 
+class TestAssignWirebondMesh(unittest.TestCase):
+    """Local Length-Based surface mesh on `wirebond` per Ansys HFSS BKM:
+    assigned only when the `wirebond` body exists."""
+
+    def _run(self, with_wirebond=True, fail=False):
+        calls = []
+
+        class Mesh:
+            def assign_length_mesh(self, assignment, **kw):
+                if fail:
+                    raise RuntimeError("mesh op failed")
+                calls.append((assignment, kw))
+
+        class Solid:
+            def __init__(self, name):
+                self.name = name
+
+        class Hfss:
+            mesh = Mesh()
+
+        objects_dict = {"pcb": Solid("pcb_substrate")}
+        if with_wirebond:
+            objects_dict["wirebond"] = Solid("wirebond")
+
+        messages = []
+        ok = model_builder._assign_wirebond_mesh(Hfss(), objects_dict, log=messages.append)
+        return ok, calls, messages
+
+    def test_assigns_length_mesh_when_wirebond_exists(self):
+        ok, calls, messages = self._run(with_wirebond=True)
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 1)
+        assignment, kw = calls[0]
+        self.assertEqual(assignment, ["wirebond"])
+        self.assertFalse(kw["inside_selection"])
+        self.assertEqual(kw["maximum_length"], "0.05mm")
+        self.assertEqual(kw["maximum_elements"], 60000)
+        self.assertEqual(kw["name"], "wirebond_surface_mesh")
+        self.assertTrue(any("wirebond_surface_mesh" in m for m in messages))
+
+    def test_skips_when_wirebond_absent(self):
+        """Bare board (no_chip=1) or include_wirebonds=False: no mesh op."""
+        ok, calls, messages = self._run(with_wirebond=False)
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+        self.assertEqual(messages, [])
+
+    def test_failure_is_logged_as_warning(self):
+        ok, calls, messages = self._run(with_wirebond=True, fail=True)
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+        self.assertTrue(any("WARNING" in m for m in messages))
+
+
 if __name__ == "__main__":
     unittest.main()

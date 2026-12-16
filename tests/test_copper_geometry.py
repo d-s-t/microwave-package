@@ -165,6 +165,7 @@ class FakeModeler:
         self.cylinders = []
         self.circles = []
         self.polylines = []
+        self.polyline_kwargs = []
         self.thickened = []
         self.swept = []
         self.unites = []
@@ -193,6 +194,7 @@ class FakeModeler:
         return self._make("circle", self.circles, (orientation, list(origin), radius))
 
     def create_polyline(self, points, **kw):
+        self.polyline_kwargs.append(dict(kw))
         return self._make("poly", self.polylines, [list(p) for p in points])
 
     def thicken_sheet(self, sheet, height, **kw):
@@ -613,6 +615,98 @@ class TestBondWires(unittest.TestCase):
         )
         self.assertEqual(modeler.cylinders, [], "no bonds, no feet either")
         self.assertEqual(modeler.unites, [])
+
+    def test_jedec_5_point_profile_angles_and_crown(self):
+        """JEDEC JESD59 5-point profile: 5 vertices, shallow beta=20 deg
+        landing at the PCB over 0.125*span, flat crown at apex, steep
+        alpha=60 deg takeoff at the chip pad."""
+        from microwave_package.design.bonds import Bond
+
+        bond = Bond("ground", -3.50, 0.60, -2.85, 0.60)
+        pcb_top = STACK.pcb_copper_top + cg.foot_of(0.025)[1] / 2.0
+        chip_top = STACK.chip_copper_top + cg.foot_of(0.025)[1] / 2.0
+        height = 0.20
+        path = cg.wire_path(bond, FRAME, pcb_top, chip_top, height)
+        self.assertEqual(len(path), 5)
+
+        # Planar span along x (z constant for ground wire), up axis is y.
+        span = abs(bond.chip_x - bond.pcb_x)
+        s = [p[0] - path[0][0] for p in path]
+        w = [p[1] for p in path]
+
+        # Strictly monotonic progression from PCB (s=0) to chip (s=span).
+        for a, b in zip(s, s[1:]):
+            self.assertLess(a, b)
+        self.assertAlmostEqual(s[1] / span, cg.WIREBOND_HEEL_FRAC, places=9)
+
+        # Landing angle beta=20 deg at PCB, takeoff angle alpha=60 deg at chip.
+        beta = math.degrees(math.atan2(w[1] - w[0], s[1] - s[0]))
+        alpha = math.degrees(math.atan2(w[3] - w[4], s[4] - s[3]))
+        self.assertAlmostEqual(beta, cg.WIREBOND_BETA_DEG, places=6)
+        self.assertAlmostEqual(alpha, cg.WIREBOND_ALPHA_DEG, places=6)
+
+        # Flat crown at max(pcb_top, chip_top) + height.
+        expected_apex = max(pcb_top, chip_top) + height
+        self.assertAlmostEqual(w[2], expected_apex, places=9)
+        self.assertAlmostEqual(w[3], expected_apex, places=9)
+
+    def test_jedec_profile_clears_lid_and_substrates(self):
+        """Apex + wire radius stays strictly below the lid pocket ceiling
+        (pcb_copper_top + 2 * bond_height) and never clips either substrate."""
+        from microwave_package.design.bonds import Bond
+
+        diameter = 0.025
+        height = 0.20
+        modeler = FakeModeler()
+        cg.build_bond_wires(
+            modeler,
+            [Bond("signal", -3.50, 0.12, -2.85, 0.05),
+             Bond("ground", -3.50, 0.60, -2.85, 0.60)],
+            FRAME, pcb_top=STACK.pcb_copper_top, chip_top=STACK.chip_copper_top,
+            height=height, diameter=diameter, log=lambda _m: None,
+        )
+        lid_ceiling = STACK.pcb_copper_top + 2.0 * height
+        for path in modeler.polylines:
+            self.assertLess(max(p[1] for p in path) + diameter / 2.0, lid_ceiling)
+            self.assertGreater(min(p[1] for p in path) - diameter / 2.0, STACK.chip_top)
+
+    def test_jedec_path_length_exceeds_old_half_sine_and_planar_span(self):
+        """Real 2-port signal/ground span: JEDEC 5-point loop is longer than
+        both the planar span and the old 12-segment half-sine arch."""
+        from microwave_package.design.bonds import Bond
+
+        diameter = 0.025
+        bury = cg.foot_of(diameter)[1] / 2.0
+        pcb_w = STACK.pcb_copper_top + bury
+        chip_w = STACK.chip_copper_top + bury
+        height = 0.20
+        for bond in (Bond("signal", -3.50, 0.12, -2.85, 0.05),
+                     Bond("ground", -3.50, 0.60, -2.85, 0.60)):
+            jedec_pts = cg.wire_path(bond, FRAME, pcb_w, chip_w, height)
+            jedec_len = sum(math.dist(a, b) for a, b in zip(jedec_pts, jedec_pts[1:]))
+            sine_pts = [
+                FRAME.point(
+                    bond.pcb_x + (bond.chip_x - bond.pcb_x) * (i / 12),
+                    bond.pcb_y + (bond.chip_y - bond.pcb_y) * (i / 12),
+                    pcb_w + (chip_w - pcb_w) * (i / 12) + height * math.sin(math.pi * i / 12),
+                )
+                for i in range(13)
+            ]
+            sine_len = sum(math.dist(a, b) for a, b in zip(sine_pts, sine_pts[1:]))
+            planar = math.hypot(bond.chip_x - bond.pcb_x, bond.chip_y - bond.pcb_y)
+            self.assertGreater(jedec_len, sine_len)
+            self.assertGreater(jedec_len, planar)
+
+    def test_wire_uses_eight_facets_and_curved_bends(self):
+        """Controlled 8-facet cross-section (NumSides=8) and Curved bends
+        per Ansys HFSS Bondwires BKM."""
+        modeler, _ = self._build()
+        self.assertTrue(modeler.polyline_kwargs)
+        for kw in modeler.polyline_kwargs:
+            self.assertEqual(kw["xsection_type"], "Circle")
+            self.assertEqual(kw["xsection_width"], 0.025)
+            self.assertEqual(kw["xsection_num_seg"], 8)
+            self.assertEqual(kw["xsection_bend_type"], "Curved")
 
 
 class TestAgainstRealExport(unittest.TestCase):
