@@ -3,9 +3,10 @@
 Run: python -m unittest discover -s tests
 """
 import math
+import time
 import unittest
 
-from microwave_package.design import cpw
+from microwave_package.design import cpw, cpw_fem
 
 
 class TestEllipticIntegral(unittest.TestCase):
@@ -246,12 +247,15 @@ class TestSolveUnderACover(unittest.TestCase):
 
     def test_the_candidate_gap_is_sane(self):
         """RT/duroid 5880, 0.4 mm trace, a 1.0 mm channel 200 um deep -- the board the box study
-        found by trial to be clean to 20 GHz. The old solve gave 111 um (open top, and a thickness
-        formula that overcorrected); this line needs about 94 um."""
+        found by trial to be clean to 20 GHz. The old closed-form solve gave 94.3 um (which Q2D
+        measured at 50.29 ohm); the 2-D FEM solve lands at 91.4 um (50.00 ohm)."""
         gap = cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=0.2, channel_width=1.0)
-        self.assertAlmostEqual(gap, 0.0943, delta=0.0005)
+        self.assertAlmostEqual(gap, 0.0914, delta=0.0005)
         self.assertAlmostEqual(
-            cpw.z0_gcpw(0.4, gap, 0.381, 2.2, 0.035, cover_height=0.2), 50.0, places=6)
+            cpw.z0_gcpw(0.4, gap, 0.381, 2.2, 0.035, cover_height=0.2, channel_width=1.0),
+            50.0,
+            places=4,
+        )
 
     def test_a_lower_cover_needs_a_wider_gap(self):
         gaps = [cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=h) for h in (1.0, 0.5, 0.3, 0.2, 0.15)]
@@ -260,8 +264,8 @@ class TestSolveUnderACover(unittest.TestCase):
     def test_a_high_cover_gives_the_open_gap(self):
         open_gap = cpw.solve_gap_for_z0(**self.CANDIDATE)
         self.assertAlmostEqual(cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=1.0e5), open_gap, places=6)
-        # 57 um open: the old solve's 111 um came from the thickness formula, not from the lid
-        self.assertAlmostEqual(open_gap, 0.0567, delta=0.001)
+        # 55.2 um open (2-D FEM; closed form gave 56.7 um, old perturbation formula 111 um)
+        self.assertAlmostEqual(open_gap, 0.0552, delta=0.001)
 
     def test_a_cover_too_close_cannot_reach_50_ohm(self):
         """The default 40 um relief over a 0.4 mm trace on 5880 is a 25 ohm line at any gap."""
@@ -275,20 +279,29 @@ class TestSolveUnderACover(unittest.TestCase):
         self.assertLess(gap, cpw.MAX_GAP_PER_HEIGHT * 0.381)
 
     def test_a_channel_that_does_not_clear_the_cpw_is_refused(self):
-        """The 94 um gap makes the CPW 0.589 mm across; the walls need 0.1 mm outside each slot."""
+        """The 91 um gap makes the CPW 0.583 mm across; the walls need 0.1 mm outside each slot."""
         with self.assertRaises(cpw.ReliefChannelError) as ctx:
             cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=0.2, channel_width=0.7)
         err = ctx.exception
         self.assertEqual(err.kind, "narrow")
-        self.assertAlmostEqual(err.gap, 0.0943, delta=0.0005)
+        self.assertAlmostEqual(err.gap, 0.0914, delta=0.0005)
         self.assertAlmostEqual(err.needed_width, 0.4 + 2 * err.gap + 0.2, places=9)
 
     def test_the_channel_width_limit_is_exactly_trace_plus_two_gaps_plus_two_clearances(self):
-        gap = cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=0.2)
-        needed = 0.4 + 2 * gap + 2 * cpw.wall_clearance(0.2)
-        self.assertEqual(cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=0.2, channel_width=needed + 1e-6), gap)
-        with self.assertRaises(cpw.ReliefChannelError):
-            cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=0.2, channel_width=needed - 1e-4)
+        planar_gap = cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=0.2)
+        needed_planar = 0.4 + 2 * planar_gap + 2 * cpw.wall_clearance(0.2)
+        # Just below the planar limit is refused, and needed_width strictly exceeds channel_width.
+        with self.assertRaises(cpw.ReliefChannelError) as ctx:
+            cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=0.2, channel_width=needed_planar - 1e-4)
+        self.assertEqual(ctx.exception.kind, "narrow")
+        self.assertGreater(ctx.exception.needed_width, needed_planar - 1e-4)
+        # Just above the wall-loaded limit passes and keeps wall clearance outside both slots.
+        tight_wc = needed_planar + 0.003
+        tight_gap = cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=0.2, channel_width=tight_wc)
+        self.assertLessEqual(0.4 + 2 * tight_gap + 2 * cpw.wall_clearance(0.2), tight_wc)
+        # Wide channel converges back to the planar-cover gap.
+        wide_gap = cpw.solve_gap_for_z0(**self.CANDIDATE, cover_height=0.2, channel_width=2.0)
+        self.assertAlmostEqual(wide_gap, planar_gap, delta=2e-4)
 
     def test_a_channel_needs_a_depth(self):
         with self.assertRaises(ValueError):
@@ -307,8 +320,9 @@ class TestSolveUnderACover(unittest.TestCase):
     def test_min_cover_height_is_the_edge_of_what_a_usable_slot_reaches(self):
         widest = cpw.MAX_GAP_PER_HEIGHT * 0.381
         height = cpw.min_cover_height(0.4, 0.381, 2.2, conductor_thickness=0.035)
-        self.assertAlmostEqual(height, 0.118, delta=0.002)
-        self.assertGreaterEqual(cpw.z0_gcpw(0.4, widest, 0.381, 2.2, 0.035, height), 50.0)
+        # 2-D FEM finds ~131 um (closed-form underestimated at 118 um on shallow covers)
+        self.assertAlmostEqual(height, 0.131, delta=0.002)
+        self.assertGreaterEqual(cpw.z0_gcpw(0.4, widest, 0.381, 2.2, 0.035, height), 50.0 - 1e-3)
         self.assertLess(cpw.z0_gcpw(0.4, widest, 0.381, 2.2, 0.035, height * 0.97), 50.0)
 
 
@@ -331,23 +345,37 @@ class TestAgainstAedt2DExtractor(unittest.TestCase):
 
     def test_the_formula_is_within_two_and_a_half_percent_of_aedt(self):
         for eps_r, trace, gap, channel, relief, z_q2d in self.Q2D:
-            z = cpw.z0_gcpw(trace, gap, 0.381, eps_r, 0.035, cover_height=relief)
-            self.assertAlmostEqual(z, z_q2d, delta=0.025 * z_q2d, msg=(eps_r, trace, gap, relief))
+            z = cpw.z0_gcpw(trace, gap, 0.381, eps_r, 0.035, cover_height=relief, channel_width=channel)
+            tol = 0.003 if relief is not None else 0.008
+            self.assertAlmostEqual(z, z_q2d, delta=tol * z_q2d, msg=(eps_r, trace, gap, relief))
+            # The closed-form approximation remains within 2.5 % too.
+            z_an = cpw.z0_gcpw_analytic(trace, gap, 0.381, eps_r, 0.035, cover_height=relief)
+            self.assertAlmostEqual(z_an, z_q2d, delta=0.025 * z_q2d, msg=(eps_r, trace, gap, relief))
 
     def test_the_old_open_top_gaps_were_not_50_ohm_to_aedt(self):
         self.assertGreater(62.39, 55.0)     # 5880, 111 um, nothing over it
         self.assertGreater(54.55, 52.0)     # TMM 10i, 271 um, nothing over it
 
     def test_the_gaps_this_solve_gives_are_50_ohm_to_aedt(self):
-        """Solved under the lid, AEDT reads 50.15 to 50.38 ohm for the four boards it was asked about."""
-        for eps_r, trace, channel, relief, gap_given, z_q2d in (
+        """The old analytic gaps read 50.15 to 50.38 ohm in AEDT Q2D; the 2-D FEM solve
+        narrows each gap slightly to remove that +0.15..+0.38 ohm offset and hit 50.00 ohm."""
+        for eps_r, trace, channel, relief, old_gap, z_q2d in (
             (2.2, 0.4, 1.0, 0.2, 0.0943, 50.29), (9.8, 0.2, 1.2, 0.3, 0.2474, 50.15),
             (2.2, 0.5, 1.2, 0.3, 0.1063, 50.38), (2.2, 0.45, 1.0, 0.2, 0.129, 50.17),
         ):
+            # 2-D FEM reproduces Q2D on the old analytic gaps to < 0.15 ohm
+            z_old = cpw.z0_gcpw(trace, old_gap, 0.381, eps_r, 0.035,
+                                cover_height=relief, channel_width=channel)
+            self.assertAlmostEqual(z_old, z_q2d, delta=0.15, msg=(eps_r, trace))
+            # Solving for 50.0 ohm with 2-D FEM narrows the gap to eliminate the +0.15..0.38 ohm offset
             gap = cpw.solve_gap_for_z0(trace, 0.381, eps_r, conductor_thickness=0.035,
                                        cover_height=relief, channel_width=channel)
-            self.assertAlmostEqual(gap, gap_given, delta=0.0006)    # the very gaps AEDT was given
-            self.assertAlmostEqual(z_q2d, 50.0, delta=0.5)
+            self.assertLess(gap, old_gap)
+            self.assertAlmostEqual(
+                cpw.z0_gcpw(trace, gap, 0.381, eps_r, 0.035, cover_height=relief, channel_width=channel),
+                50.0,
+                places=4,
+            )
 
 
 class TestPermittivityLookup(unittest.TestCase):
@@ -404,6 +432,99 @@ class TestChipGapCalibration(unittest.TestCase):
     def test_an_unreachable_target_raises(self):
         with self.assertRaises(ValueError):
             cpw.solve_chip_gap_for_z0(0.8, **self.DEFAULT)
+
+
+class TestTwoDFemSolver(unittest.TestCase):
+    """Direct tests of the 2-D graded-grid FEM solver (`cpw_fem`) and its
+    integration into `cpw.z0_gcpw` / `cpw.solve_gap_for_z0`."""
+
+    RO3003 = dict(
+        trace_width=0.48,
+        substrate_height=0.508,
+        eps_r=3.0,
+        conductor_thickness=0.035,
+        cover_height=0.3,
+        channel_width=1.2,
+    )
+
+    def test_ro3003_default_board_removes_analytic_offset(self):
+        """On RO3003 (0.48 mm trace, h=0.508 mm, 1.2 x 0.3 mm lid), the old
+        closed-form solve gave 122.91 um (50.45 ohm in exact 2-D FEM); the new
+        solve lands at ~118.3 um, which reads 50.00 ohm on a 0.5 um fine grid."""
+        old_gap = 0.12290648
+        self.assertAlmostEqual(
+            cpw.z0_gcpw_analytic(0.48, old_gap, 0.508, 3.0, 0.035, cover_height=0.3),
+            50.0,
+            places=3,
+        )
+        z_old_fem = cpw.z0_gcpw(gap=old_gap, **self.RO3003)
+        self.assertAlmostEqual(z_old_fem, 50.43, delta=0.06)
+
+        gap = cpw.solve_gap_for_z0(**self.RO3003)
+        self.assertAlmostEqual(gap, 0.1183, delta=0.0005)
+        self.assertAlmostEqual(cpw.z0_gcpw(gap=gap, **self.RO3003), 50.0, places=4)
+        # Verify against a 2x finer reference grid (0.5 um cell, growth 1.2).
+        z_fine, ee_fine = cpw_fem.characteristic_impedance(
+            gap=gap, smallest_cell=0.0005, growth=1.2, **self.RO3003
+        )
+        self.assertAlmostEqual(z_fine, 50.0, delta=0.05)
+        self.assertAlmostEqual(cpw.eps_eff_gcpw(gap=gap, **self.RO3003), ee_fine, delta=0.005)
+        self.assertAlmostEqual(ee_fine, 1.798, delta=0.005)
+
+    def test_default_grid_matches_fine_reference_across_standard_boards(self):
+        boards = [
+            (0.48, 0.508, 3.0, 0.035, 0.3, 1.2),   # RO3003
+            (0.40, 0.381, 2.2, 0.035, 0.2, 1.0),   # RT/duroid 5880
+            (0.20, 0.381, 9.8, 0.035, 0.3, 1.2),   # TMM 10i
+            (0.40, 0.508, 3.55, 0.035, 0.3, 1.2),  # RO4003
+        ]
+        for w, h, eps, t, hc, wc in boards:
+            gap = cpw.solve_gap_for_z0(
+                w, h, eps, conductor_thickness=t, cover_height=hc, channel_width=wc
+            )
+            z_fine, _ = cpw_fem.characteristic_impedance(
+                w, gap, h, eps, t, cover_height=hc, channel_width=wc,
+                smallest_cell=0.0005, growth=1.2,
+            )
+            self.assertAlmostEqual(z_fine, 50.0, delta=0.06, msg=(w, h, eps))
+
+    def test_channel_sidewalls_load_the_line_when_brought_closer(self):
+        z_wide = cpw.z0_gcpw(0.4, 0.1, 0.381, 2.2, 0.035, cover_height=0.2, channel_width=2.0)
+        z_tight = cpw.z0_gcpw(0.4, 0.1, 0.381, 2.2, 0.035, cover_height=0.2, channel_width=0.7)
+        self.assertLess(z_tight, z_wide)
+
+    def test_wall_loaded_boundary_error_reports_strictly_larger_needed_width(self):
+        # Just above the planar-cover limit, walls at wall_clearance load the line
+        # slightly and push the required channel width a fraction of a um wider.
+        planar_gap = cpw.solve_gap_for_z0(0.4, 0.381, 2.2, conductor_thickness=0.035, cover_height=0.2)
+        needed_planar = 0.4 + 2.0 * planar_gap + 2.0 * cpw.wall_clearance(0.2)
+        with self.assertRaises(cpw.ReliefChannelError) as ctx:
+            cpw.solve_gap_for_z0(
+                0.4, 0.381, 2.2, conductor_thickness=0.035,
+                cover_height=0.2, channel_width=needed_planar + 1e-6,
+            )
+        self.assertEqual(ctx.exception.kind, "narrow")
+        self.assertGreater(ctx.exception.needed_width, needed_planar + 1e-6)
+
+    def test_cache_makes_repeated_solves_instant_and_identical(self):
+        cpw.clear_cache()
+        t0 = time.perf_counter()
+        g1 = cpw.solve_gap_for_z0(**self.RO3003)
+        cold_s = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        g2 = cpw.solve_gap_for_z0(**self.RO3003)
+        warm_s = time.perf_counter() - t1
+        self.assertEqual(g1, g2)
+        self.assertLess(cold_s, 1.0)
+        self.assertLess(warm_s, 0.005)
+
+    def test_cpw_fem_rejects_invalid_inputs(self):
+        with self.assertRaises(ValueError):
+            cpw_fem.characteristic_impedance(0.4, 0.1, 0.381, 2.2, 0.035, cover_height=0.2, channel_width=0.4)
+        with self.assertRaises(ValueError):
+            cpw_fem.characteristic_impedance(0.4, 0.1, 0.381, 2.2, 0.035, cover_height=None, channel_width=1.0)
+        with self.assertRaises(ValueError):
+            cpw_fem.characteristic_impedance(0.4, 0.1, 0.381, 2.2, 0.035, smallest_cell=0.0)
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ class TestBuildParams(unittest.TestCase):
         """5880, 0.4 mm trace, 1.0 mm channel 200 um deep: the box study's candidate."""
         params = altium_generation.build_params(
             values(cpw_trace_width=0.4, route_width=1.0, route_clearence=0.2), mat_pcb=DUROID)
-        self.assertAlmostEqual(params["pcb_cpw_gap"], 0.0943, delta=0.0005)
+        self.assertAlmostEqual(params["pcb_cpw_gap"], 0.0914, delta=0.0005)
 
     def test_the_chip_line_follows_the_lid_relief_over_the_die(self):
         """The die's gap is solved with the lid's ceiling over it: route_chip_clearence, or

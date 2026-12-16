@@ -121,7 +121,7 @@ def cpw_checks(values, mat_pcb, mat_chip, has_chip) -> List[Check]:
         out.append(Check("cpw.gap", "CPW", title, FAIL, str(exc),
                          "automatic; the independent check is the HFSS 'Line impedance' solution type"))
         return out
-    z_back = cpw.z0_gcpw(trace, gap, h, eps, metal, cover.get("cover_height"))
+    z_back = cpw.z0_gcpw(trace, gap, h, eps, metal, cover.get("cover_height"), cover.get("channel_width"))
     out.append(Check(
         "cpw.gap", "CPW", title,
         PASS if gap >= constraints.MIN_CPW_GAP else FAIL,

@@ -64,18 +64,20 @@ class TestAgainstTheFieldSolve(unittest.TestCase):
         self.assertAlmostEqual(z, cpw.z0_gcpw(0.2, 0.15, H, 9.8, 0.0005), delta=0.01 * z)
 
     def test_the_covered_candidate_board(self):
-        """5880, 0.4 mm trace, 1.0 mm channel 200 um deep: at the solved 94 um gap, and at the
+        """5880, 0.4 mm trace, 1.0 mm channel 200 um deep: at the solved 91 um gap, and at the
         old 111 um gap."""
-        for gap in (0.0943, 0.111):
+        for gap in (0.0914, 0.0943, 0.111):
             field = self.z_field(2.2, 0.4, gap, 1.0, 0.2)
-            formula = cpw.z0_gcpw(0.4, gap, H, 2.2, T, cover_height=0.2)
+            solved = cpw.z0_gcpw(0.4, gap, H, 2.2, T, cover_height=0.2, channel_width=1.0)
+            self.assertAlmostEqual(solved, field, delta=0.005 * field, msg=gap)
+            formula = cpw.z0_gcpw_analytic(0.4, gap, H, 2.2, T, cover_height=0.2)
             self.assertAlmostEqual(formula, field, delta=0.03 * field, msg=gap)
 
     def test_the_default_board(self):
         """TMM 10i, 0.2 mm trace, the default 1.2 mm / 300 um lid, at the solved gap."""
         gap = cpw.solve_gap_for_z0(0.2, H, 9.8, conductor_thickness=T, cover_height=0.3, channel_width=1.2)
         field = self.z_field(9.8, 0.2, gap, 1.2, 0.3)
-        self.assertAlmostEqual(field, 50.0, delta=0.03 * 50.0)
+        self.assertAlmostEqual(field, 50.0, delta=0.005 * 50.0)
 
     def test_other_boards_and_covers(self):
         for eps_r, trace, gap, channel, relief in (
@@ -83,7 +85,9 @@ class TestAgainstTheFieldSolve(unittest.TestCase):
             (2.2, 0.4, 0.111, 3.0, 3.0), (9.8, 0.2, 0.271, 1.0, 0.2),
         ):
             field = self.z_field(eps_r, trace, gap, channel, relief)
-            formula = cpw.z0_gcpw(trace, gap, H, eps_r, T, cover_height=relief)
+            solved = cpw.z0_gcpw(trace, gap, H, eps_r, T, cover_height=relief, channel_width=channel)
+            self.assertAlmostEqual(solved, field, delta=0.005 * field, msg=(eps_r, trace, gap))
+            formula = cpw.z0_gcpw_analytic(trace, gap, H, eps_r, T, cover_height=relief)
             self.assertAlmostEqual(formula, field, delta=0.03 * field, msg=(eps_r, trace, gap))
 
     def test_the_old_open_top_solve_is_a_50_ohm_line_only_on_paper(self):
