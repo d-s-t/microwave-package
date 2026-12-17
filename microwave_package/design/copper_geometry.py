@@ -945,6 +945,35 @@ def _positions_by(items, shape) -> Dict[tuple, List[Tuple[float, float]]]:
 FOOT_WIDTH = 2.0
 FOOT_MARGIN = 0.125
 
+# JEDEC JESD59 5-point ("JEDEC_5Points") RF/mmWave low-loop wirebond profile
+# and Ansys HFSS cross-section Best Known Method (BKM) parameters:
+#   - JEDEC Solid State Technology Association, JESD59: Bond Wire Modeling
+#     Standard (1997)
+#   - Ansys HFSS Help: Bondwires Overview / CreateBondwire, Length-Based Mesh
+#     Refinement, Applying Curvilinear Elements (https://aedt.docs.pyansys.com/)
+#   - F. Alimenti et al., IEEE Trans. Microw. Theory Tech., vol. 49, no. 1,
+#     pp. 142-150, Jan. 2001 (doi:10.1109/22.899975)
+#   - T. P. Budka, IEEE Trans. Microw. Theory Tech., vol. 49, no. 4,
+#     pp. 715-718, Apr. 2001 (doi:10.1109/22.915447)
+#   - A. Sutono et al., IEEE Trans. Adv. Packag., vol. 24, no. 2,
+#     pp. 595-603, 2001 (doi:10.1109/6040.982850)
+#   - K. Webb & H. Song, IMAPS JMEP, vol. 8, no. 3, p. 114, 2011
+#     (doi:10.4071/imaps.301)
+#
+# Standard RF low-loop 5-point geometry: steep ball-bond takeoff (alpha = 60 deg)
+# off the IC die pad to clear the die edge, flat crown at apex height above the
+# higher pad, and shallow wedge-bond landing (beta = 20 deg) over the JESD59
+# D/8 heel span (0.125 * span) onto the PCB pad.
+#
+# Controlled 8-facet cross-section (NumSides = 8, Ansys HFSS Bondwires default)
+# with Curved bends avoids uncontrolled chord tessellation of smooth cylinders
+# (XSectionNumSegments = 0 with GlobalCurvilinear = False) and sharp Corner kinks
+# while keeping surface triangle counts uniform across 50+ wires.
+WIREBOND_ALPHA_DEG = 60.0
+WIREBOND_BETA_DEG = 20.0
+WIREBOND_HEEL_FRAC = 0.125
+WIREBOND_FACETS = 8
+
 
 def foot_of(diameter: float) -> Tuple[float, float]:
     """The (radius, height) of the foot carrying a wire of `diameter`.
@@ -972,36 +1001,101 @@ def foot_of(diameter: float) -> Tuple[float, float]:
 
 
 def wire_path(bond, frame: Frame, pcb_top: float, chip_top: float,
-              height: float, segments: int = 12) -> List[List[float]]:
-    """Points along one bond loop, in assembly coordinates.
+              height: float, alpha_deg: float = WIREBOND_ALPHA_DEG,
+              beta_deg: float = WIREBOND_BETA_DEG) -> List[List[float]]:
+    """JEDEC JESD59 5-point (``JEDEC_5Points``) bond loop in assembly coordinates.
 
-    A real bond leaves the pad steeply, arcs over and comes down on the
-    die; the loop is what keeps it clear of the die edge. A half sine
-    gives that shape with the apex `height` above the ends, and needs no
-    special-casing when the two ends sit at different heights -- which
-    they do not, now the die is let into the board flush.
+    Builds the 5-point RF low-loop trajectory (4 segments, 3 interior bends)
+    defined by JEDEC JESD59 (1997) and Ansys HFSS ``CreateBondwire``
+    (``JEDEC_5Points``), with steep takeoff ``alpha_deg`` (default 60 deg) off
+    the IC die pad and shallow landing ``beta_deg`` (default 20 deg) onto the
+    PCB pad over a ``0.125 * span`` (JESD59 D/8) heel span:
 
-    `pcb_top`/`chip_top` are where the wire's CENTRELINE starts and
-    ends, which the caller sets at the centre of each foot -- half a
-    foot height above the pad -- so that both ends of the arc finish
-    buried. See `foot_of` for why the centre and not the top face.
+        P0 = (0, pcb_top)              PCB wedge landing pad
+        P1 = (t_heel, w_heel)          PCB heel bend at angle beta_deg
+        P2 = (t_crown, apex)           Crown shoulder at loop apex
+        P3 = (t_neck, apex)            Die takeoff knee at angle alpha_deg
+        P4 = (1, chip_top)             IC die ball bond pad
+
+    The trajectory is emitted explicitly in the Y-up assembly ``Frame`` and swept
+    with an 8-facet curved circular cross-section onto the ``foot_of`` pads
+    rather than calling PyAEDT's ``create_bondwire`` directly, because PyAEDT
+    1.0.0 ``create_bondwire`` appends a hardcoded ``" meter"`` unit to
+    ``Distance`` and omits pad feet (causing tangent/sub-micron contacts on the
+    0.2 um die sheet), whereas explicit coordinates preserve block-cloning
+    (``duplicate_along_line``) and buried-foot invariants.
+
+    ``pcb_top``/``chip_top`` are where the wire's CENTRELINE starts and ends,
+    which the caller sets at the centre of each foot -- half a foot height above
+    the pad -- so that both ends of the arc finish buried. Apex height is
+    capped at ``max(pcb_top, chip_top) + height`` so the loop never exceeds
+    the ``lid_inside`` pocket clearance or dips below either substrate.
+
+    References:
+      - JEDEC Solid State Technology Association, JESD59 (1997)
+      - Ansys HFSS Help: Bondwires Overview / CreateBondwire
+      - F. Alimenti et al., IEEE Trans. Microw. Theory Tech., vol. 49, no. 1,
+        pp. 142-150, Jan. 2001 (doi:10.1109/22.899975)
+      - T. P. Budka, IEEE Trans. Microw. Theory Tech., vol. 49, no. 4,
+        pp. 715-718, Apr. 2001 (doi:10.1109/22.915447)
+      - A. Sutono et al., IEEE Trans. Adv. Packag., vol. 24, no. 2,
+        pp. 595-603, 2001 (doi:10.1109/6040.982850)
+      - K. Webb & H. Song, IMAPS JMEP, vol. 8, no. 3, p. 114, 2011
+        (doi:10.4071/imaps.301)
     """
-    import math
+    du = bond.chip_x - bond.pcb_x
+    dv = bond.chip_y - bond.pcb_y
+    span = math.hypot(du, dv)
 
-    points = []
-    for i in range(segments + 1):
-        t = i / segments
-        u = bond.pcb_x + (bond.chip_x - bond.pcb_x) * t
-        v = bond.pcb_y + (bond.chip_y - bond.pcb_y) * t
-        w = pcb_top + (chip_top - pcb_top) * t + height * math.sin(math.pi * t)
-        points.append(frame.point(u, v, w))
-    return points
+    if height <= 0.0 or span <= 1e-12:
+        profile = (
+            (0.0, pcb_top),
+            (0.125, pcb_top + (chip_top - pcb_top) * 0.125),
+            (0.5, pcb_top + (chip_top - pcb_top) * 0.5),
+            (0.875, pcb_top + (chip_top - pcb_top) * 0.875),
+            (1.0, chip_top),
+        )
+    else:
+        apex = max(pcb_top, chip_top) + height
+        t_heel = WIREBOND_HEEL_FRAC
+        tan_beta = math.tan(math.radians(beta_deg))
+        w_heel = min(apex, pcb_top + (t_heel * span) * tan_beta)
+
+        tan_alpha = math.tan(math.radians(alpha_deg))
+        ds_alpha = (apex - chip_top) / tan_alpha if tan_alpha > 0.0 else 0.0
+        t_neck_raw = 1.0 - ds_alpha / span
+        if t_neck_raw > 0.55:
+            t_neck = min(t_neck_raw, 0.95)
+            t_crown = 0.5
+        else:
+            # Tall loop over a short span: clamp neck past mid-span so t stays strictly monotonic.
+            t_neck = max(0.55, min(0.95, t_neck_raw))
+            t_crown = 0.5 * (t_heel + t_neck)
+
+        profile = (
+            (0.0, pcb_top),
+            (t_heel, w_heel),
+            (t_crown, apex),
+            (t_neck, apex),
+            (1.0, chip_top),
+        )
+
+    return [
+        frame.point(bond.pcb_x + du * t, bond.pcb_y + dv * t, w)
+        for t, w in profile
+    ]
 
 
 def build_bond_wires(modeler, bond_list, frame: Frame, pcb_top: float,
                      chip_top: float, height: float, diameter: float,
                      name: str = "wirebond", log=logger.info) -> List[str]:
-    """Create every bond wire as a swept circular profile on two feet.
+    """Create every bond wire as a swept 8-facet curved profile on two feet.
+
+    Uses the JEDEC JESD59 5-point loop trajectory (`wire_path`) with an
+    8-facet cross-section (`xsection_num_seg=WIREBOND_FACETS=8`) and smooth
+    bends (`xsection_bend_type="Curved"`) per Ansys HFSS Bondwires BKM
+    (JEDEC JESD59; Ansys HFSS Help: Bondwires Overview, Applying Curvilinear
+    Elements; Alimenti et al. 2001; Budka 2001).
 
     `pcb_top`/`chip_top` are the height of the COPPER surface a wire
     lands on -- the caller passes substrate-top-face-plus-plating, not
@@ -1051,11 +1145,15 @@ def build_bond_wires(modeler, bond_list, frame: Frame, pcb_top: float,
     def bond_body(bond) -> str:
         # The wire first: unite takes the name of the first body in its
         # list, so every body this makes carries a wire's name.
+        # Controlled 8-facet cross-section + Curved bends per Ansys HFSS BKM
+        # (replaces XSectionNumSegments=0 smooth circle + XSectionBendType=Corner).
         parts = [modeler.create_polyline(
             points=wire_path(bond, frame,
                              pcb_top + bury, chip_top + bury, height),
             xsection_type="Circle",
             xsection_width=diameter,
+            xsection_num_seg=WIREBOND_FACETS,
+            xsection_bend_type="Curved",
         ).name]
         for x, y, pad_top in ((bond.pcb_x, bond.pcb_y, pcb_top),
                               (bond.chip_x, bond.chip_y, chip_top)):
