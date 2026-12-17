@@ -1929,7 +1929,6 @@ def build_model(
                 hfss, dimensions_txt_content,
                 companion.settings_with_modes(run, combo_id, analysis_settings, log=log), log=log,
             )
-            _assign_wirebond_mesh(hfss, objects_dict, log=log)
 
             if analysis_settings.get("field_frequency_ghz") is not None:
                 # The grids are placed on this model's boxes, so they are read
@@ -2153,62 +2152,6 @@ def _pin_mesher(hfss, log: Callable[[str], None]) -> None:
     except Exception as exc:
         log(f"WARNING: could not set the initial mesh to TAU Flex ({exc}). HFSS will choose "
             "its own mesher, and on a large board that is Classic, which can take days.")
-
-
-WIREBOND_MESH_NAME = "wirebond_surface_mesh"
-WIREBOND_MESH_MAX_LENGTH = "0.05mm"
-WIREBOND_MESH_MAX_ELEMENTS = 60000
-
-
-def _assign_wirebond_mesh(hfss, objects_dict: Dict[str, object],
-                          log: Callable[[str], None] = logger.info) -> bool:
-    """Seed a local Length-Based surface mesh on the ``wirebond`` body when present.
-
-    A 25 um bond wire inside a multi-cm enclosure spans three orders of
-    magnitude in feature size. Relying solely on global adaptive meshing
-    leaves initial pass 1 under-resolved along the 8-facet wire surface and
-    near pad transitions. Assigning a bounded Length-Based surface refinement
-    (``inside_selection=False``, because conductors have ``SolveInside=False``)
-    at ``0.05mm`` (2x wire diameter; <= lambda/75 at 40 GHz) with a 60,000
-    element cap resolves the 54-wire array cleanly from pass 1 while keeping
-    memory and tet counts bounded on the 16-core solver worker.
-
-    Returns True when the mesh operation was assigned, False when skipped
-    (e.g. ``include_wirebonds=False`` or bare board ``no_chip=1``) or failed.
-
-    References:
-      - JEDEC Solid State Technology Association, JESD59: Bond Wire Modeling
-        Standard (1997)
-      - Ansys HFSS Help: Bondwires Overview / CreateBondwire, Length-Based Mesh
-        Refinement, Applying Curvilinear Elements (https://aedt.docs.pyansys.com/)
-      - F. Alimenti et al., IEEE Trans. Microw. Theory Tech., vol. 49, no. 1,
-        pp. 142-150, Jan. 2001 (doi:10.1109/22.899975)
-      - T. P. Budka, IEEE Trans. Microw. Theory Tech., vol. 49, no. 4,
-        pp. 715-718, Apr. 2001 (doi:10.1109/22.915447)
-      - A. Sutono et al., IEEE Trans. Adv. Packag., vol. 24, no. 2,
-        pp. 595-603, 2001 (doi:10.1109/6040.982850)
-      - K. Webb & H. Song, IMAPS JMEP, vol. 8, no. 3, p. 114, 2011
-        (doi:10.4071/imaps.301)
-    """
-    wirebond_obj = objects_dict.get("wirebond")
-    if wirebond_obj is None:
-        return False
-    name = wirebond_obj.name
-    try:
-        # Length-based surface seeding per Ansys HFSS Length-Based Mesh Refinement BKM.
-        hfss.mesh.assign_length_mesh(
-            [name],
-            inside_selection=False,
-            maximum_length=WIREBOND_MESH_MAX_LENGTH,
-            maximum_elements=WIREBOND_MESH_MAX_ELEMENTS,
-            name=WIREBOND_MESH_NAME,
-        )
-        log(f"Assigned local wirebond mesh {WIREBOND_MESH_NAME!r} on {name!r} "
-            f"(max_length={WIREBOND_MESH_MAX_LENGTH}, max_elements={WIREBOND_MESH_MAX_ELEMENTS}).")
-        return True
-    except Exception as exc:
-        log(f"WARNING: could not assign local wirebond mesh on {name!r} ({exc}).")
-        return False
 
 
 def _pause_autosave(odesktop, log: Callable[[str], None]) -> Optional[bool]:
