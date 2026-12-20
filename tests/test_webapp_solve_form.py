@@ -150,6 +150,29 @@ class TestTheFormItself(unittest.TestCase):
         repeated = {n for n, k in counts.items() if k > 1} - radios
         self.assertEqual(repeated, set())
 
+    def test_skip_verify_checkbox_defaults_checked_and_posts_both_ways(self):
+        import re
+        from unittest import mock
+
+        html = self.client.get("/").get_data(as_text=True)
+        box = re.search(r'<input type="checkbox" name="skip_verify"[^>]*>', html, re.S)
+        self.assertIsNotNone(box)
+        self.assertIn("checked", box.group(0))
+
+        with mock.patch.object(webapp, "_start_pipeline_thread") as started:
+            self.client.post("/runs/new", data={"range_pedestal_depth": "0.5", "skip_verify": "1"})
+            run_skip = started.call_args[0][0]
+            self.assertTrue(run_skip.analysis_settings["skip_verify"])
+
+            self.client.post("/runs/new", data={"range_pedestal_depth": "0.5"})
+            run_verify = started.call_args[0][0]
+            self.assertFalse(run_verify.analysis_settings["skip_verify"])
+
+        loaded = self.client.get(f"/?from_run={run_verify.run_id}").get_data(as_text=True)
+        loaded_box = re.search(r'<input type="checkbox" name="skip_verify"[^>]*>', loaded, re.S)
+        self.assertIsNotNone(loaded_box)
+        self.assertNotIn("checked", loaded_box.group(0))
+
 
 if __name__ == "__main__":
     unittest.main()

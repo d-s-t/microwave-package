@@ -586,6 +586,11 @@
       each combination is post-processed as soon as it finishes, instead of waiting for the whole
       sweep. Untick it when the worker runs here, so the two do not compete for the same AEDT.</p>
     <label><input type="checkbox" name="graphical" {% if settings.graphical %}checked{% endif %}> Show AEDT UI while building</label><br>
+    <label><input type="checkbox" name="skip_verify" id="skip-verify" value="1"
+      {% if settings.get('skip_verify', True) %}checked{% endif %}> Skip local AEDT model verification (recommended)</label><br>
+    <p class="muted setting-note">Reopening and running single-threaded <code>ValidateDesign()</code> locally can take
+      45&ndash;75&nbsp;minutes on large boards; the remote worker already catches geometry intersections and reports
+      AEDT errors. Untick to verify locally before queueing.</p>
     <label>Queue poll interval (s) <input type="number" step="any" name="poll_seconds" value="{{ settings.poll_seconds }}"></label>
   </fieldset>
   <fieldset>

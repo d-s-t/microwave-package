@@ -117,6 +117,17 @@ class TestOneCombinationsPhases(unittest.TestCase):
         self.assertEqual(states["layout"], "skipped")
         self.assertEqual(combo_state(states), "running")
 
+    def test_a_skipped_verify_stays_skipped_through_completion(self):
+        states = phase_states(combo(
+            altium_status="done", step_status="done", model_status="built",
+            verify_status="skipped", handoff_status="done", task_id="t1",
+            queue_status="done", fetch_status="done", post_status="done",
+        ))
+        self.assertEqual(states["verify"], "skipped")
+        self.assertEqual(states["model"], "done")
+        self.assertEqual(states["upload"], "done")
+        self.assertEqual(combo_state(states), "done")
+
 
 class TestFailureAnywhereCounts(unittest.TestCase):
     """A combination that failed early used to sit in "pending" forever,
@@ -315,6 +326,28 @@ class TestWebappSplitVerifyPhase(unittest.TestCase):
         self.assertEqual(
             [(s["label"], s["state"]) for s in details["status"][2:4]],
             [("AEDT model build", "skipped"), ("AEDT model verify", "skipped")],
+        )
+
+    def test_skip_verify_shows_verify_segment_as_skipped_and_completes(self):
+        run = self.Run.create(
+            [self.SweepParameter(name="pedestal_depth", values=[0.0])],
+            dict(self.webapp.pipeline.DEFAULT_ANALYSIS_SETTINGS),
+        )
+        cid = next(iter(run.state["combos"]))
+        run.update_combo(
+            cid, altium_status="done", step_status="done", model_status="built",
+            verify_status="skipped", handoff_status="done", task_id="t1",
+            queue_status="done", fetch_status="done", post_status="done",
+        )
+        self.assertTrue(run.is_complete)
+
+        status = self.client.get(f"/runs/{run.run_id}/status.json").get_json()
+        self.assertEqual(status["combos"][cid], "done,done,done,skipped,done,done,done,done")
+
+        details = self.client.get(f"/runs/{run.run_id}/combos/{cid}/details.json").get_json()
+        self.assertEqual(
+            [(s["label"], s["state"]) for s in details["status"][2:4]],
+            [("AEDT model build", "done"), ("AEDT model verify", "skipped")],
         )
 
 

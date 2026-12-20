@@ -1746,8 +1746,13 @@ def reusable_model(run, combo_id: str, log=logger.info) -> Optional[Dict[str, st
 
     if combo.get("model_status") != "built":
         return None
-    if "verify_status" in combo and combo.get("verify_status") != "done":
+    verify_status = combo.get("verify_status")
+    if "verify_status" in combo and verify_status not in ("done", "skipped"):
         return None
+    if verify_status == "skipped":
+        settings = (getattr(run, "config", None) or {}).get("analysis_settings") or {}
+        if settings and not settings.get("skip_verify", True):
+            return None
     names = combo.get("object_names")
     if not names:
         # Without the body names there is nothing to build a task from.
@@ -1969,6 +1974,14 @@ def build_model(
         if not closed:
             log(f"{combo_id}'s project unlocked despite that close error -- queueing it anyway.")
 
+        if (analysis_settings or {}).get("skip_verify", True):
+            log(f"{combo_id}: skipping local AEDT model verification (skip_verify=True).")
+            object_names = _remember_built_model(
+                run, combo_id, project_path, object_names, port_names, log,
+                field_exports=field_exports, verify_status="skipped",
+            )
+            return object_names
+
         run.update_combo(
             combo_id,
             model_status="built",
@@ -1993,7 +2006,7 @@ def build_model(
 
         object_names = _remember_built_model(
             run, combo_id, project_path, object_names, port_names, log,
-            field_exports=field_exports,
+            field_exports=field_exports, verify_status="done",
         )
         return object_names
 
@@ -2233,7 +2246,8 @@ def design_name_in_project(project_path: str) -> Optional[str]:
 
 
 def _remember_built_model(run, combo_id, project_path, object_names,
-                          port_names, log, field_exports=None) -> Dict[str, str]:
+                          port_names, log, field_exports=None,
+                          verify_status: str = "done") -> Dict[str, str]:
     """Record that this combination's model exists and is ready to hand over.
 
     The body names are stored with it because the task needs them and
@@ -2256,7 +2270,7 @@ def _remember_built_model(run, combo_id, project_path, object_names,
         combo_id,
         model_status="built",
         model_error=None,
-        verify_status="done",
+        verify_status=verify_status,
         verify_error=None,
         project_path=project_path,
         object_names=object_names,

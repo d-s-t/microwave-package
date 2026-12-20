@@ -336,9 +336,9 @@ class TestSealingAnIdleLane(unittest.TestCase):
 
 
 class TestAedtStageVerifyProgression(unittest.TestCase):
-    """Live progression through building -> verifying -> done / failed."""
+    """Live progression through building -> verifying -> done / failed / skipped."""
 
-    def _run_with_build(self, validate_fn):
+    def _run_with_build(self, validate_fn, *, settings=None):
         import types
         from unittest import mock
         from microwave_package.hfss import model_builder
@@ -379,14 +379,19 @@ class TestAedtStageVerifyProgression(unittest.TestCase):
             build_model=lambda *_a, **_k: ({"vacuum": "vacuum"}, ["1"]),
         )
         handoff = mock.Mock()
+        validate_calls = []
 
         def observed_validate(*_args, **_kwargs):
+            validate_calls.append(True)
             snapshots.append(("during_validate", dict(run.state["combos"]["c1"])))
             return validate_fn()
 
         from microwave_package.hfss import aedt_session
 
-        stage = stages._AedtStage(run, {"solution_type": "DrivenModal"}, handoff, lambda _m: None)
+        stage_settings = dict(settings) if settings is not None else {
+            "solution_type": "DrivenModal", "skip_verify": False,
+        }
+        stage = stages._AedtStage(run, stage_settings, handoff, lambda _m: None)
         with mock.patch.dict(os.environ, {model_builder.AEDT_LOCK_ENV: os.path.join(tmp, "aedt_session.lock")}), \
                 mock.patch("ansys.aedt.core.Hfss", return_value=fake_hfss), \
                 mock.patch.object(model_builder.registry, "for_settings", return_value=fake_solver), \
@@ -395,11 +400,14 @@ class TestAedtStageVerifyProgression(unittest.TestCase):
                                   return_value=aedt_session.AedtSessionState()), \
                 mock.patch.object(model_builder, "validate_saved_model", side_effect=observed_validate):
             ok = stage.build("c1")
-        return ok, run, snapshots, handoff
+        return ok, run, snapshots, handoff, validate_calls
 
     def test_build_then_verify_success_transitions(self):
-        ok, run, snapshots, handoff = self._run_with_build(lambda: None)
+        ok, run, snapshots, handoff, validate_calls = self._run_with_build(
+            lambda: None, settings={"solution_type": "DrivenModal", "skip_verify": False},
+        )
         self.assertTrue(ok)
+        self.assertEqual(len(validate_calls), 1)
         handoff.assert_called_once_with("c1", {"vacuum": "vacuum"})
         during = next(item[1] for item in snapshots if isinstance(item, tuple) and item[0] == "during_validate")
         self.assertEqual(during["model_status"], "built")
@@ -410,13 +418,37 @@ class TestAedtStageVerifyProgression(unittest.TestCase):
         self.assertIsNone(final["verify_error"])
 
     def test_verify_failure_keeps_model_built_and_records_verify_failed(self):
-        ok, run, _snapshots, handoff = self._run_with_build(lambda: "dielectric bodies overlap")
+        ok, run, _snapshots, handoff, validate_calls = self._run_with_build(
+            lambda: "dielectric bodies overlap",
+            settings={"solution_type": "DrivenModal", "skip_verify": False},
+        )
         self.assertFalse(ok)
+        self.assertEqual(len(validate_calls), 1)
         handoff.assert_not_called()
         final = run.state["combos"]["c1"]
         self.assertEqual(final["model_status"], "built")
         self.assertEqual(final["verify_status"], "failed")
         self.assertEqual(final["verify_error"], "dielectric bodies overlap")
+
+    def test_skip_verify_true_skips_validation_and_proceeds_to_handoff(self):
+        from microwave_package import pipeline
+
+        for settings in (
+            dict(pipeline.DEFAULT_ANALYSIS_SETTINGS),
+            {"solution_type": "DrivenModal"},
+            {"solution_type": "DrivenModal", "skip_verify": True},
+        ):
+            ok, run, _snapshots, handoff, validate_calls = self._run_with_build(
+                lambda: "should not be called",
+                settings=settings,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(validate_calls, [])
+            handoff.assert_called_once_with("c1", {"vacuum": "vacuum"})
+            final = run.state["combos"]["c1"]
+            self.assertEqual(final["model_status"], "built")
+            self.assertEqual(final["verify_status"], "skipped")
+            self.assertIsNone(final["verify_error"])
 
 
 if __name__ == "__main__":
