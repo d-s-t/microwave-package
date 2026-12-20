@@ -670,6 +670,11 @@ DEFAULT_ANALYSIS_SETTINGS = {
     # previews, and layout preview -- skipping AEDT model building and remote
     # HFSS queueing. Opt-in for any supported port_count (2, 6, or 8).
     "skip_hfss": False,
+    # Skip reopening and running single-threaded ValidateDesign() / dielectric-overlap
+    # checks locally after building each AEDT project. The remote worker already
+    # catches HFSS geometry intersections and reports AEDT validation errors.
+    # Opt-in to local verification via --verify or unticking in the web UI.
+    "skip_verify": True,
     "aedt_version": None,
     "student_version": True,
     "graphical": False,
@@ -837,6 +842,7 @@ def build_analysis_settings(args: argparse.Namespace) -> dict:
         **solver,
         "run_both": getattr(args, "run_both", False),
         "skip_hfss": getattr(args, "skip_hfss", False),
+        "skip_verify": getattr(args, "skip_verify", True),
         "fine_windows": getattr(args, "fine_windows", "off"),
         "fine_windows_manual": getattr(args, "fine_windows_manual", ""),
         "adapt_at": getattr(args, "adapt_at", "f_stop"),
@@ -955,6 +961,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Run in CAD+PCB-only mode: generate local SolidWorks STEP, Altium PCB, "
              "manufacturing previews, and layout preview without building an AEDT model "
              "or queueing to remote HFSS (opt-in for any port_count).",
+    )
+    parser.add_argument(
+        "--verify", dest="skip_verify", action="store_false", default=True,
+        help="Reopen and validate each saved AEDT project locally before queueing "
+             "(off by default; the remote worker catches geometry and validation errors).",
+    )
+    parser.add_argument(
+        "--skip-verify", dest="skip_verify", action="store_true",
+        help="Skip local AEDT model validation before queueing (default).",
     )
     # Shared.
     # The five solver settings a preset sets (the two delta ones are below):

@@ -1001,6 +1001,7 @@ def new_run():
     settings = {
         **solve_settings,
         "skip_hfss": "skip_hfss" in request.form,
+        "skip_verify": "skip_verify" in request.form,
         "aedt_version": request.form.get("aedt_version") or None,
         "student_version": "student_version" in request.form,
         "graphical": "graphical" in request.form,
@@ -1248,6 +1249,8 @@ def _aedt_rows(settings: dict) -> list:
             _yes_no(settings["student_version"]) if "student_version" in settings else recorded]),
         compare.SettingRow("Solve", "Graphical (AEDT window)", [
             _yes_no(settings["graphical"]) if "graphical" in settings else recorded]),
+        compare.SettingRow("Solve", "Skip local AEDT verify", [
+            _yes_no(settings["skip_verify"]) if "skip_verify" in settings else recorded]),
         compare.SettingRow("Solve", "Solver preset", [
             (settings["solver_preset"] or "none") if "solver_preset" in settings else recorded]),
         compare.SettingRow("Solve", "Settings changed from the preset", [

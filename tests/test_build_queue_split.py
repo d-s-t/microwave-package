@@ -108,6 +108,24 @@ class TestReusableModel(unittest.TestCase):
             {"pcb": "pcb_substrate"},
         )
 
+    def test_a_skipped_verify_model_is_reused_unless_verify_opted_in(self):
+        run = FakeRun()
+        project = os.path.join(run.combo_dir("c1"), "m.aedt")
+        open(project, "w").close()
+        run.update_combo("c1", model_status="built", verify_status="skipped",
+                         project_path=project, object_names={"pcb": "pcb_substrate"})
+        self.assertEqual(
+            model_builder.reusable_model(run, "c1", log=lambda _m: None),
+            {"pcb": "pcb_substrate"},
+        )
+        run.config = {"analysis_settings": {"skip_verify": False}}
+        self.assertIsNone(model_builder.reusable_model(run, "c1", log=lambda _m: None))
+        run.config = {"analysis_settings": {"skip_verify": True}}
+        self.assertEqual(
+            model_builder.reusable_model(run, "c1", log=lambda _m: None),
+            {"pcb": "pcb_substrate"},
+        )
+
 
 class TestRememberBuiltModel(unittest.TestCase):
     def test_records_what_a_later_handoff_will_need(self):

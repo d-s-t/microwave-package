@@ -142,6 +142,7 @@ class TestDefaults(unittest.TestCase):
         expected = {
             "solution_type": DRIVEN_MODAL,
             "run_both": False,
+            "skip_verify": True,
             "f_start_ghz": 0.1,
             "fine_windows": "off",
             "reference_plane": "launch",
@@ -156,6 +157,9 @@ class TestDefaults(unittest.TestCase):
         for key, value in expected.items():
             self.assertEqual(cli[key], value, key)
         self.assertEqual(cli["materials"]["mat_pcb"], "Rogers RO3003 (tm)")
+
+        self.assertFalse(pipeline.build_analysis_settings(pipeline.parse_args(["--verify"]))["skip_verify"])
+        self.assertTrue(pipeline.build_analysis_settings(pipeline.parse_args(["--skip-verify"]))["skip_verify"])
 
         conn_cli = pipeline.build_analysis_settings(pipeline.parse_args(["--reference-plane", "connector"]))
         self.assertEqual(conn_cli["launch_connectors"], "kept")
