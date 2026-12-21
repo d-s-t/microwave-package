@@ -553,10 +553,8 @@ def figure_html(
         # Run names are whatever their runs were called, often a sentence:
         # a legend beside the plot would take half its width, so it goes
         # above, one row per run if need be.
-        # A comparison's runs are all shown: a click on the legend does not hide one.
         figure.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02,
-                                         xanchor="left", x=0, title_text="",
-                                         itemclick=False, itemdoubleclick=False))
+                                         xanchor="left", x=0, title_text=""))
         # On an axis of their own, the runs go by their letters -- the
         # legend spells them out, and a sentence per tick would push the
         # plot itself off the page.

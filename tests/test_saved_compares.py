@@ -76,7 +76,9 @@ class SavedComparesTests(RunsOnDisk):
         self.assertNotIn('data-column="run_id"', page)          # no filter to hide a run
         plot = self.client.get(f"/compare/plot?runs={runs}&x=pcb_length&y=freq_ghz&color=pcb_length&symbol=pcb_length")
         self.assertEqual(plot.status_code, 200)
-        self.assertIn('"itemclick":false', plot.get_data(as_text=True).replace(" ", ""))
+        compact = plot.get_data(as_text=True).replace(" ", "")
+        self.assertNotIn('"itemclick":false', compact)
+        self.assertNotIn('"itemdoubleclick":false', compact)
         for symbol in ("", "run", "nonsense"):
             self.assertEqual(self.client.get(f"/compare/plot?runs={runs}&x=mode&y=freq_ghz&symbol={symbol}").status_code, 200)
 
