@@ -363,6 +363,50 @@ class SyncSavedComparesTests(unittest.TestCase):
         self.assertTrue((self.dest_dir / "saved_compares" / "cmp_env123456789.json").is_file())
         self.assertTrue((self.dest_dir / "runs" / "run_env" / "plots" / "p.png").is_file())
 
+    @unittest.skipUnless(os.name == "nt", "Windows extended-length paths apply only on Windows")
+    def test_fs_path_handles_short_drive_unc_and_already_prefixed(self) -> None:
+        short = self.dest_dir / "short.txt"
+        self.assertEqual(sync._fs_path(short), str(short.resolve()))
+
+        long_drive = Path("C:\\" + ("a" * 130) + "\\" + ("b" * 130) + "\\file.dat")
+        drive_fs = sync._fs_path(long_drive)
+        self.assertTrue(drive_fs.startswith("\\\\?\\C:\\"))
+        self.assertFalse(drive_fs.startswith("\\\\?\\\\\\?\\"))
+
+        long_unc = Path("\\\\server\\share\\" + ("c" * 130) + "\\" + ("d" * 130) + "\\file.dat")
+        unc_fs = sync._fs_path(long_unc)
+        self.assertTrue(unc_fs.startswith("\\\\?\\UNC\\server\\share\\"))
+
+        prefixed = Path("\\\\?\\C:\\" + ("e" * 250) + "\\file.dat")
+        self.assertEqual(sync._fs_path(prefixed), str(prefixed))
+
+    def test_copy_file_atomic_and_sync_with_long_path_over_250_chars(self) -> None:
+        # Build nested directories so the destination path exceeds 250 (and 260) chars
+        deep_rel = (
+            Path("models")
+            / ("combo_" + "x" * 70)
+            / ("sub_" + "y" * 70)
+            / ("matrixReordering_1x1_CotreeOff_SMatrixOnly_Sparse_" + "z" * 40 + ".dat")
+        )
+        src_file = self.runs_dir / "run_long" / deep_rel
+        dst_file = self.dest_dir / "runs" / "run_long" / deep_rel
+        self.assertGreater(len(str(dst_file.resolve())), 260)
+
+        os.makedirs(sync._fs_path(src_file.parent), exist_ok=True)
+        with open(sync._fs_path(src_file), "wb") as handle:
+            handle.write(b"long-path-payload")
+        # Register LIFO cleanups using _fs_path so TemporaryDirectory.cleanup() won't hit MAX_PATH.
+        self.addCleanup(lambda p=src_file: os.path.exists(sync._fs_path(p)) and os.unlink(sync._fs_path(p)))
+        self.addCleanup(lambda p=dst_file: os.path.exists(sync._fs_path(p)) and os.unlink(sync._fs_path(p)))
+
+        sync.copy_file_atomic(src_file, dst_file)
+
+        with open(sync._fs_path(dst_file), "rb") as handle:
+            self.assertEqual(handle.read(), b"long-path-payload")
+        tmp_leftover = dst_file.parent / f".s{os.getpid()}.tmp"
+        self.assertFalse(os.path.exists(sync._fs_path(tmp_leftover)))
+        self.assertFalse(sync.needs_copy(src_file, dst_file))
+
 
 if __name__ == "__main__":
     unittest.main()

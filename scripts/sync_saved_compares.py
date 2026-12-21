@@ -16,6 +16,7 @@ import fnmatch
 import json
 import os
 import shutil
+import stat
 import sys
 from collections import deque
 from dataclasses import dataclass, field
@@ -197,13 +198,33 @@ def discover_sync_plan(compares_dir: Path, runs_dir: Path) -> SyncPlan:
     return plan
 
 
+def _fs_path(p: Path) -> str:
+    """Return a filesystem path string, using Windows extended-length syntax when >= 240 chars."""
+    if os.name != "nt":
+        return str(p)
+    raw = str(p)
+    if raw.startswith("\\\\?\\"):
+        return raw
+    resolved = str(p.resolve())
+    if resolved.startswith("\\\\?\\"):
+        return resolved
+    if len(resolved) < 240:
+        return resolved
+    if resolved.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + resolved[2:]
+    return "\\\\?\\" + resolved
+
+
 def needs_copy(src: Path, dst: Path, mtime_tolerance: float = MTIME_TOLERANCE_SECONDS) -> bool:
     """Return True if *dst* is missing or differs from *src* in size or mtime."""
-    if not dst.is_file():
+    try:
+        dst_stat = os.stat(_fs_path(dst))
+    except OSError:
+        return True
+    if not stat.S_ISREG(dst_stat.st_mode):
         return True
     try:
-        src_stat = src.stat()
-        dst_stat = dst.stat()
+        src_stat = os.stat(_fs_path(src))
     except OSError:
         return True
     if src_stat.st_size != dst_stat.st_size:
@@ -215,15 +236,18 @@ def needs_copy(src: Path, dst: Path, mtime_tolerance: float = MTIME_TOLERANCE_SE
 
 def copy_file_atomic(src: Path, dst: Path) -> None:
     """Copy *src* to *dst* preserving metadata via a same-directory temporary file."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".sync.{dst.name}.{os.getpid()}.tmp")
+    os.makedirs(_fs_path(dst.parent), exist_ok=True)
+    tmp = dst.parent / f".s{os.getpid()}.tmp"
+    src_fs = _fs_path(src)
+    dst_fs = _fs_path(dst)
+    tmp_fs = _fs_path(tmp)
     try:
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
+        shutil.copy2(src_fs, tmp_fs)
+        os.replace(tmp_fs, dst_fs)
     finally:
-        if tmp.exists():
+        if os.path.exists(tmp_fs):
             try:
-                tmp.unlink()
+                os.unlink(tmp_fs)
             except OSError:
                 pass
 
@@ -250,7 +274,7 @@ def _sync_single_file(src: Path, dst: Path, stats: SyncStats, dry_run: bool) -> 
         stats.files_skipped += 1
         return False
 
-    size = src.stat().st_size
+    size = os.stat(_fs_path(src)).st_size
     if dry_run:
         stats.planned_copies.append((src, dst, size))
     else:
@@ -320,7 +344,7 @@ def _prune_runs(
                     if dry_run:
                         stats.planned_prunes.append(file_path)
                     else:
-                        file_path.unlink()
+                        os.unlink(_fs_path(file_path))
 
             for dirname in sorted(dirnames):
                 dir_path = root_path / dirname
