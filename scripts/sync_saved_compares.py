@@ -1,9 +1,10 @@
-"""Incrementally sync saved compares and their runs (plus sub-runs) to a backup/export folder.
+"""Incrementally sync saved compares and their runs (plus sub-runs) via robocopy.
 
 Reads all ``*.json`` files in ``--compares-dir``, collects every run ID from
 ``"runs"``, transitively discovers all linked sub-runs (via ``run_config.json``
-parent/child links and ``<run_id>_*`` directory prefixes), and incrementally
-copies ``saved_compares/*.json`` and each selected run directory to ``--dest``.
+parent/child links and ``<run_id>_*`` directory prefixes), and runs ``robocopy``
+to incrementally sync ``saved_compares/*.json`` and each selected run directory
+to ``--dest``.
 
 Usage:
     python scripts/sync_saved_compares.py --dest /path/to/export
@@ -15,24 +16,16 @@ import argparse
 import fnmatch
 import json
 import os
-import shutil
-import stat
+import subprocess
 import sys
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-MTIME_TOLERANCE_SECONDS = 2.0
-
-EXCLUDE_PATTERNS = (
-    "*.aedt.lock",
-    ".incoming",
-    "*.tmp",
-    "~$*",
-)
+DEFAULT_THREADS = 8
 
 # Link fields stored in a parent run's run_config.json pointing to child sub-runs.
 _PARENT_TO_CHILD_SINGLE = ("eigen_run_id",)
@@ -61,32 +54,17 @@ class SyncPlan:
 
 @dataclass
 class SyncStats:
-    """Counts and byte totals recorded during a sync (or dry run)."""
+    """Summary of discovery and robocopy execution."""
 
     compares_total: int = 0
     compare_names: List[str] = field(default_factory=list)
-    compares_copied: int = 0
-    compares_skipped: int = 0
     parent_runs: List[str] = field(default_factory=list)
     sub_runs: List[str] = field(default_factory=list)
     missing_runs: List[str] = field(default_factory=list)
-    files_copied: int = 0
-    files_skipped: int = 0
-    bytes_copied: int = 0
-    pruned_items: int = 0
+    commands_run: int = 0
+    commands_failed: int = 0
+    failed_commands: List[Tuple[List[str], int]] = field(default_factory=list)
     dry_run: bool = False
-    planned_copies: List[Tuple[Path, Path, int]] = field(default_factory=list)
-    planned_prunes: List[Path] = field(default_factory=list)
-
-
-def is_excluded(name: str, skip_aedtresults: bool = False) -> bool:
-    """Return True if a file or directory name matches an excluded artifact pattern."""
-    for pattern in EXCLUDE_PATTERNS:
-        if fnmatch.fnmatch(name, pattern):
-            return True
-    if skip_aedtresults and fnmatch.fnmatch(name, "*.aedtresults"):
-        return True
-    return False
 
 
 def _read_json_dict(path: Path) -> Optional[dict]:
@@ -144,7 +122,9 @@ def discover_sync_plan(compares_dir: Path, runs_dir: Path) -> SyncPlan:
     if compares_dir.is_dir():
         compare_paths = sorted(
             p for p in compares_dir.iterdir()
-            if p.is_file() and p.suffix.lower() == ".json" and not is_excluded(p.name)
+            if p.is_file()
+            and p.suffix.lower() == ".json"
+            and not fnmatch.fnmatch(p.name, "~$*")
         )
     else:
         compare_paths = []
@@ -198,175 +178,6 @@ def discover_sync_plan(compares_dir: Path, runs_dir: Path) -> SyncPlan:
     return plan
 
 
-def _fs_path(p: Path) -> str:
-    """Return a filesystem path string, using Windows extended-length syntax when >= 240 chars."""
-    if os.name != "nt":
-        return str(p)
-    raw = str(p)
-    if raw.startswith("\\\\?\\"):
-        return raw
-    resolved = str(p.resolve())
-    if resolved.startswith("\\\\?\\"):
-        return resolved
-    if len(resolved) < 240:
-        return resolved
-    if resolved.startswith("\\\\"):
-        return "\\\\?\\UNC\\" + resolved[2:]
-    return "\\\\?\\" + resolved
-
-
-def needs_copy(src: Path, dst: Path, mtime_tolerance: float = MTIME_TOLERANCE_SECONDS) -> bool:
-    """Return True if *dst* is missing or differs from *src* in size or mtime."""
-    try:
-        dst_stat = os.stat(_fs_path(dst))
-    except OSError:
-        return True
-    if not stat.S_ISREG(dst_stat.st_mode):
-        return True
-    try:
-        src_stat = os.stat(_fs_path(src))
-    except OSError:
-        return True
-    if src_stat.st_size != dst_stat.st_size:
-        return True
-    if abs(src_stat.st_mtime - dst_stat.st_mtime) > mtime_tolerance:
-        return True
-    return False
-
-
-def copy_file_atomic(src: Path, dst: Path) -> None:
-    """Copy *src* to *dst* preserving metadata via a same-directory temporary file."""
-    os.makedirs(_fs_path(dst.parent), exist_ok=True)
-    tmp = dst.parent / f".s{os.getpid()}.tmp"
-    src_fs = _fs_path(src)
-    dst_fs = _fs_path(dst)
-    tmp_fs = _fs_path(tmp)
-    try:
-        shutil.copy2(src_fs, tmp_fs)
-        os.replace(tmp_fs, dst_fs)
-    finally:
-        if os.path.exists(tmp_fs):
-            try:
-                os.unlink(tmp_fs)
-            except OSError:
-                pass
-
-
-def _iter_run_files(
-    run_dir: Path, skip_aedtresults: bool = False
-) -> Iterable[Tuple[Path, Path]]:
-    """Yield ``(src_file, rel_path)`` pairs under *run_dir*, pruning excluded entries."""
-    for root, dirnames, filenames in os.walk(run_dir):
-        dirnames[:] = sorted(
-            d for d in dirnames if not is_excluded(d, skip_aedtresults=skip_aedtresults)
-        )
-        root_path = Path(root)
-        for filename in sorted(filenames):
-            if is_excluded(filename, skip_aedtresults=skip_aedtresults):
-                continue
-            src_file = root_path / filename
-            yield src_file, src_file.relative_to(run_dir)
-
-
-def _sync_single_file(src: Path, dst: Path, stats: SyncStats, dry_run: bool) -> bool:
-    """Copy *src* -> *dst* if needed, updating *stats*. Returns True if copied/planned."""
-    if not needs_copy(src, dst):
-        stats.files_skipped += 1
-        return False
-
-    size = os.stat(_fs_path(src)).st_size
-    if dry_run:
-        stats.planned_copies.append((src, dst, size))
-    else:
-        copy_file_atomic(src, dst)
-    stats.files_copied += 1
-    stats.bytes_copied += size
-    return True
-
-
-def _prune_compares(
-    dest_compares: Path, expected_names: Set[str], stats: SyncStats, dry_run: bool
-) -> None:
-    """Remove files/dirs in *dest_compares* not present in *expected_names*."""
-    if not dest_compares.is_dir():
-        return
-    for entry in sorted(dest_compares.iterdir(), key=lambda p: p.name):
-        if entry.name in expected_names:
-            continue
-        stats.pruned_items += 1
-        if dry_run:
-            stats.planned_prunes.append(entry)
-        elif entry.is_dir():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
-
-
-def _prune_runs(
-    dest_runs: Path,
-    selected_runs: Set[str],
-    expected_rel_files_by_run: Dict[str, Set[Path]],
-    stats: SyncStats,
-    dry_run: bool,
-) -> None:
-    """Remove unselected run folders and stale/excluded files inside selected runs."""
-    if not dest_runs.is_dir():
-        return
-
-    for entry in sorted(dest_runs.iterdir(), key=lambda p: p.name):
-        if entry.name not in selected_runs:
-            stats.pruned_items += 1
-            if dry_run:
-                stats.planned_prunes.append(entry)
-            elif entry.is_dir():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
-            continue
-
-        if not entry.is_dir():
-            continue
-
-        expected_rel = expected_rel_files_by_run.get(entry.name, set())
-        expected_dirs: Set[Path] = set()
-        for rel in expected_rel:
-            for parent in rel.parents:
-                if parent != Path("."):
-                    expected_dirs.add(parent)
-
-        for root, dirnames, filenames in os.walk(entry, topdown=False):
-            root_path = Path(root)
-            for filename in sorted(filenames):
-                file_path = root_path / filename
-                rel_path = file_path.relative_to(entry)
-                if rel_path not in expected_rel:
-                    stats.pruned_items += 1
-                    if dry_run:
-                        stats.planned_prunes.append(file_path)
-                    else:
-                        os.unlink(_fs_path(file_path))
-
-            for dirname in sorted(dirnames):
-                dir_path = root_path / dirname
-                rel_dir = dir_path.relative_to(entry)
-                if rel_dir not in expected_dirs:
-                    # Only prune if it is now empty (or in dry-run, contains no kept files)
-                    if dry_run:
-                        has_kept = any(
-                            f == rel_dir or rel_dir in f.parents for f in expected_rel
-                        )
-                        if not has_kept:
-                            stats.pruned_items += 1
-                            stats.planned_prunes.append(dir_path)
-                    else:
-                        try:
-                            if not any(dir_path.iterdir()):
-                                dir_path.rmdir()
-                                stats.pruned_items += 1
-                        except OSError:
-                            pass
-
-
 def default_runs_dir() -> Path:
     """Return the default runs directory from MICROWAVE_RUNS_PATH or repo-relative runs/."""
     env_val = os.environ.get("MICROWAVE_RUNS_PATH", "").strip()
@@ -385,6 +196,65 @@ def default_dest_dir() -> Optional[Path]:
     return Path(env_val) if env_val else None
 
 
+def build_robocopy_commands(
+    plan: SyncPlan,
+    runs_dir: Path,
+    compares_dir: Path,
+    dest_dir: Path,
+    *,
+    dry_run: bool = False,
+    skip_aedtresults: bool = False,
+    prune: bool = False,
+    threads: int = DEFAULT_THREADS,
+) -> List[List[str]]:
+    """Build ordered robocopy command argv lists for saved_compares and selected runs."""
+    commands: List[List[str]] = []
+
+    compares_cmd = [
+        "robocopy",
+        str(compares_dir),
+        str(dest_dir / "saved_compares"),
+        "*.json",
+        "/XO",
+        "/FFT",
+        "/R:2",
+        "/W:3",
+        "/NP",
+    ]
+    if prune:
+        compares_cmd.append("/PURGE")
+    if dry_run:
+        compares_cmd.append("/L")
+    commands.append(compares_cmd)
+
+    for run_id in plan.selected_runs:
+        run_cmd = [
+            "robocopy",
+            str(runs_dir / run_id),
+            str(dest_dir / "runs" / run_id),
+            "/MIR" if prune else "/E",
+            "/XO",
+            "/FFT",
+            f"/MT:{threads}",
+            "/R:2",
+            "/W:3",
+            "/NP",
+            "/XF",
+            "*.aedt.lock",
+            "*.tmp",
+            "~$*",
+            "/XD",
+            ".incoming",
+        ]
+        if skip_aedtresults:
+            run_cmd.append("*.aedtresults")
+        if dry_run:
+            run_cmd.append("/L")
+        commands.append(run_cmd)
+
+    return commands
+
+
 def sync_saved_compares(
     runs_dir: Optional[Path] = None,
     compares_dir: Optional[Path] = None,
@@ -393,8 +263,9 @@ def sync_saved_compares(
     dry_run: bool = False,
     skip_aedtresults: bool = False,
     prune: bool = False,
+    threads: int = DEFAULT_THREADS,
 ) -> SyncStats:
-    """Sync saved compares and all referenced runs + sub-runs to *dest_dir*."""
+    """Discover saved compares + runs/sub-runs and execute robocopy commands."""
     runs_dir = default_runs_dir() if runs_dir is None else Path(runs_dir)
     compares_dir = default_compares_dir() if compares_dir is None else Path(compares_dir)
     if dest_dir is None:
@@ -413,79 +284,43 @@ def sync_saved_compares(
         dry_run=dry_run,
     )
 
-    dest_compares = dest_dir / "saved_compares"
-    dest_runs = dest_dir / "runs"
+    commands = build_robocopy_commands(
+        plan,
+        runs_dir=runs_dir,
+        compares_dir=compares_dir,
+        dest_dir=dest_dir,
+        dry_run=dry_run,
+        skip_aedtresults=skip_aedtresults,
+        prune=prune,
+        threads=threads,
+    )
 
-    for compare_src in plan.compare_files:
-        compare_dst = dest_compares / compare_src.name
-        copied = _sync_single_file(compare_src, compare_dst, stats, dry_run=dry_run)
-        if copied:
-            stats.compares_copied += 1
-        else:
-            stats.compares_skipped += 1
-
-    expected_rel_files_by_run: Dict[str, Set[Path]] = {}
-    for run_id in plan.selected_runs:
-        src_run = runs_dir / run_id
-        dst_run = dest_runs / run_id
-        rel_files: Set[Path] = set()
-        for src_file, rel_path in _iter_run_files(src_run, skip_aedtresults=skip_aedtresults):
-            rel_files.add(rel_path)
-            _sync_single_file(src_file, dst_run / rel_path, stats, dry_run=dry_run)
-        expected_rel_files_by_run[run_id] = rel_files
-
-    if prune:
-        _prune_compares(
-            dest_compares,
-            {p.name for p in plan.compare_files},
-            stats,
-            dry_run=dry_run,
-        )
-        _prune_runs(
-            dest_runs,
-            set(plan.selected_runs),
-            expected_rel_files_by_run,
-            stats,
-            dry_run=dry_run,
-        )
+    for cmd in commands:
+        print(subprocess.list2cmdline(cmd), flush=True)
+        result = subprocess.run(cmd, check=False)
+        stats.commands_run += 1
+        # Robocopy exit codes 0..7 indicate success; >= 8 indicates failure.
+        if result.returncode < 0 or result.returncode >= 8:
+            stats.commands_failed += 1
+            stats.failed_commands.append((cmd, result.returncode))
 
     return stats
 
 
 def format_summary(stats: SyncStats, compares_dir: Path, dest_dir: Path) -> str:
     """Format a concise human-readable summary of the sync operation."""
-    mb = stats.bytes_copied / (1024 * 1024)
     action = "Dry run" if stats.dry_run else "Sync complete"
     lines: List[str] = [
         f"=== {action}: {compares_dir} -> {dest_dir} ===",
-        f"Saved compares ({stats.compares_total}): {', '.join(stats.compare_names) or '(none)'} "
-        f"[{stats.compares_copied} {'to copy' if stats.dry_run else 'copied'}, "
-        f"{stats.compares_skipped} unchanged]",
+        f"Saved compares ({stats.compares_total}): {', '.join(stats.compare_names) or '(none)'}",
         f"Parent runs ({len(stats.parent_runs)}): {', '.join(stats.parent_runs) or '(none)'}",
         f"Sub-runs discovered ({len(stats.sub_runs)}): {', '.join(stats.sub_runs) or '(none)'}",
-        f"Files {'to copy' if stats.dry_run else 'copied'}: {stats.files_copied} "
-        f"({mb:.2f} MB), skipped (unchanged): {stats.files_skipped}",
+        f"Missing runs ({len(stats.missing_runs)}): {', '.join(stats.missing_runs) or 'none'}",
+        f"Robocopy commands run: {stats.commands_run}, failed: {stats.commands_failed}",
     ]
-    if stats.pruned_items or stats.planned_prunes:
-        verb = "to prune" if stats.dry_run else "pruned"
-        lines.append(f"Items {verb}: {stats.pruned_items}")
-    if stats.missing_runs:
-        lines.append(
-            f"Missing runs ({len(stats.missing_runs)}): {', '.join(stats.missing_runs)}"
-        )
-    else:
-        lines.append("Missing runs: none")
-
-    if stats.dry_run:
-        if stats.planned_copies:
-            lines.append("Files to copy:")
-            for _src, dst, size in stats.planned_copies:
-                lines.append(f"  + {dst} ({size / (1024 * 1024):.3f} MB)")
-        if stats.planned_prunes:
-            lines.append("Items to prune:")
-            for target in stats.planned_prunes:
-                lines.append(f"  - {target}")
-
+    if stats.failed_commands:
+        for cmd, code in stats.failed_commands:
+            lines.append(f"  FAILED (exit {code}): {subprocess.list2cmdline(cmd)}")
     return "\n".join(lines)
 
 
@@ -495,7 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     compares_default = default_compares_dir()
     dest_default = default_dest_dir()
     parser = argparse.ArgumentParser(
-        description="Incrementally sync saved_compares and their runs (with sub-runs) to destination."
+        description="Incrementally sync saved_compares and their runs (with sub-runs) via robocopy."
     )
     parser.add_argument(
         "--runs-dir",
@@ -518,17 +353,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Show compares, runs, sub-runs, files, and MB to copy without writing.",
+        help="Pass /L to robocopy so no files are copied or deleted.",
     )
     parser.add_argument(
         "--skip-aedtresults",
         action="store_true",
-        help="Skip *.aedtresults folders when syncing runs (default: False).",
+        help="Exclude *.aedtresults folders via robocopy /XD (default: False).",
     )
     parser.add_argument(
         "--prune",
         action="store_true",
-        help="Delete extra compares, unselected runs, and stale destination files (default: False).",
+        help="Pass /PURGE (compares) and /MIR (runs) to delete extra destination files (default: False).",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=DEFAULT_THREADS,
+        help=f"Robocopy /MT thread count per run (1-128, default: {DEFAULT_THREADS}).",
     )
     return parser
 
@@ -539,6 +380,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.dest is None:
         parser.error("Destination directory is required: pass --dest or set MICROWAVE_SYNC_DEST.")
+    if not (1 <= args.threads <= 128):
+        parser.error("--threads must be between 1 and 128.")
     stats = sync_saved_compares(
         runs_dir=args.runs_dir,
         compares_dir=args.compares_dir,
@@ -546,9 +389,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         dry_run=args.dry_run,
         skip_aedtresults=args.skip_aedtresults,
         prune=args.prune,
+        threads=args.threads,
     )
     print(format_summary(stats, compares_dir=args.compares_dir, dest_dir=args.dest))
-    return 0
+    return 0 if stats.commands_failed == 0 else 1
 
 
 if __name__ == "__main__":
