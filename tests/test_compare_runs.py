@@ -403,6 +403,54 @@ class ComparePageTests(RunsOnDisk):
         self.assertRegex(html, rf'value="{WITH_BONDS}"[^>]*\s+checked')
         self.assertRegex(html, rf'value="{WITHOUT_BONDS}"[^>]*\s+checked')
 
+    def test_compare_plot_legend_allows_click_and_double_click_across_views(self):
+        """Legend click (toggle) and double-click (isolate) must stay enabled across
+        all /compare plot views (Eigenmode, S-params, Smith, TDR), matching single-run."""
+        from microwave_package.hfss.driven import tdr
+
+        # 1. Eigenmode comparison
+        self.wire_bond_pair()
+        eigen_html = self.client.get(f"/compare/plot?runs={WITH_BONDS},{WITHOUT_BONDS}").get_data(as_text=True)
+        single_eigen_html = self.client.get(f"/runs/{WITH_BONDS}/plot").get_data(as_text=True)
+        for html in (eigen_html, single_eigen_html):
+            compact = html.replace(" ", "")
+            self.assertNotIn('"itemclick":false', compact)
+            self.assertNotIn('"itemdoubleclick":false', compact)
+            self.assertNotIn('"staticPlot":true', compact)
+        self.assertIn('"orientation":"h"', eigen_html.replace(" ", ""))
+
+        # 2. Driven S-parameters, Smith chart, and TDR comparison
+        sparam_rows = [
+            {"freq_ghz": 1.0, "s11_db": -10.0, "s11_deg": 0.0, "s21_db": -1.0,
+             "solution_type": "DrivenModal", "combo_id": "c1"},
+            {"freq_ghz": 2.0, "s11_db": -15.0, "s11_deg": 45.0, "s21_db": -1.2,
+             "solution_type": "DrivenModal", "combo_id": "c1"},
+        ]
+        combos = {"c1": {"params": {}, "post_status": "done"}}
+        run_a = make_run(SWEEP_ONE, analysis=settings(), results=sparam_rows, combos=combos, label="driven a")
+        run_b = make_run(SWEEP_TWO, analysis=settings(), results=sparam_rows, combos=combos, label="driven b")
+        for run in (run_a, run_b):
+            combo_dir = run.combo_path("c1")
+            os.makedirs(combo_dir, exist_ok=True)
+            tdr_path = os.path.join(combo_dir, tdr.TDR_CSV_FILENAME)
+            pd.DataFrame([
+                {"time_ns": 0.0, "tdrz_1_ohm": 50.0},
+                {"time_ns": 0.1, "tdrz_1_ohm": 51.0},
+            ]).to_csv(tdr_path, index=False)
+
+        for view_qs in (
+            f"runs={SWEEP_ONE},{SWEEP_TWO}&x=freq_ghz&y=s21_db",
+            f"runs={SWEEP_ONE},{SWEEP_TWO}&view=smith&port=s11",
+            f"runs={SWEEP_ONE},{SWEEP_TWO}&view=tdr&tdr_port=all",
+        ):
+            resp = self.client.get(f"/compare/plot?{view_qs}")
+            self.assertEqual(resp.status_code, 200)
+            compact = resp.get_data(as_text=True).replace(" ", "")
+            self.assertNotIn('"itemclick":false', compact)
+            self.assertNotIn('"itemdoubleclick":false', compact)
+            self.assertNotIn('"staticPlot":true', compact)
+            self.assertIn('"orientation":"h"', compact)
+
 
 if __name__ == "__main__":
     unittest.main()
