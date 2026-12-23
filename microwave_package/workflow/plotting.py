@@ -16,13 +16,13 @@ import html
 import logging
 import os
 import re
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
-from ..design import parameter_meta
+from ..design import chip_routing, parameter_meta
 from ..hfss import registry
 
 logger = logging.getLogger("microwave_package")
@@ -133,6 +133,15 @@ def apply_view(df: pd.DataFrame, view: Optional[str]) -> pd.DataFrame:
 
 _SPARAM_COLUMN = re.compile(r"^s([1-9])([1-9])_(db|deg)$")
 
+CONNECTED_PAIRS_DB = "sparam_connected_db"
+DISCONNECTED_PAIRS_DB = "sparam_disconnected_db"
+SPARAM_PAIR_GROUPS = {
+    CONNECTED_PAIRS_DB: "All connected pairs (dB)",
+    DISCONNECTED_PAIRS_DB: "All disconnected pairs (dB)",
+}
+PAIR_COLUMN = "_sparam_pair"
+_TRACE_COLUMN = "_sparam_trace"
+
 
 def _sparam_label(column: str) -> Optional[str]:
     """Human-readable label for any `s{i}{j}_db` or `s{i}{j}_deg` column."""
@@ -154,6 +163,146 @@ def has_sparameters(df: pd.DataFrame) -> bool:
     figure rather than to the solver.
     """
     return any(isinstance(column, str) and _SPARAM_COLUMN.match(column) for column in df.columns)
+
+
+def has_transmission_pairs(df: pd.DataFrame) -> bool:
+    """True if `df` has at least one lower-triangle transmission column `s{i}{j}_db` (`i > j`) with non-null values."""
+    for column in df.columns:
+        if not isinstance(column, str):
+            continue
+        match = _SPARAM_COLUMN.match(column)
+        if match and match.group(3) == "db" and int(match.group(1)) > int(match.group(2)):
+            if df[column].notna().any():
+                return True
+    return False
+
+
+def sparam_group_options(df: pd.DataFrame) -> List[Dict[str, str]]:
+    """Return Y-only virtual option dicts for S-parameter pair groups when transmission pairs exist."""
+    if not has_transmission_pairs(df):
+        return []
+    return [
+        {"value": key, "label": label, "kind": "result"}
+        for key, label in SPARAM_PAIR_GROUPS.items()
+    ]
+
+
+def _infer_port_count(columns: Sequence[str]) -> int:
+    max_port = 0
+    for column in columns:
+        if not isinstance(column, str):
+            continue
+        match = _SPARAM_COLUMN.match(column)
+        if match and match.group(3) == "db":
+            max_port = max(max_port, int(match.group(1)), int(match.group(2)))
+    return max_port if max_port > 0 else 2
+
+
+def connected_pairs_for_config(config: Optional[dict], columns: Sequence[str]) -> List[Tuple[int, int]]:
+    """Return sorted connected port pairs `(a, b)` (`a < b`) for a run config."""
+    parameter_defaults = (config or {}).get("parameter_defaults") or {}
+    analysis_settings = (config or {}).get("analysis_settings") or {}
+    try:
+        if float(parameter_defaults.get("no_chip") or 0.0) > 0.5:
+            return [(1, 2)]
+    except (TypeError, ValueError):
+        pass
+    raw_port_count = parameter_defaults.get("port_count")
+    if raw_port_count is not None and raw_port_count != "":
+        try:
+            port_count = int(float(raw_port_count))
+        except (TypeError, ValueError):
+            port_count = _infer_port_count(columns)
+    else:
+        port_count = _infer_port_count(columns)
+    try:
+        return chip_routing.parse_chip_connections(analysis_settings.get("chip_connections"), int(port_count))
+    except ValueError:
+        return []
+
+
+def classify_transmission_columns(
+    columns: Sequence[str],
+    config: Optional[dict],
+) -> Tuple[List[str], List[str]]:
+    """Split unique lower-triangle `s{i}{j}_db` (`i > j`) columns into `(connected, disconnected)`."""
+    lower_cols: Dict[Tuple[int, int], str] = {}
+    for column in columns:
+        if not isinstance(column, str):
+            continue
+        match = _SPARAM_COLUMN.match(column)
+        if match and match.group(3) == "db":
+            i, j = int(match.group(1)), int(match.group(2))
+            if i > j and (i, j) not in lower_cols:
+                lower_cols[(i, j)] = column
+    sorted_cols = [lower_cols[key] for key in sorted(lower_cols)]
+    connected_set = {f"s{max(a, b)}{min(a, b)}_db" for a, b in connected_pairs_for_config(config, columns)}
+    connected_cols = [col for col in sorted_cols if col in connected_set]
+    disconnected_cols = [col for col in sorted_cols if col not in connected_set]
+    return connected_cols, disconnected_cols
+
+
+def expand_sparam_pair_group(
+    df: pd.DataFrame,
+    group_key: str,
+    run_configs: Optional[Dict[Optional[str], dict]] = None,
+) -> Tuple[pd.DataFrame, List[str]]:
+    """Melt matching connected or disconnected lower-triangle transmission columns into long form."""
+    if group_key not in SPARAM_PAIR_GROUPS:
+        raise ValueError(f"Unknown S-parameter pair group: {group_key!r}")
+
+    id_cols = [
+        column for column in df.columns
+        if not (isinstance(column, str) and _SPARAM_COLUMN.match(column))
+    ]
+
+    def _melt_slice(slice_df: pd.DataFrame, config: Optional[dict]) -> List[pd.DataFrame]:
+        active_cols = [
+            column for column in slice_df.columns
+            if not (isinstance(column, str) and _SPARAM_COLUMN.match(column))
+            or slice_df[column].notna().any()
+        ]
+        connected_cols, disconnected_cols = classify_transmission_columns(active_cols, config)
+        target_cols = connected_cols if group_key == CONNECTED_PAIRS_DB else disconnected_cols
+        parts: List[pd.DataFrame] = []
+        for column in target_cols:
+            match = _SPARAM_COLUMN.match(column)
+            if not match:
+                continue
+            i, j = match.group(1), match.group(2)
+            mask = slice_df[column].notna()
+            if not mask.any():
+                continue
+            part = slice_df.loc[mask, id_cols].copy()
+            part[PAIR_COLUMN] = f"S{i}{j}"
+            part[group_key] = slice_df.loc[mask, column]
+            parts.append(part)
+        return parts
+
+    if RUN_ID_COLUMN not in df.columns:
+        parts = _melt_slice(df, (run_configs or {}).get(None))
+        if not parts:
+            return pd.DataFrame(columns=[*id_cols, PAIR_COLUMN, group_key]), []
+        return pd.concat(parts, ignore_index=True), []
+
+    all_parts: List[pd.DataFrame] = []
+    missing_runs: List[str] = []
+    for run_id, group in df.groupby(RUN_ID_COLUMN, sort=False):
+        config = (run_configs or {}).get(run_id)
+        parts = _melt_slice(group, config)
+        if parts:
+            all_parts.extend(parts)
+        else:
+            run_label = (
+                str(group[RUN_COLUMN].iloc[0])
+                if RUN_COLUMN in group.columns and not group.empty
+                else str(run_id)
+            )
+            missing_runs.append(run_label)
+
+    if not all_parts:
+        return pd.DataFrame(columns=[*id_cols, PAIR_COLUMN, group_key]), missing_runs
+    return pd.concat(all_parts, ignore_index=True), missing_runs
 
 
 def default_axes(df: pd.DataFrame, sweep_param_names: List[str],
@@ -298,6 +447,10 @@ def axis_options(df: pd.DataFrame, sweep_param_names: List[str],
 
 
 def label_for_column(column: str, sweep_param_names: List[str], other_param_names: Sequence[str] = ()) -> str:
+    if column in SPARAM_PAIR_GROUPS:
+        return SPARAM_PAIR_GROUPS[column]
+    if column == PAIR_COLUMN:
+        return "Pair"
     for name in [*sweep_param_names, *other_param_names]:
         if column == parameter_meta.column_name(name):
             return parameter_meta.axis_label(name)
@@ -402,6 +555,17 @@ def _ascending(values: pd.Series) -> list:
     return sorted(distinct, key=(lambda v: float(v)) if numeric else str)
 
 
+def _empty_html(message: str, dark: bool) -> str:
+    scheme = "dark" if dark else "light"
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<style>html,body{{margin:0;padding:0;background:transparent;color-scheme:{scheme}}}</style>"
+        "</head><body>"
+        "<p style='font:14px system-ui,sans-serif;color:#888;padding:2rem;text-align:center'>"
+        f"{html.escape(message)}</p></body></html>"
+    )
+
+
 def figure_html(
     df: pd.DataFrame,
     sweep_param_names: List[str],
@@ -416,6 +580,7 @@ def figure_html(
     mode_markers: Optional[List[Dict]] = None,
     other_param_names: Sequence[str] = (),
     symbol: Optional[str] = None,
+    run_configs: Optional[Dict[Optional[str], dict]] = None,
 ) -> str:
     """Render one scatter of this run's results as HTML.
 
@@ -441,25 +606,46 @@ def figure_html(
     belongs to.
     """
     options = [o["value"] for o in axis_options(df, sweep_param_names, other_param_names)]
-    hover_options = [o["value"] for o in axis_options(df, sweep_param_names)]  # not every held parameter
     if not options:
         return "<p>No plottable columns in this run's results.</p>"
 
     def usable(column, fallback):
         return column if column in df.columns else fallback
 
+    is_pair_group = y in SPARAM_PAIR_GROUPS
+    had_sparams = has_sparameters(df)
+
     # A stale bookmark, or a run whose post-processing did not produce
     # the column it asks for, falls back to what this solver would have
     # opened on -- and to any column at all if even that is missing.
     preferred = default_axes(df, sweep_param_names, solution_type)
     x = usable(x, usable(preferred["x"], options[0]))
-    fallback_y = preferred["y"] if preferred["y"] in df.columns and preferred["y"] != x else next(
-        (o for o in options if o != x), x)
-    y = usable(y, fallback_y)
+    if is_pair_group:
+        long_df, missing_runs = expand_sparam_pair_group(df, y, run_configs=run_configs)
+        if long_df.empty:
+            empty_msg = (
+                "No connected port pairs in this selection."
+                if y == CONNECTED_PAIRS_DB
+                else "No disconnected port pairs in this selection."
+            )
+            return _empty_html(empty_msg, dark)
+        if missing_runs:
+            kind_word = "connected pairs" if y == CONNECTED_PAIRS_DB else "disconnected pairs"
+            missing_note = f"No {kind_word} for {', '.join(missing_runs)}."
+            note = f"{note} {missing_note}".strip() if note else missing_note
+        df = long_df
+    else:
+        fallback_y = preferred["y"] if preferred["y"] in df.columns and preferred["y"] != x else next(
+            (o for o in options if o != x), x)
+        y = usable(y, fallback_y)
+
+    hover_options = [o["value"] for o in axis_options(df, sweep_param_names)]  # not every held parameter
     if color and color not in df.columns:
         color = None
 
     labels = {column: label_for_column(column, sweep_param_names, other_param_names) for column in df.columns}
+    if PAIR_COLUMN in df.columns:
+        labels[PAIR_COLUMN] = "Pair"
 
     # A choice parameter (the pedestal recess shape) is shown by its names,
     # "square" and "circle", not by 0.0 and 1.0: in the legend, the hover and on an axis.
@@ -478,7 +664,7 @@ def figure_html(
     # including a driven run plotted against a swept parameter rather
     # than frequency -- stays a scatter, where each point is its own
     # measurement and joining them would invent a trend.
-    as_curve = has_sparameters(df) and x == "freq_ghz"
+    as_curve = (had_sparams or is_pair_group) and x == "freq_ghz"
     draw = px.line if as_curve else px.scatter
     extra = {"line_group": LINE_COLUMN if LINE_COLUMN in df.columns else "combo_id"} \
         if as_curve and ("combo_id" in df.columns or LINE_COLUMN in df.columns) else {}
@@ -486,7 +672,75 @@ def figure_html(
     compared = RUN_COLUMN in df.columns
     if named:
         extra["category_orders"] = dict(named)
-    if compared:
+    if is_pair_group and not compared:
+        df = df.copy()
+        base = df[LINE_COLUMN] if LINE_COLUMN in df.columns else df["combo_id"] if "combo_id" in df.columns else ""
+        df[LINE_COLUMN] = (
+            base.astype(str) + "|" + df[PAIR_COLUMN].astype(str)
+            if hasattr(base, "astype")
+            else df[PAIR_COLUMN].astype(str)
+        )
+        if as_curve:
+            extra["line_group"] = LINE_COLUMN
+        if color is None:
+            color = PAIR_COLUMN
+        elif as_curve:
+            extra["line_dash"] = PAIR_COLUMN
+        else:
+            extra["symbol"] = PAIR_COLUMN
+    elif is_pair_group and compared:
+        order = list(run_colours) if run_colours else list(dict.fromkeys(df[RUN_COLUMN]))
+        extra.setdefault("category_orders", {})[RUN_COLUMN] = order
+        df = df.copy()
+        base = df[LINE_COLUMN] if LINE_COLUMN in df.columns else df["combo_id"] if "combo_id" in df.columns else ""
+        df[LINE_COLUMN] = (
+            df[RUN_ID_COLUMN].astype(str) + "|" + base.astype(str) + "|" + df[PAIR_COLUMN].astype(str)
+            if hasattr(base, "astype")
+            else df[RUN_ID_COLUMN].astype(str) + "|" + df[PAIR_COLUMN].astype(str)
+        )
+        if as_curve:
+            extra["line_group"] = LINE_COLUMN
+        if color == RUN_COLUMN:
+            df[_TRACE_COLUMN] = df[RUN_COLUMN].astype(str) + " — " + df[PAIR_COLUMN].astype(str)
+            palette = RUN_COLOURS["dark" if dark else "light"]
+            palette_map = run_colours or {
+                name: palette[i % len(palette)] for i, name in enumerate(order)
+            }
+            trace_order = []
+            trace_colours = {}
+            for r_name in order:
+                for pair in _ascending(df.loc[df[RUN_COLUMN] == r_name, PAIR_COLUMN]):
+                    trace_name = f"{r_name} — {pair}"
+                    trace_order.append(trace_name)
+                    if r_name in palette_map:
+                        trace_colours[trace_name] = palette_map[r_name]
+            extra["category_orders"][_TRACE_COLUMN] = trace_order
+            if trace_colours:
+                extra["color_discrete_map"] = trace_colours
+            color = _TRACE_COLUMN
+            if not as_curve:
+                shape_by = RUN_COLUMN if symbol is None else symbol
+                if shape_by == RUN_COLUMN:
+                    extra["symbol"] = RUN_COLUMN
+                    extra["symbol_map"] = {name: RUN_SYMBOLS[i % len(RUN_SYMBOLS)] for i, name in enumerate(order)}
+                elif shape_by in df.columns:
+                    extra["symbol"] = shape_by
+                    extra["symbol_sequence"] = RUN_SYMBOLS
+            elif symbol and symbol != RUN_COLUMN and symbol in df.columns:
+                extra["line_dash"] = symbol
+        elif color is None:
+            color = PAIR_COLUMN
+            if as_curve:
+                extra["line_dash"] = RUN_COLUMN
+            else:
+                extra["symbol"] = RUN_COLUMN
+                extra["symbol_map"] = {name: RUN_SYMBOLS[i % len(RUN_SYMBOLS)] for i, name in enumerate(order)}
+        else:
+            if as_curve:
+                extra["line_dash"] = PAIR_COLUMN
+            else:
+                extra["symbol"] = PAIR_COLUMN
+    elif compared:
         order = list(run_colours) if run_colours else list(dict.fromkeys(df[RUN_COLUMN]))
         extra.setdefault("category_orders", {})[RUN_COLUMN] = order
         if run_colours and color == RUN_COLUMN:
@@ -529,10 +783,11 @@ def figure_html(
         df.sort_values(x) if as_curve else df,
         x=x, y=y, color=color,
         hover_data={**{c: True for c in dict.fromkeys(
-            c for c in (RUN_COLUMN, "combo_id", MODE_COLUMN, *hover_options)
+            c for c in (RUN_COLUMN, PAIR_COLUMN, "combo_id", MODE_COLUMN, *hover_options)
             if c in df.columns and c not in (x, y))},
-            # the line a row is drawn on is bookkeeping, not data
-            **({LINE_COLUMN: False} if LINE_COLUMN in df.columns else {})},
+            # the line and trace label a row is drawn on are bookkeeping, not data
+            **({LINE_COLUMN: False} if LINE_COLUMN in df.columns else {}),
+            **({_TRACE_COLUMN: False} if _TRACE_COLUMN in df.columns else {})},
         # always first in each point's customdata, whatever hover_data
         # holds -- the run page reads it back to tell which combination
         # was clicked (see the click bridge below). A comparison's rows
@@ -584,7 +839,19 @@ def figure_html(
         _add_mode_markers(figure, df, mode_markers, dark)
 
     if not plotlyjs_src:
-        return figure.to_html(include_plotlyjs=True, full_html=True)
+        if not note:
+            return figure.to_html(include_plotlyjs=True, full_html=True)
+        fragment = figure.to_html(include_plotlyjs=True, full_html=False)
+        scheme = "dark" if dark else "light"
+        note_html = f"<p class='note'>{html.escape(note)}</p>"
+        return (
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            "<style>html,body{margin:0;padding:0;background:transparent;"
+            f"color-scheme:{scheme}}}"
+            ".note{font:13px system-ui,sans-serif;color:#888;margin:.5rem .8rem 0}"
+            ".js-plotly-plot .plotly .cursor-crosshair{cursor:pointer}</style>"
+            f"</head><body>{note_html}{fragment}{_CLICK_BRIDGE}</body></html>"
+        )
 
     fragment = figure.to_html(include_plotlyjs=False, full_html=False)
     # `color-scheme` matters as much as the transparent backgrounds here:

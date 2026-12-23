@@ -596,9 +596,21 @@
     </select>
     <label for="axis-y">Y</label>
     <select id="axis-y" autocomplete="off">
+      {% set ns = namespace(groups_done=false) %}
       {% for option in axis_options %}
+      {% if y_group_options and not ns.groups_done and option.kind == "result" %}
+      {% set ns.groups_done = true %}
+      {% for g in y_group_options %}
+      <option value="{{ g.value }}" {% if g.value == default_y %}selected{% endif %}>{{ g.label }}</option>
+      {% endfor %}
+      {% endif %}
       <option value="{{ option.value }}" {% if option.value == default_y %}selected{% endif %}>{{ option.label }}</option>
       {% endfor %}
+      {% if y_group_options and not ns.groups_done %}
+      {% for g in y_group_options %}
+      <option value="{{ g.value }}" {% if g.value == default_y %}selected{% endif %}>{{ g.label }}</option>
+      {% endfor %}
+      {% endif %}
     </select>
     <label for="axis-color">Colour</label>
     <select id="axis-color" autocomplete="off">
@@ -1509,6 +1521,9 @@ setInterval(poll, 4000);
   var swap = document.getElementById("swap-axes");
   if (swap && x && y) {
     swap.addEventListener("click", function () {
+      var canSwap = [].some.call(x.options, function (o) { return o.value === y.value; })
+                 && [].some.call(y.options, function (o) { return o.value === x.value; });
+      if (!canSwap) { return; }
       var held = x.value;
       x.value = y.value;
       y.value = held;
