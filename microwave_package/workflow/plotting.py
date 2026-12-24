@@ -135,9 +135,21 @@ _SPARAM_COLUMN = re.compile(r"^s([1-9])([1-9])_(db|deg)$")
 
 CONNECTED_PAIRS_DB = "sparam_connected_db"
 DISCONNECTED_PAIRS_DB = "sparam_disconnected_db"
+REFLECTIONS_DB = "sparam_reflections_db"
 SPARAM_PAIR_GROUPS = {
     CONNECTED_PAIRS_DB: "All connected pairs (dB)",
     DISCONNECTED_PAIRS_DB: "All disconnected pairs (dB)",
+    REFLECTIONS_DB: "All reflections (dB)",
+}
+_EMPTY_GROUP_MESSAGES = {
+    CONNECTED_PAIRS_DB: "No connected port pairs in this selection.",
+    DISCONNECTED_PAIRS_DB: "No disconnected port pairs in this selection.",
+    REFLECTIONS_DB: "No reflections in this selection.",
+}
+_MISSING_GROUP_LABELS = {
+    CONNECTED_PAIRS_DB: "connected pairs",
+    DISCONNECTED_PAIRS_DB: "disconnected pairs",
+    REFLECTIONS_DB: "reflections",
 }
 PAIR_COLUMN = "_sparam_pair"
 _TRACE_COLUMN = "_sparam_trace"
@@ -177,14 +189,41 @@ def has_transmission_pairs(df: pd.DataFrame) -> bool:
     return False
 
 
+def has_reflections(df: pd.DataFrame) -> bool:
+    """True if `df` has at least one diagonal reflection column `s{i}{i}_db` with non-null values."""
+    for column in df.columns:
+        if not isinstance(column, str):
+            continue
+        match = _SPARAM_COLUMN.match(column)
+        if match and match.group(3) == "db" and int(match.group(1)) == int(match.group(2)):
+            if df[column].notna().any():
+                return True
+    return False
+
+
+def reflection_columns(columns: Sequence[str]) -> List[str]:
+    """Return unique diagonal `s{i}{i}_db` columns sorted by `int(i)`."""
+    diag_cols: Dict[int, str] = {}
+    for column in columns:
+        if not isinstance(column, str):
+            continue
+        match = _SPARAM_COLUMN.match(column)
+        if match and match.group(3) == "db":
+            i, j = int(match.group(1)), int(match.group(2))
+            if i == j and i not in diag_cols:
+                diag_cols[i] = column
+    return [diag_cols[i] for i in sorted(diag_cols)]
+
+
 def sparam_group_options(df: pd.DataFrame) -> List[Dict[str, str]]:
-    """Return Y-only virtual option dicts for S-parameter pair groups when transmission pairs exist."""
-    if not has_transmission_pairs(df):
-        return []
-    return [
-        {"value": key, "label": label, "kind": "result"}
-        for key, label in SPARAM_PAIR_GROUPS.items()
-    ]
+    """Return Y-only virtual option dicts for S-parameter pair and reflection groups."""
+    options: List[Dict[str, str]] = []
+    if has_transmission_pairs(df):
+        for key in (CONNECTED_PAIRS_DB, DISCONNECTED_PAIRS_DB):
+            options.append({"value": key, "label": SPARAM_PAIR_GROUPS[key], "kind": "result"})
+    if has_reflections(df):
+        options.append({"value": REFLECTIONS_DB, "label": SPARAM_PAIR_GROUPS[REFLECTIONS_DB], "kind": "result"})
+    return options
 
 
 def _infer_port_count(columns: Sequence[str]) -> int:
@@ -262,8 +301,11 @@ def expand_sparam_pair_group(
             if not (isinstance(column, str) and _SPARAM_COLUMN.match(column))
             or slice_df[column].notna().any()
         ]
-        connected_cols, disconnected_cols = classify_transmission_columns(active_cols, config)
-        target_cols = connected_cols if group_key == CONNECTED_PAIRS_DB else disconnected_cols
+        if group_key == REFLECTIONS_DB:
+            target_cols = reflection_columns(active_cols)
+        else:
+            connected_cols, disconnected_cols = classify_transmission_columns(active_cols, config)
+            target_cols = connected_cols if group_key == CONNECTED_PAIRS_DB else disconnected_cols
         parts: List[pd.DataFrame] = []
         for column in target_cols:
             match = _SPARAM_COLUMN.match(column)
@@ -623,15 +665,9 @@ def figure_html(
     if is_pair_group:
         long_df, missing_runs = expand_sparam_pair_group(df, y, run_configs=run_configs)
         if long_df.empty:
-            empty_msg = (
-                "No connected port pairs in this selection."
-                if y == CONNECTED_PAIRS_DB
-                else "No disconnected port pairs in this selection."
-            )
-            return _empty_html(empty_msg, dark)
+            return _empty_html(_EMPTY_GROUP_MESSAGES[y], dark)
         if missing_runs:
-            kind_word = "connected pairs" if y == CONNECTED_PAIRS_DB else "disconnected pairs"
-            missing_note = f"No {kind_word} for {', '.join(missing_runs)}."
+            missing_note = f"No {_MISSING_GROUP_LABELS[y]} for {', '.join(missing_runs)}."
             note = f"{note} {missing_note}".strip() if note else missing_note
         df = long_df
     else:

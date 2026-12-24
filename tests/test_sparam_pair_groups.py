@@ -173,27 +173,46 @@ class ClassifyTransmissionColumnsTests(unittest.TestCase):
                 for p in range(1, 9):
                     self.assertNotIn(f"s{p}{p}_db", conn + disc)
 
+    def test_reflection_columns_2_6_8_port(self):
+        for port_count in (2, 6, 8):
+            with self.subTest(port_count=port_count):
+                cols = self._all_sparam_cols(port_count)
+                # Reverse order + duplicate to verify sorting and deduplication
+                reversed_cols = list(reversed(cols)) + ["s11_db"]
+                self.assertEqual(
+                    plotting.reflection_columns(reversed_cols),
+                    [f"s{i}{i}_db" for i in range(1, port_count + 1)],
+                )
+
     def test_group_options_and_axis_options_unchanged(self):
         df = pd.DataFrame(_sparam_rows(6))
         self.assertTrue(plotting.has_transmission_pairs(df))
+        self.assertTrue(plotting.has_reflections(df))
         self.assertEqual(
             plotting.sparam_group_options(df),
             [
                 {"value": plotting.CONNECTED_PAIRS_DB, "label": "All connected pairs (dB)", "kind": "result"},
                 {"value": plotting.DISCONNECTED_PAIRS_DB, "label": "All disconnected pairs (dB)", "kind": "result"},
+                {"value": plotting.REFLECTIONS_DB, "label": "All reflections (dB)", "kind": "result"},
             ],
         )
         ax_values = [o["value"] for o in plotting.axis_options(df, [])]
         self.assertNotIn(plotting.CONNECTED_PAIRS_DB, ax_values)
         self.assertNotIn(plotting.DISCONNECTED_PAIRS_DB, ax_values)
+        self.assertNotIn(plotting.REFLECTIONS_DB, ax_values)
 
         eigen_df = pd.DataFrame(modes([5.1, 5.2]))
         self.assertFalse(plotting.has_transmission_pairs(eigen_df))
+        self.assertFalse(plotting.has_reflections(eigen_df))
         self.assertEqual(plotting.sparam_group_options(eigen_df), [])
 
         refl_only = pd.DataFrame({"freq_ghz": [5.0], "s11_db": [-10.0], "s22_db": [-12.0]})
         self.assertFalse(plotting.has_transmission_pairs(refl_only))
-        self.assertEqual(plotting.sparam_group_options(refl_only), [])
+        self.assertTrue(plotting.has_reflections(refl_only))
+        self.assertEqual(
+            plotting.sparam_group_options(refl_only),
+            [{"value": plotting.REFLECTIONS_DB, "label": "All reflections (dB)", "kind": "result"}],
+        )
 
         self.assertEqual(
             plotting.label_for_column(plotting.CONNECTED_PAIRS_DB, []),
@@ -202,6 +221,10 @@ class ClassifyTransmissionColumnsTests(unittest.TestCase):
         self.assertEqual(
             plotting.label_for_column(plotting.DISCONNECTED_PAIRS_DB, []),
             "All disconnected pairs (dB)",
+        )
+        self.assertEqual(
+            plotting.label_for_column(plotting.REFLECTIONS_DB, []),
+            "All reflections (dB)",
         )
 
 
@@ -243,6 +266,80 @@ class FigureHtmlPairGroupsTests(unittest.TestCase):
         self.assertNotIn("S21", [t["name"] for t in disc_traces])
         self.assertNotIn("S43", [t["name"] for t in disc_traces])
         self.assertNotIn("S65", [t["name"] for t in disc_traces])
+
+    def test_single_run_reflections_2_6_8_port_and_empty_state(self):
+        for port_count in (2, 6, 8):
+            with self.subTest(port_count=port_count):
+                df = pd.DataFrame(_sparam_rows(port_count, freqs=(5.0, 6.0)))
+                html_refl = plotting.figure_html(
+                    df,
+                    [],
+                    x="freq_ghz",
+                    y=plotting.REFLECTIONS_DB,
+                    plotlyjs_src="/plotly.js",
+                    run_configs={None: {"parameter_defaults": {"port_count": float(port_count)}}},
+                )
+                traces = _extract_plotly_traces(html_refl)
+                self.assertEqual([t["name"] for t in traces], [f"S{i}{i}" for i in range(1, port_count + 1)])
+                for t in traces:
+                    self.assertIn("Pair=", t["hovertemplate"])
+                    self.assertIn("All reflections (dB)", t["hovertemplate"])
+                compact = html_refl.replace(" ", "")
+                self.assertNotIn('"itemclick":false', compact)
+                self.assertNotIn('"itemdoubleclick":false', compact)
+
+        trans_only = pd.DataFrame({"freq_ghz": [5.0, 6.0], "combo_id": ["default", "default"], "s21_db": [-1.0, -2.0]})
+        empty_refl = plotting.figure_html(
+            trans_only, [], x="freq_ghz", y=plotting.REFLECTIONS_DB, dark=True
+        )
+        self.assertIn("No reflections in this selection.", empty_refl)
+        self.assertIn("background:transparent", empty_refl)
+        self.assertIn("color-scheme:dark", empty_refl)
+
+    def test_compare_reflections_and_missing_run_note(self):
+        df_a = pd.DataFrame(_sparam_rows(2))
+        df_a[plotting.RUN_ID_COLUMN] = "run_a"
+        df_a[plotting.RUN_COLUMN] = "A · 2-port"
+
+        df_b = pd.DataFrame(_sparam_rows(6))
+        df_b[plotting.RUN_ID_COLUMN] = "run_b"
+        df_b[plotting.RUN_COLUMN] = "B · 6-port"
+
+        df_c = pd.DataFrame(modes([5.1, 5.2]))
+        df_c[plotting.RUN_ID_COLUMN] = "run_c"
+        df_c[plotting.RUN_COLUMN] = "C · eigenmode"
+
+        combined = pd.concat([df_a, df_b, df_c], ignore_index=True, sort=False)
+        colours = plotting.run_colours(["A · 2-port", "B · 6-port", "C · eigenmode"], dark=False)
+        html = plotting.figure_html(
+            combined,
+            [],
+            x="freq_ghz",
+            y=plotting.REFLECTIONS_DB,
+            color=plotting.RUN_COLUMN,
+            plotlyjs_src="/plotly.js",
+            run_colours=colours,
+        )
+        self.assertIn("No reflections for C · eigenmode.", html)
+        traces = _extract_plotly_traces(html)
+        expected_names = [
+            "A · 2-port — S11",
+            "A · 2-port — S22",
+            "B · 6-port — S11",
+            "B · 6-port — S22",
+            "B · 6-port — S33",
+            "B · 6-port — S44",
+            "B · 6-port — S55",
+            "B · 6-port — S66",
+        ]
+        self.assertEqual([t["name"] for t in traces], expected_names)
+        for t in traces:
+            run_part = t["name"].split(" — ")[0]
+            self.assertEqual(t["line"]["color"], colours[run_part])
+            self.assertIn("Run=", t["hovertemplate"])
+            self.assertIn("Pair=", t["hovertemplate"])
+            self.assertIn("All reflections (dB)=", t["hovertemplate"])
+            self.assertNotIn("_sparam_trace", t["hovertemplate"])
 
     def test_single_run_color_by_swept_param_sets_line_dash_by_pair(self):
         rows = _sparam_rows(6, freqs=(5.0, 6.0), pedestal_depth=0.5, combo_id="d05") + _sparam_rows(
@@ -418,8 +515,12 @@ class WebappPairGroupsTests(RunsOnDisk):
         self.assertIn("All connected pairs (dB)", y_select)
         self.assertIn('value="sparam_disconnected_db"', y_select)
         self.assertIn("All disconnected pairs (dB)", y_select)
+        self.assertIn('value="sparam_reflections_db"', y_select)
+        self.assertIn("All reflections (dB)", y_select)
         self.assertNotIn("sparam_connected_db", x_select)
+        self.assertNotIn("sparam_reflections_db", x_select)
         self.assertNotIn("sparam_connected_db", c_select)
+        self.assertNotIn("sparam_reflections_db", c_select)
         self.assertIn("canSwap", page)
 
         conn_resp = self.client.get("/runs/run_20261201_000001/plot?y=sparam_connected_db")
@@ -437,6 +538,11 @@ class WebappPairGroupsTests(RunsOnDisk):
         disc_traces = _extract_plotly_traces(disc_resp.get_data(as_text=True))
         self.assertEqual(len(disc_traces), 12)
 
+        refl_resp = self.client.get("/runs/run_20261201_000001/plot?y=sparam_reflections_db&color=")
+        self.assertEqual(refl_resp.status_code, 200)
+        refl_traces = _extract_plotly_traces(refl_resp.get_data(as_text=True))
+        self.assertEqual([t["name"] for t in refl_traces], ["S11", "S22", "S33", "S44", "S55", "S66"])
+
     def test_eigenmode_run_hides_pair_group_options(self):
         make_run(
             "run_20261201_000002",
@@ -451,6 +557,7 @@ class WebappPairGroupsTests(RunsOnDisk):
         y_select = _select_html(page, "axis-y")
         self.assertNotIn("sparam_connected_db", y_select)
         self.assertNotIn("sparam_disconnected_db", y_select)
+        self.assertNotIn("sparam_reflections_db", y_select)
 
     def test_compare_routes_and_saved_compare_roundtrip(self):
         r1 = "run_20261201_010001"
@@ -485,9 +592,11 @@ class WebappPairGroupsTests(RunsOnDisk):
         s_select = _select_html(page, "axis-symbol")
         self.assertIn('value="sparam_connected_db"', y_select)
         self.assertIn('value="sparam_disconnected_db"', y_select)
+        self.assertIn('value="sparam_reflections_db"', y_select)
         for other in (x_select, c_select, s_select):
             self.assertNotIn("sparam_connected_db", other)
             self.assertNotIn("sparam_disconnected_db", other)
+            self.assertNotIn("sparam_reflections_db", other)
         self.assertIn("canSwap", page)
 
         conn_resp = self.client.get(f"/compare/plot?runs={runs_arg}&y=sparam_connected_db")
@@ -513,6 +622,16 @@ class WebappPairGroupsTests(RunsOnDisk):
         disc_traces = _extract_plotly_traces(disc_resp.get_data(as_text=True))
         # Run A has 12 disconnected, Run B has 14, Run C has 15
         self.assertEqual(len(disc_traces), 12 + 14 + 15)
+
+        refl_resp = self.client.get(f"/compare/plot?runs={runs_arg}&y=sparam_reflections_db")
+        self.assertEqual(refl_resp.status_code, 200)
+        refl_html = refl_resp.get_data(as_text=True)
+        refl_traces = _extract_plotly_traces(refl_html)
+        # Each of the 3 6-port runs has 6 diagonal reflections
+        self.assertEqual(len(refl_traces), 18)
+        refl_compact = refl_html.replace(" ", "")
+        self.assertNotIn('"itemclick":false', refl_compact)
+        self.assertNotIn('"itemdoubleclick":false', refl_compact)
 
         # Save and reopen a comparison with y = sparam_connected_db
         saved_reply = self.client.post(
