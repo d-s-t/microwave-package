@@ -135,20 +135,28 @@ _SPARAM_COLUMN = re.compile(r"^s([1-9])([1-9])_(db|deg)$")
 
 CONNECTED_PAIRS_DB = "sparam_connected_db"
 DISCONNECTED_PAIRS_DB = "sparam_disconnected_db"
+CONNECTED_REFLECTIONS_DB = "sparam_connected_reflections_db"
+DISCONNECTED_REFLECTIONS_DB = "sparam_disconnected_reflections_db"
 REFLECTIONS_DB = "sparam_reflections_db"
 SPARAM_PAIR_GROUPS = {
     CONNECTED_PAIRS_DB: "All connected pairs (dB)",
     DISCONNECTED_PAIRS_DB: "All disconnected pairs (dB)",
+    CONNECTED_REFLECTIONS_DB: "All connected reflections (dB)",
+    DISCONNECTED_REFLECTIONS_DB: "All disconnected reflections (dB)",
     REFLECTIONS_DB: "All reflections (dB)",
 }
 _EMPTY_GROUP_MESSAGES = {
     CONNECTED_PAIRS_DB: "No connected port pairs in this selection.",
     DISCONNECTED_PAIRS_DB: "No disconnected port pairs in this selection.",
+    CONNECTED_REFLECTIONS_DB: "No connected reflections in this selection.",
+    DISCONNECTED_REFLECTIONS_DB: "No disconnected reflections in this selection.",
     REFLECTIONS_DB: "No reflections in this selection.",
 }
 _MISSING_GROUP_LABELS = {
     CONNECTED_PAIRS_DB: "connected pairs",
     DISCONNECTED_PAIRS_DB: "disconnected pairs",
+    CONNECTED_REFLECTIONS_DB: "connected reflections",
+    DISCONNECTED_REFLECTIONS_DB: "disconnected reflections",
     REFLECTIONS_DB: "reflections",
 }
 PAIR_COLUMN = "_sparam_pair"
@@ -217,11 +225,16 @@ def reflection_columns(columns: Sequence[str]) -> List[str]:
 
 def sparam_group_options(df: pd.DataFrame) -> List[Dict[str, str]]:
     """Return Y-only virtual option dicts for S-parameter pair and reflection groups."""
+    has_trans = has_transmission_pairs(df)
+    has_refl = has_reflections(df)
     options: List[Dict[str, str]] = []
-    if has_transmission_pairs(df):
+    if has_trans:
         for key in (CONNECTED_PAIRS_DB, DISCONNECTED_PAIRS_DB):
             options.append({"value": key, "label": SPARAM_PAIR_GROUPS[key], "kind": "result"})
-    if has_reflections(df):
+    if has_refl:
+        if has_trans:
+            for key in (CONNECTED_REFLECTIONS_DB, DISCONNECTED_REFLECTIONS_DB):
+                options.append({"value": key, "label": SPARAM_PAIR_GROUPS[key], "kind": "result"})
         options.append({"value": REFLECTIONS_DB, "label": SPARAM_PAIR_GROUPS[REFLECTIONS_DB], "kind": "result"})
     return options
 
@@ -281,12 +294,30 @@ def classify_transmission_columns(
     return connected_cols, disconnected_cols
 
 
+def classify_reflection_columns(
+    columns: Sequence[str],
+    config: Optional[dict],
+) -> Tuple[List[str], List[str]]:
+    """Split unique diagonal `s{i}{i}_db` columns into `(connected, disconnected)`."""
+    refl_cols = reflection_columns(columns)
+    connected_ports = {p for pair in connected_pairs_for_config(config, columns) for p in pair}
+    connected_cols: List[str] = []
+    disconnected_cols: List[str] = []
+    for col in refl_cols:
+        match = _SPARAM_COLUMN.match(col)
+        if match and int(match.group(1)) in connected_ports:
+            connected_cols.append(col)
+        else:
+            disconnected_cols.append(col)
+    return connected_cols, disconnected_cols
+
+
 def expand_sparam_pair_group(
     df: pd.DataFrame,
     group_key: str,
     run_configs: Optional[Dict[Optional[str], dict]] = None,
 ) -> Tuple[pd.DataFrame, List[str]]:
-    """Melt matching connected or disconnected lower-triangle transmission columns into long form."""
+    """Melt matching connected/disconnected transmission or reflection columns into long form."""
     if group_key not in SPARAM_PAIR_GROUPS:
         raise ValueError(f"Unknown S-parameter pair group: {group_key!r}")
 
@@ -303,6 +334,9 @@ def expand_sparam_pair_group(
         ]
         if group_key == REFLECTIONS_DB:
             target_cols = reflection_columns(active_cols)
+        elif group_key in (CONNECTED_REFLECTIONS_DB, DISCONNECTED_REFLECTIONS_DB):
+            conn_refl, disc_refl = classify_reflection_columns(active_cols, config)
+            target_cols = conn_refl if group_key == CONNECTED_REFLECTIONS_DB else disc_refl
         else:
             connected_cols, disconnected_cols = classify_transmission_columns(active_cols, config)
             target_cols = connected_cols if group_key == CONNECTED_PAIRS_DB else disconnected_cols

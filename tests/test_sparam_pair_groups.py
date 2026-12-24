@@ -184,6 +184,38 @@ class ClassifyTransmissionColumnsTests(unittest.TestCase):
                     [f"s{i}{i}_db" for i in range(1, port_count + 1)],
                 )
 
+    def test_classify_reflection_columns(self):
+        cols_6 = self._all_sparam_cols(6)
+        for spec, expected_conn, expected_disc in (
+            ("1-2", ["s11_db", "s22_db"], ["s33_db", "s44_db", "s55_db", "s66_db"]),
+            ("3-6", ["s33_db", "s66_db"], ["s11_db", "s22_db", "s44_db", "s55_db"]),
+            ("1-2,3-4,5-6", ["s11_db", "s22_db", "s33_db", "s44_db", "s55_db", "s66_db"], []),
+            ("none", [], ["s11_db", "s22_db", "s33_db", "s44_db", "s55_db", "s66_db"]),
+        ):
+            with self.subTest(port_count=6, chip_connections=spec):
+                cfg = {"parameter_defaults": {"port_count": 6.0}, "analysis_settings": {"chip_connections": spec}}
+                conn, disc = plotting.classify_reflection_columns(cols_6, cfg)
+                self.assertEqual(conn, expected_conn)
+                self.assertEqual(disc, expected_disc)
+
+        cols_8 = self._all_sparam_cols(8)
+        all_8 = [f"s{i}{i}_db" for i in range(1, 9)]
+        for spec, expected_conn in (
+            ("1-4", ["s11_db", "s44_db"]),
+            ("none", []),
+        ):
+            with self.subTest(port_count=8, chip_connections=spec):
+                cfg = {"parameter_defaults": {"port_count": 8.0}, "analysis_settings": {"chip_connections": spec}}
+                conn, disc = plotting.classify_reflection_columns(cols_8, cfg)
+                self.assertEqual(conn, expected_conn)
+                self.assertEqual(disc, [c for c in all_8 if c not in expected_conn])
+
+        cols_2 = self._all_sparam_cols(2)
+        cfg_bare = {"parameter_defaults": {"port_count": 2.0, "no_chip": 1.0}, "analysis_settings": {"chip_connections": "none"}}
+        conn_2, disc_2 = plotting.classify_reflection_columns(cols_2, cfg_bare)
+        self.assertEqual(conn_2, ["s11_db", "s22_db"])
+        self.assertEqual(disc_2, [])
+
     def test_group_options_and_axis_options_unchanged(self):
         df = pd.DataFrame(_sparam_rows(6))
         self.assertTrue(plotting.has_transmission_pairs(df))
@@ -193,12 +225,16 @@ class ClassifyTransmissionColumnsTests(unittest.TestCase):
             [
                 {"value": plotting.CONNECTED_PAIRS_DB, "label": "All connected pairs (dB)", "kind": "result"},
                 {"value": plotting.DISCONNECTED_PAIRS_DB, "label": "All disconnected pairs (dB)", "kind": "result"},
+                {"value": plotting.CONNECTED_REFLECTIONS_DB, "label": "All connected reflections (dB)", "kind": "result"},
+                {"value": plotting.DISCONNECTED_REFLECTIONS_DB, "label": "All disconnected reflections (dB)", "kind": "result"},
                 {"value": plotting.REFLECTIONS_DB, "label": "All reflections (dB)", "kind": "result"},
             ],
         )
         ax_values = [o["value"] for o in plotting.axis_options(df, [])]
         self.assertNotIn(plotting.CONNECTED_PAIRS_DB, ax_values)
         self.assertNotIn(plotting.DISCONNECTED_PAIRS_DB, ax_values)
+        self.assertNotIn(plotting.CONNECTED_REFLECTIONS_DB, ax_values)
+        self.assertNotIn(plotting.DISCONNECTED_REFLECTIONS_DB, ax_values)
         self.assertNotIn(plotting.REFLECTIONS_DB, ax_values)
 
         eigen_df = pd.DataFrame(modes([5.1, 5.2]))
@@ -221,6 +257,14 @@ class ClassifyTransmissionColumnsTests(unittest.TestCase):
         self.assertEqual(
             plotting.label_for_column(plotting.DISCONNECTED_PAIRS_DB, []),
             "All disconnected pairs (dB)",
+        )
+        self.assertEqual(
+            plotting.label_for_column(plotting.CONNECTED_REFLECTIONS_DB, []),
+            "All connected reflections (dB)",
+        )
+        self.assertEqual(
+            plotting.label_for_column(plotting.DISCONNECTED_REFLECTIONS_DB, []),
+            "All disconnected reflections (dB)",
         )
         self.assertEqual(
             plotting.label_for_column(plotting.REFLECTIONS_DB, []),
@@ -295,6 +339,31 @@ class FigureHtmlPairGroupsTests(unittest.TestCase):
         self.assertIn("No reflections in this selection.", empty_refl)
         self.assertIn("background:transparent", empty_refl)
         self.assertIn("color-scheme:dark", empty_refl)
+
+    def test_single_run_connected_and_disconnected_reflections(self):
+        df = pd.DataFrame(_sparam_rows(6, freqs=(5.0, 6.0)))
+        cfg = {"parameter_defaults": {"port_count": 6.0}, "analysis_settings": {"chip_connections": "3-6"}}
+        html_conn = plotting.figure_html(
+            df, [], x="freq_ghz", y=plotting.CONNECTED_REFLECTIONS_DB, plotlyjs_src="/plotly.js", run_configs={None: cfg}
+        )
+        self.assertEqual([t["name"] for t in _extract_plotly_traces(html_conn)], ["S33", "S66"])
+
+        html_disc = plotting.figure_html(
+            df, [], x="freq_ghz", y=plotting.DISCONNECTED_REFLECTIONS_DB, plotlyjs_src="/plotly.js", run_configs={None: cfg}
+        )
+        self.assertEqual([t["name"] for t in _extract_plotly_traces(html_disc)], ["S11", "S22", "S44", "S55"])
+
+        none_cfg = {"parameter_defaults": {"port_count": 6.0}, "analysis_settings": {"chip_connections": "none"}}
+        empty_conn = plotting.figure_html(
+            df, [], x="freq_ghz", y=plotting.CONNECTED_REFLECTIONS_DB, dark=True, run_configs={None: none_cfg}
+        )
+        self.assertIn("No connected reflections in this selection.", empty_conn)
+
+        full_cfg = {"parameter_defaults": {"port_count": 6.0}, "analysis_settings": {"chip_connections": "1-2,3-4,5-6"}}
+        empty_disc = plotting.figure_html(
+            df, [], x="freq_ghz", y=plotting.DISCONNECTED_REFLECTIONS_DB, dark=False, run_configs={None: full_cfg}
+        )
+        self.assertIn("No disconnected reflections in this selection.", empty_disc)
 
     def test_compare_reflections_and_missing_run_note(self):
         df_a = pd.DataFrame(_sparam_rows(2))
@@ -515,11 +584,17 @@ class WebappPairGroupsTests(RunsOnDisk):
         self.assertIn("All connected pairs (dB)", y_select)
         self.assertIn('value="sparam_disconnected_db"', y_select)
         self.assertIn("All disconnected pairs (dB)", y_select)
+        self.assertIn('value="sparam_connected_reflections_db"', y_select)
+        self.assertIn("All connected reflections (dB)", y_select)
+        self.assertIn('value="sparam_disconnected_reflections_db"', y_select)
+        self.assertIn("All disconnected reflections (dB)", y_select)
         self.assertIn('value="sparam_reflections_db"', y_select)
         self.assertIn("All reflections (dB)", y_select)
         self.assertNotIn("sparam_connected_db", x_select)
+        self.assertNotIn("sparam_connected_reflections_db", x_select)
         self.assertNotIn("sparam_reflections_db", x_select)
         self.assertNotIn("sparam_connected_db", c_select)
+        self.assertNotIn("sparam_disconnected_reflections_db", c_select)
         self.assertNotIn("sparam_reflections_db", c_select)
         self.assertIn("canSwap", page)
 
@@ -537,6 +612,17 @@ class WebappPairGroupsTests(RunsOnDisk):
         self.assertEqual(disc_resp.status_code, 200)
         disc_traces = _extract_plotly_traces(disc_resp.get_data(as_text=True))
         self.assertEqual(len(disc_traces), 12)
+
+        conn_refl_resp = self.client.get("/runs/run_20261201_000001/plot?y=sparam_connected_reflections_db&color=")
+        self.assertEqual(conn_refl_resp.status_code, 200)
+        self.assertEqual(
+            [t["name"] for t in _extract_plotly_traces(conn_refl_resp.get_data(as_text=True))],
+            ["S11", "S22", "S33", "S44", "S55", "S66"],
+        )
+
+        disc_refl_resp = self.client.get("/runs/run_20261201_000001/plot?y=sparam_disconnected_reflections_db&color=")
+        self.assertEqual(disc_refl_resp.status_code, 200)
+        self.assertIn("No disconnected reflections in this selection.", disc_refl_resp.get_data(as_text=True))
 
         refl_resp = self.client.get("/runs/run_20261201_000001/plot?y=sparam_reflections_db&color=")
         self.assertEqual(refl_resp.status_code, 200)
@@ -592,10 +678,14 @@ class WebappPairGroupsTests(RunsOnDisk):
         s_select = _select_html(page, "axis-symbol")
         self.assertIn('value="sparam_connected_db"', y_select)
         self.assertIn('value="sparam_disconnected_db"', y_select)
+        self.assertIn('value="sparam_connected_reflections_db"', y_select)
+        self.assertIn('value="sparam_disconnected_reflections_db"', y_select)
         self.assertIn('value="sparam_reflections_db"', y_select)
         for other in (x_select, c_select, s_select):
             self.assertNotIn("sparam_connected_db", other)
             self.assertNotIn("sparam_disconnected_db", other)
+            self.assertNotIn("sparam_connected_reflections_db", other)
+            self.assertNotIn("sparam_disconnected_reflections_db", other)
             self.assertNotIn("sparam_reflections_db", other)
         self.assertIn("canSwap", page)
 
@@ -632,6 +722,44 @@ class WebappPairGroupsTests(RunsOnDisk):
         refl_compact = refl_html.replace(" ", "")
         self.assertNotIn('"itemclick":false', refl_compact)
         self.assertNotIn('"itemdoubleclick":false', refl_compact)
+
+        conn_refl_resp = self.client.get(f"/compare/plot?runs={runs_arg}&y=sparam_connected_reflections_db")
+        self.assertEqual(conn_refl_resp.status_code, 200)
+        conn_refl_html = conn_refl_resp.get_data(as_text=True)
+        self.assertIn("No connected reflections for C · 6-port none.", conn_refl_html)
+        self.assertEqual(
+            [t["name"] for t in _extract_plotly_traces(conn_refl_html)],
+            [
+                "A · 6-port full — S11",
+                "A · 6-port full — S22",
+                "A · 6-port full — S33",
+                "A · 6-port full — S44",
+                "A · 6-port full — S55",
+                "A · 6-port full — S66",
+                "B · 6-port 3-6 — S33",
+                "B · 6-port 3-6 — S66",
+            ],
+        )
+
+        disc_refl_resp = self.client.get(f"/compare/plot?runs={runs_arg}&y=sparam_disconnected_reflections_db")
+        self.assertEqual(disc_refl_resp.status_code, 200)
+        disc_refl_html = disc_refl_resp.get_data(as_text=True)
+        self.assertIn("No disconnected reflections for A · 6-port full.", disc_refl_html)
+        self.assertEqual(
+            [t["name"] for t in _extract_plotly_traces(disc_refl_html)],
+            [
+                "B · 6-port 3-6 — S11",
+                "B · 6-port 3-6 — S22",
+                "B · 6-port 3-6 — S44",
+                "B · 6-port 3-6 — S55",
+                "C · 6-port none — S11",
+                "C · 6-port none — S22",
+                "C · 6-port none — S33",
+                "C · 6-port none — S44",
+                "C · 6-port none — S55",
+                "C · 6-port none — S66",
+            ],
+        )
 
         # Save and reopen a comparison with y = sparam_connected_db
         saved_reply = self.client.post(
