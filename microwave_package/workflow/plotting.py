@@ -688,7 +688,6 @@ def figure_html(
     def usable(column, fallback):
         return column if column in df.columns else fallback
 
-    is_pair_group = y in SPARAM_PAIR_GROUPS
     had_sparams = has_sparameters(df)
 
     # A stale bookmark, or a run whose post-processing did not produce
@@ -696,6 +695,14 @@ def figure_html(
     # opened on -- and to any column at all if even that is missing.
     preferred = default_axes(df, sweep_param_names, solution_type)
     x = usable(x, usable(preferred["x"], options[0]))
+    if y not in SPARAM_PAIR_GROUPS and y not in df.columns:
+        if preferred["y"] in SPARAM_PAIR_GROUPS:
+            y = preferred["y"]
+        elif preferred["y"] in df.columns and preferred["y"] != x:
+            y = preferred["y"]
+        else:
+            y = next((o for o in options if o != x), x)
+    is_pair_group = y in SPARAM_PAIR_GROUPS
     if is_pair_group:
         long_df, missing_runs = expand_sparam_pair_group(df, y, run_configs=run_configs)
         if long_df.empty:
@@ -704,10 +711,6 @@ def figure_html(
             missing_note = f"No {_MISSING_GROUP_LABELS[y]} for {', '.join(missing_runs)}."
             note = f"{note} {missing_note}".strip() if note else missing_note
         df = long_df
-    else:
-        fallback_y = preferred["y"] if preferred["y"] in df.columns and preferred["y"] != x else next(
-            (o for o in options if o != x), x)
-        y = usable(y, fallback_y)
 
     hover_options = [o["value"] for o in axis_options(df, sweep_param_names)]  # not every held parameter
     if color and color not in df.columns:
@@ -1044,6 +1047,7 @@ def plot_results(df: pd.DataFrame, run, sweep_param_names: List[str], log=logger
     html = figure_html(
         df, sweep_param_names, solution_type=solution_type,
         mode_markers=companion.mode_markers(run) if has_sparameters(df) else None,
+        run_configs={None: run.config},
         **default_axes(df, sweep_param_names, solution_type),
     )
 

@@ -53,7 +53,7 @@ def _decode_plotly_array(val):
 def _extract_plotly_traces(html_text: str):
     """Extract the `Plotly.newPlot(...)` trace dicts from rendered HTML."""
     marker = "Plotly.newPlot("
-    idx = html_text.find(marker)
+    idx = html_text.rfind(marker)
     if idx == -1:
         raise AssertionError("Plotly.newPlot call not found in HTML")
     # Plotly.newPlot(div_id, data_json, layout_json, ...)
@@ -270,6 +270,71 @@ class ClassifyTransmissionColumnsTests(unittest.TestCase):
             plotting.label_for_column(plotting.REFLECTIONS_DB, []),
             "All reflections (dB)",
         )
+
+    def test_default_axes_for_driven_runs_and_compares(self):
+        # 1-combo driven run -> x="freq_ghz", y="sparam_connected_db", color=None
+        single_df = pd.DataFrame(_sparam_rows(6, freqs=(5.0, 6.0), combo_id="default"))
+        self.assertEqual(
+            plotting.default_axes(single_df, [], "DrivenModal"),
+            {"x": "freq_ghz", "y": plotting.CONNECTED_PAIRS_DB, "color": None},
+        )
+
+        # multi-combo driven sweep -> x="freq_ghz", y="sparam_connected_db", color="combo_id"
+        multi_df = pd.DataFrame(
+            _sparam_rows(6, freqs=(5.0, 6.0), combo_id="c1")
+            + _sparam_rows(6, freqs=(5.0, 6.0), combo_id="c2")
+        )
+        self.assertEqual(
+            plotting.default_axes(multi_df, ["pedestal_depth"], "DrivenModal"),
+            {"x": "freq_ghz", "y": plotting.CONNECTED_PAIRS_DB, "color": "combo_id"},
+        )
+
+        # driven compare -> x="freq_ghz", y="sparam_connected_db", color="run"
+        cmp_a = pd.DataFrame(_sparam_rows(2, freqs=(5.0, 6.0), combo_id="default"))
+        cmp_a[plotting.RUN_ID_COLUMN] = "r1"
+        cmp_a[plotting.RUN_COLUMN] = "A · r1"
+        cmp_b = pd.DataFrame(_sparam_rows(6, freqs=(5.0, 6.0), combo_id="default"))
+        cmp_b[plotting.RUN_ID_COLUMN] = "r2"
+        cmp_b[plotting.RUN_COLUMN] = "B · r2"
+        cmp_df = pd.concat([cmp_a, cmp_b], ignore_index=True, sort=False)
+        self.assertEqual(
+            compare.default_axes(cmp_df, [], "DrivenModal"),
+            {"x": "freq_ghz", "y": plotting.CONNECTED_PAIRS_DB, "color": plotting.RUN_COLUMN},
+        )
+
+        # reflection-only (no transmission pairs) -> falls back to y="s11_db"
+        refl_only = pd.DataFrame({
+            "freq_ghz": [5.0, 6.0],
+            "s11_db": [-10.0, -12.0],
+            "s22_db": [-11.0, -13.0],
+            "combo_id": ["default", "default"],
+            "solution_type": ["DrivenModal", "DrivenModal"],
+        })
+        self.assertEqual(
+            plotting.default_axes(refl_only, [], "DrivenModal"),
+            {"x": "freq_ghz", "y": "s11_db", "color": None},
+        )
+
+    def test_plot_results_passes_run_config_for_static_html(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            saved_root = paths.RUNS_ROOT
+            paths.RUNS_ROOT = tmpdir
+            try:
+                run = make_run(
+                    "run_20261201_020001",
+                    pinned={"port_count": 6.0},
+                    analysis={**settings(), "solution_type": "DrivenModal", "chip_connections": "3-6"},
+                    results=_sparam_rows(6, freqs=(5.0, 6.0)),
+                    label="static 6-port",
+                )
+                df = pd.DataFrame(_sparam_rows(6, freqs=(5.0, 6.0)))
+                plot_path = plotting.plot_results(df, run, [])
+                self.assertIsNotNone(plot_path)
+                html_text = Path(plot_path).read_text(encoding="utf-8")
+                traces = _extract_plotly_traces(html_text)
+                self.assertEqual([t["name"] for t in traces], ["S63"])
+            finally:
+                paths.RUNS_ROOT = saved_root
 
 
 class FigureHtmlPairGroupsTests(unittest.TestCase):
@@ -601,12 +666,12 @@ class WebappPairGroupsTests(RunsOnDisk):
         conn_resp = self.client.get("/runs/run_20261201_000001/plot?y=sparam_connected_db")
         self.assertEqual(conn_resp.status_code, 200)
         conn_traces = _extract_plotly_traces(conn_resp.get_data(as_text=True))
-        self.assertEqual([t["name"] for t in conn_traces], ["default, S21", "default, S43", "default, S65"])
+        self.assertEqual([t["name"] for t in conn_traces], ["S21", "S43", "S65"])
 
-        conn_no_color = self.client.get("/runs/run_20261201_000001/plot?y=sparam_connected_db&color=")
-        self.assertEqual(conn_no_color.status_code, 200)
-        no_color_traces = _extract_plotly_traces(conn_no_color.get_data(as_text=True))
-        self.assertEqual([t["name"] for t in no_color_traces], ["S21", "S43", "S65"])
+        conn_combo_color = self.client.get("/runs/run_20261201_000001/plot?y=sparam_connected_db&color=combo_id")
+        self.assertEqual(conn_combo_color.status_code, 200)
+        combo_color_traces = _extract_plotly_traces(conn_combo_color.get_data(as_text=True))
+        self.assertEqual([t["name"] for t in combo_color_traces], ["default, S21", "default, S43", "default, S65"])
 
         disc_resp = self.client.get("/runs/run_20261201_000001/plot?y=sparam_disconnected_db")
         self.assertEqual(disc_resp.status_code, 200)
@@ -774,6 +839,19 @@ class WebappPairGroupsTests(RunsOnDisk):
         saved_id = saved_reply.get_json()["id"]
         reopened = self.client.get(f"/compare?saved={saved_id}").get_data(as_text=True)
         self.assertIn(f'"y": "{plotting.CONNECTED_PAIRS_DB}"', reopened)
+
+    def test_compare_sbs_quantity_picks_scalar_default_when_default_y_is_virtual(self):
+        r1 = "run_20261201_030001"
+        r2 = "run_20261201_030002"
+        # One frequency point per combo so side_by_side table builds instead of returning curve note
+        rows_1 = _sparam_rows(2, freqs=(5.0,), pedestal_depth=0.5, combo_id="c1")
+        rows_2 = _sparam_rows(2, freqs=(5.0,), pedestal_depth=0.5, combo_id="c1")
+        make_run(r1, sweep=[("pedestal_depth", [0.5])], analysis=self._driven_analysis("1-2"), results=rows_1, label="a")
+        make_run(r2, sweep=[("pedestal_depth", [0.5])], analysis=self._driven_analysis("1-2"), results=rows_2, label="b")
+        page = self.client.get(f"/compare?runs={r1},{r2}").get_data(as_text=True)
+        sbs_select = _select_html(page, "sbs-quantity")
+        self.assertIn('<option value="s21_db" selected>', sbs_select)
+        self.assertNotIn("sparam_connected_db", sbs_select)
 
 
 if __name__ == "__main__":

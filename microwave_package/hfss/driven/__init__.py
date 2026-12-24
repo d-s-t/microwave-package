@@ -149,25 +149,36 @@ RESULT_FIELDS: Dict[str, str] = {
 def default_axes(df, swept_columns: List[str]) -> Dict[str, Optional[str]]:
     """A driven run reads along the band.
 
-    Frequency across the bottom, S21 up the side (falling back to S11 or
-    the first available transmission or reflection S-parameter), one curve per
-    combination -- because the shape of the curve IS the result, and
-    comparing combinations means overlaying them.
+    Frequency across the bottom, connected S-parameter pairs up the side
+    (falling back to S11 or the first available S-parameter when no lower-triangle
+    transmission pair exists), and combination colour only when more than one
+    combination is present.
     """
     import re
 
-    if "s21_db" in df.columns:
-        y_col = "s21_db"
+    has_trans = False
+    s_db: List[str] = []
+    for col in df.columns:
+        match = re.match(r"^s([1-9])([1-9])_db$", str(col))
+        if not match:
+            continue
+        s_db.append(col)
+        i, j = int(match.group(1)), int(match.group(2))
+        if i > j and (df.empty or df[col].notna().any()):
+            has_trans = True
+
+    if has_trans:
+        y_col = "sparam_connected_db"
     elif "s11_db" in df.columns:
         y_col = "s11_db"
     else:
-        s_db = [c for c in df.columns if re.match(r"^s([1-9])([1-9])_db$", str(c))]
-        trans = [c for c in s_db if c[1] != c[2]]
-        y_col = trans[0] if trans else (s_db[0] if s_db else "s21_db")
+        y_col = s_db[0] if s_db else "s21_db"
+
+    multi_combo = "combo_id" in df.columns and df["combo_id"].dropna().nunique() > 1
     return {
         "x": "freq_ghz",
         "y": y_col,
-        "color": "combo_id" if "combo_id" in df.columns else None,
+        "color": "combo_id" if multi_combo else None,
     }
 
 

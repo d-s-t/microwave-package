@@ -248,8 +248,10 @@
 <div class="axis-picker">
   <label for="sbs-quantity">Show</label>
   <select id="sbs-quantity">
+    {% set qty_cols = table.quantities | map(attribute='column') | list %}
+    {% set sbs_default = default_y if default_y in qty_cols else ('s21_db' if 's21_db' in qty_cols else (qty_cols[0] if qty_cols else '')) %}
     {% for quantity in table.quantities %}
-    <option value="{{ quantity.column }}" {% if quantity.column == default_y %}selected{% endif %}>{{ quantity.label }}</option>
+    <option value="{{ quantity.column }}" {% if quantity.column == sbs_default %}selected{% endif %}>{{ quantity.label }}</option>
     {% endfor %}
   </select>
   <label for="sbs-base">&Delta; against</label>
