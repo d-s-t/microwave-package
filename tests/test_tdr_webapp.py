@@ -233,7 +233,7 @@ class TestTdrWebappRoutes(unittest.TestCase):
         self.assertIn('<input type="radio" name="plot-kind" value="smith"', page)
         self.assertIn('<input type="radio" name="plot-kind" value="tdr"', page)
 
-        # Default X=freq_ghz, Y=s21_db, Color=combo_id, with autocomplete=off.
+        # Default X=freq_ghz, Y=sparam_connected_db, Color=combo_id (multi-combo), with autocomplete=off.
         x_block = re.search(r'<select id="axis-x"[^>]*>.*?</select>', page, re.S).group(0)
         y_block = re.search(r'<select id="axis-y"[^>]*>.*?</select>', page, re.S).group(0)
         c_block = re.search(r'<select id="axis-color"[^>]*>.*?</select>', page, re.S).group(0)
@@ -241,7 +241,7 @@ class TestTdrWebappRoutes(unittest.TestCase):
         self.assertIn('autocomplete="off"', y_block)
         self.assertIn('autocomplete="off"', c_block)
         self.assertIn('<option value="freq_ghz" selected>', x_block)
-        self.assertIn('<option value="s21_db" selected>', y_block)
+        self.assertIn('<option value="sparam_connected_db" selected>', y_block)
         self.assertIn('<option value="combo_id" selected>', c_block)
 
         # Relevant options visibility: Cartesian active; Smith & TDR option groups hidden initially.
@@ -251,9 +251,9 @@ class TestTdrWebappRoutes(unittest.TestCase):
         self.assertIn('id="smith-port"', page)
         self.assertIn('<option value="all" selected>All ports</option>', page)
 
-        # Direct /plot with no query args also defaults to freq_ghz, s21_db, combo_id.
+        # Direct /plot with no query args also defaults to freq_ghz, sparam_connected_db, combo_id.
         plot_html = self.client.get(f"/runs/{run.run_id}/plot").get_data(as_text=True)
-        self.assertIn("S21 (dB)", plot_html)
+        self.assertIn("All connected pairs (dB)", plot_html)
         self.assertIn("Frequency (GHz)", plot_html)
 
     def test_compare_page_uses_bullet_plot_selector_and_s21_default(self):
@@ -281,7 +281,7 @@ class TestTdrWebappRoutes(unittest.TestCase):
         x_block = re.search(r'<select id="axis-x"[^>]*>.*?</select>', page, re.S).group(0)
         y_block = re.search(r'<select id="axis-y"[^>]*>.*?</select>', page, re.S).group(0)
         self.assertIn('<option value="freq_ghz" selected>', x_block)
-        self.assertIn('<option value="s21_db" selected>', y_block)
+        self.assertIn('<option value="sparam_connected_db" selected>', y_block)
         self.assertRegex(page, r'<span class="plot-opt-group" data-plot-for="smith"[^>]*hidden')
 
     def test_generate_tdr_post_and_status_json(self):

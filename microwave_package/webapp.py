@@ -1441,6 +1441,7 @@ def run_status(run_id):
         meta=parameter_meta,
         has_common_dimensions=os.path.exists(os.path.join(run.run_dir, "common_dimensions.txt")),
         axis_options=options,
+        y_group_options=plotting.sparam_group_options(df) if df is not None else [],
         smith_options=smith_options,
         default_x=axes["x"],
         default_y=axes["y"],
@@ -2051,6 +2052,7 @@ def run_plot(run_id):
         plotlyjs_src=url_for("plotly_js"),
         mode_markers=(companion.mode_markers(run, df["combo_id"].unique())
                       if plotting.has_sparameters(df) and "combo_id" in df.columns else None),
+        run_configs={None: run.config},
     )
     return Response(html, mimetype="text/html")
 
@@ -2713,6 +2715,7 @@ def compare_runs():
         unknown_values=(compare.NOT_RECORDED, compare.NOT_APPLICABLE),
         has_results=not df.empty,
         axis_options=plotting.axis_options(df, swept, others) if not df.empty else [],
+        y_group_options=plotting.sparam_group_options(df) if not df.empty else [],
         smith_options=smith_options,
         plot_kinds=plot_kinds,
         default_plot_kind=default_plot_kind,
@@ -2924,7 +2927,7 @@ def compare_plot():
             note=smith_note,
         ), mimetype="text/html")
 
-    off_axes = compare.runs_off_axes(df, x, y)
+    off_axes = compare.runs_off_axes(df, x, None if y in plotting.SPARAM_PAIR_GROUPS else y)
     html = plotting.figure_html(
         df,
         swept,
@@ -2942,6 +2945,7 @@ def compare_plot():
         note=(f"Nothing from {', '.join(off_axes)} on these axes -- "
               f"{'it has' if len(off_axes) == 1 else 'they have'} no values for them."
               if off_axes else None),
+        run_configs={entry.run_id: entry.run.config for entry in entries},
     )
     return Response(html, mimetype="text/html")
 
