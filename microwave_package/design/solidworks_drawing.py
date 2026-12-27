@@ -29,11 +29,12 @@ from __future__ import annotations
 import datetime as _dt
 import glob
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import venting
+from . import smp, venting
 
 logger = logging.getLogger("microwave_package")
 
@@ -279,6 +280,61 @@ def _lid_relief_mid_x(values: Dict[str, float], inner_x: float) -> float:
     return (lo + hi) / 2.0
 
 
+def _lid_axis_channel_probe(values: Dict[str, float], inner: float, axis: str = "x") -> Tuple[float, float, bool]:
+    """Return `(cut_n, lateral_t, on_straight_leg)` for one axis's channeled
+    multi-port lid (`±x` when `axis='x'`, `±y` when `axis='y'`)."""
+    if axis == "y":
+        chip_half_n = _g(values, "chip_side", 6.3) / 2.0
+        chip_tang = _g(values, "chip_length", 6.3)
+    else:
+        chip_half_n = _g(values, "chip_length", 6.3) / 2.0
+        chip_tang = _g(values, "chip_side", 6.3)
+
+    pitch = _g(values, "port_pitch", 8.0)
+    channel = _g(values, "route_width", 1.2)
+    hw = channel / 2.0
+    cp = chip_half_n + _g(values, "bonding_clearence", 0.6)
+    port_len = _g(values, "port_length", 5.1)
+    extra = _g(values, "smp_window_extra", 0.25)
+    lc = _g(values, "launch_clearance", 0.2)
+    n_hi = inner + port_len + extra - smp.LENGTH - lc
+
+    t_launch = pitch / 2.0
+    t_chip = chip_tang / 4.0
+    dt = t_launch - t_chip
+    avail = n_hi - cp
+    dn = min(dt, avail - 2.0 * hw)
+    n_mid = 0.5 * (n_hi + cp)
+    n_b1 = n_mid + 0.5 * dn
+    n_b2 = n_mid - 0.5 * dn
+    miter = hw * (math.hypot(dt, dn) - dn) / dt if abs(dt) > 1e-9 else 0.0
+
+    straight_lo = n_b1 + miter
+    straight_hi = inner - 1.0
+    if straight_hi - straight_lo >= 0.2:
+        return ((straight_lo + straight_hi) / 2.0, t_launch, True)
+
+    mid_n = _lid_relief_mid_x(values, inner)
+    if mid_n >= n_b1:
+        lateral = t_launch
+    elif mid_n <= n_b2 or abs(n_b1 - n_b2) < 1e-9:
+        lateral = t_chip
+    else:
+        lateral = t_chip + (mid_n - n_b2) / (n_b1 - n_b2) * (t_launch - t_chip)
+    return (mid_n, lateral, False)
+
+
+def _lid_channel_probe(values: Dict[str, float], inner: float) -> Tuple[float, float]:
+    """Return `(cut_x, lateral_y)` (mm) for Section G and `measure_relief`."""
+    port_count = _lid_port_count(values)
+    if port_count <= 2:
+        return (inner / 2.0, 0.0)
+    if _lid_is_bare(values) or port_count == 6:
+        return (_lid_relief_mid_x(values, inner), 0.0)
+    cut_x, lateral_y, _on_straight = _lid_axis_channel_probe(values, inner, axis="x")
+    return (cut_x, lateral_y)
+
+
 def lid_layout(values: Dict[str, float], thickness_mm: float,
                measured: Optional[Dict[str, float]] = None) -> List[View]:
     """The lid's views and dimensions: the countersunk screw holes on the
@@ -334,14 +390,21 @@ def lid_layout(values: Dict[str, float], thickness_mm: float,
             Dim("h", (inner, port_wid / 4), (outer, port_wid / 4), "above", 0, port_len),
             Dim("v", (outer - port_len / 2, -port_wid / 2), (outer - port_len / 2, port_wid / 2), "right", 1, port_wid),
             Dim("v", (mid_x, -channel / 2), (mid_x, channel / 2), "right", 0, channel),
-            # +/-y paired windows, pitch, and fanout relief width
+            # +/-y paired windows and pitch
             Dim("v", (pitch / 2, -inner_y), (pitch / 2, inner_y), "left", 0, 2 * inner_y),
             Dim("v", (pitch / 2, -outer_y), (pitch / 2, outer_y), "left", 1, 2 * outer_y),
             Dim("h", (-pitch / 2 - port_wid / 2, (inner_y + outer_y) / 2),
                 (pitch / 2 - port_wid / 2, (inner_y + outer_y) / 2), "above", 1, pitch),
-            Dim("h", (-half_ry, mid_y), (half_ry, mid_y), "below", 2, pitch + channel),
         ]
-        if not bare:
+        if bare:
+            inner_face.dims.append(Dim("h", (-half_ry, mid_y), (half_ry, mid_y), "below", 2, pitch + channel))
+        else:
+            cut_y, lateral_x, on_straight_y = _lid_axis_channel_probe(values, inner_y, axis="y")
+            if on_straight_y:
+                inner_face.dims.append(
+                    Dim("h", (lateral_x - channel / 2, cut_y), (lateral_x + channel / 2, cut_y),
+                        "below", 2, channel)
+                )
             inner_face.dims.append(Dim("h", (-chip_pocket_x, 1.5), (chip_pocket_x, 1.5), "above", 0, None))
     else:
         # 8-port (2+2+2+2 paired windows on all four sides)
@@ -350,7 +413,7 @@ def lid_layout(values: Dict[str, float], thickness_mm: float,
         inner_face.dims += [
             Dim("h", (-length / 2, 0), (length / 2, 0), "above", 2, length),
             Dim("v", (0, -side / 2), (0, side / 2), "left", 2, side),
-            # +/-x paired windows, pitch, and fanout relief width
+            # +/-x paired windows and pitch
             Dim("h", (-inner, pitch / 2), (inner, pitch / 2), "below", 0, 2 * inner),
             Dim("h", (-outer, pitch / 2), (outer, pitch / 2), "below", 1, 2 * outer),
             Dim("h", (inner, pitch / 2), (outer, pitch / 2), "above", 0, port_len),
@@ -358,14 +421,21 @@ def lid_layout(values: Dict[str, float], thickness_mm: float,
                 ((inner + outer) / 2, pitch / 2 + port_wid / 2), "right", 0, port_wid),
             Dim("v", ((inner + outer) / 2, -pitch / 2 - port_wid / 2),
                 ((inner + outer) / 2, pitch / 2 - port_wid / 2), "right", 1, pitch),
-            Dim("v", (mid_x, -half_r), (mid_x, half_r), "right", 2, pitch + channel),
             # +/-y paired windows and pitch
             Dim("v", (pitch / 2, -inner_y), (pitch / 2, inner_y), "left", 0, 2 * inner_y),
             Dim("v", (pitch / 2, -outer_y), (pitch / 2, outer_y), "left", 1, 2 * outer_y),
             Dim("h", (-pitch / 2 - port_wid / 2, (inner_y + outer_y) / 2),
                 (pitch / 2 - port_wid / 2, (inner_y + outer_y) / 2), "above", 1, pitch),
         ]
-        if not bare:
+        if bare:
+            inner_face.dims.append(Dim("v", (mid_x, -half_r), (mid_x, half_r), "right", 2, pitch + channel))
+        else:
+            cut_x, lateral_y, on_straight_x = _lid_axis_channel_probe(values, inner, axis="x")
+            if on_straight_x:
+                inner_face.dims.append(
+                    Dim("v", (cut_x, lateral_y - channel / 2), (cut_x, lateral_y + channel / 2),
+                        "right", 2, channel)
+                )
             inner_face.dims.append(Dim("h", (-chip_pocket_x, 1.5), (chip_pocket_x, 1.5), "above", 0, None))
     outer_face = View("*Top", "outer", 0.115, 0.125, scale, extent=(length, side))
     if plan is not None:
@@ -429,12 +499,12 @@ def relief_sections(values: Dict[str, float], thickness_mm: float, length: float
     chip = (7.5 if port_count <= 2
             else 2.0 * (_g(values, "chip_length", 6.3) / 2.0 + _g(values, "bonding_clearence", 0.6)))
     centre_y = 0.3                               # the detail is centred this far into the lid (mm from the inner face)
-    mid_x = _lid_relief_mid_x(values, inner)
-    g_lateral = (pitch + channel) / 2.0 if port_count >= 8 else 0.0
+    g_cut, g_probe_lat = _lid_channel_probe(values, inner)
+    g_lateral = g_probe_lat if (port_count >= 8 and not bare) else ((pitch + channel) / 2.0 if port_count >= 8 else 0.0)
     h_lateral = pitch / 2.0 if port_count >= 8 else 0.0
     # key, label, axis, cut, section on the sheet, detail on the sheet, circle centre (lateral)
     sections = [
-        ("sec_g", "G", "v", mid_x, (0.235, 0.212), (0.225, 0.098), g_lateral),
+        ("sec_g", "G", "v", g_cut, (0.235, 0.212), (0.225, 0.098), g_lateral),
         ("sec_h", "H", "v", inner - 0.5, (0.315, 0.212), (0.290, 0.098), h_lateral),
     ]
     if not bare:
@@ -452,8 +522,8 @@ def relief_sections(values: Dict[str, float], thickness_mm: float, length: float
                       detail_label=chr(ord("M") + index), rotated=(axis == "v"))
         face = (0.9 if axis == "v" else 1.0) + 0.0   # a point on the inner face, clear of the recess
         if key == "sec_g":
-            if port_count >= 8:
-                # 8-port Relief_X8 is wider than the detail circle; the circle sits on the
+            if port_count >= 8 and bare:
+                # 8-port Relief_X8_Bare is wider than the detail circle; the circle sits on the
                 # step wall at y = +(port_pitch + route_width)/2, with floor at u < 0 and
                 # inner face at u > 0.
                 detail.dims += [
@@ -866,11 +936,11 @@ def measure_relief(model, inner: float,
     vals = values or {}
     port_count = _lid_port_count(vals)
     bare = _lid_is_bare(vals)
-    channel_x = _lid_relief_mid_x(vals, inner)
+    channel_x, channel_z = _lid_channel_probe(vals, inner)
     end_z = _g(vals, "port_pitch", 8.0) / 2.0 if port_count >= 8 else 0.0
     found = {
-        "channel": floor(channel_x, 0.0),          # mid-way along the channel / fanout relief pocket
-        "end": floor(inner - 0.5, end_z),          # its last millimetre, before the connector pocket
+        "channel": floor(channel_x, channel_z),  # mid-way along the channel / fanout relief pocket
+        "end": floor(inner - 0.5, end_z),        # its last millimetre, before the connector pocket
     }
     if not bare:
         found["pocket"] = floor(2.0, 2.0)          # the chip pocket, clear of the channel
