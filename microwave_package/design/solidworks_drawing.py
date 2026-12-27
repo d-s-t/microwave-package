@@ -632,6 +632,7 @@ class _Sheet:
         import pythoncom
         import win32com.client
         sw.Position = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, (view.x, view.y))
+        self.drw.ForceRebuild3(False)
         self.views[view.key] = view
         self.sw_views[view.key] = sw
 
@@ -640,14 +641,36 @@ class _Sheet:
         something whose edges can be told apart and dimensioned."""
         parent = self.views[view.detail_of]
         sw_parent = self.sw_views[view.detail_of]
+        self.drw.ClearSelection2(True)
         self.drw.ActivateView(sw_parent.Name)
         sketcher = self.drw.SketchManager
         sketcher.InsertSketch(True)
+        if sketcher.ActiveSketch is None:
+            self.drw.ClearSelection2(True)
+            self.ext.SelectByID2(sw_parent.Name, "DRAWINGVIEW", 0, 0, 0, False, 0, self._none, 0)
+            self.drw.ActivateView(sw_parent.Name)
+            sketcher.InsertSketch(True)
+            if sketcher.ActiveSketch is None:
+                raise RuntimeError(
+                    f"could not open sketch on view {sw_parent.Name!r} for detail {view.key!r}"
+                )
         # The circle is placed in the section's own sketch frame, whose second axis
         # is the height above the part's middle whichever way the view reads.
         u, v = view.detail_at
-        circle = sketcher.CreateCircleByRadius(u / 1000.0, v / 1000.0, 0, view.detail_radius / 1000.0)
+        prev_db = sketcher.AddToDB
+        sketcher.AddToDB = True
+        try:
+            circle = sketcher.CreateCircleByRadius(u / 1000.0, v / 1000.0, 0, view.detail_radius / 1000.0)
+        finally:
+            sketcher.AddToDB = prev_db
+        active_sketch = sketcher.ActiveSketch
         sketcher.InsertSketch(True)
+        if circle is None:
+            raise RuntimeError(
+                f"CreateCircleByRadius returned None for detail {view.key!r} "
+                f"(detail_of={view.detail_of!r}, parent={sw_parent.Name!r}, "
+                f"at=({u}, {v}), r={view.detail_radius}, active_sketch={active_sketch is not None})"
+            )
         self.drw.ClearSelection2(True)
         circle.Select4(False, self._none)
         sw = self.drw.CreateDetailViewAt4(view.x, view.y, 0, 0, view.scale, 1.0, view.detail_label,
