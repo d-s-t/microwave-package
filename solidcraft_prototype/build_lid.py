@@ -96,7 +96,7 @@ def channel_polygon_quadrant(v: dict[str, float], axis: str) -> list[tuple[float
 
 def rounded_rect_pts(cx: float, cy: float, w: float, h: float, r: float, cmds: list[dict], name: str, z_offset: str | float, distance: str | float, operation: str = "cut") -> None:
     """Create a sketch with a centered rounded rectangle (sketch rectangle + 4 fillets) and extrude."""
-    cmds.append({"command": "sketch.create", "params": {"plane": "XY", "offset": z_offset, "name": f"{name}_sk"}})
+    cmds.append({"command": "sketch.create", "params": {"plane": "XZ", "offset": z_offset, "name": f"{name}_sk"}})
     # Draw rounded rectangle directly using polyline + arc corners so it never depends on fillet edge picks
     hw, hh = w / 2.0, h / 2.0
     # Use sketch.rectangle.center + sketch.fillet or explicit closed polyline of lines + 3-pt arcs?
@@ -113,10 +113,10 @@ def rounded_rect_pts(cx: float, cy: float, w: float, h: float, r: float, cmds: l
 
 
 def add_rounded_rect_sketch(cmds: list[dict], name: str, cx: float, cy: float, w: float, h: float, r: float, z_offset: float, distance: float, operation: str = "cut", direction: str = "positive") -> None:
-    """Extrude a rounded rectangle built from 4 straight lines + 4 quarter-circle arcs."""
+    """Extrude a rounded rectangle on the XZ plane (Y-up: normal = +Y) built from 4 lines + 4 arcs."""
     hw, hh = w / 2.0, h / 2.0
     r = max(0.0, min(r, hw - 1e-4, hh - 1e-4))
-    cmds.append({"command": "sketch.create", "params": {"plane": "XY", "offset": z_offset, "name": f"{name}_sk"}})
+    cmds.append({"command": "sketch.create", "params": {"plane": "XZ", "offset": z_offset, "name": f"{name}_sk"}})
     if r <= 0.0:
         cmds.append({
             "command": "sketch.rectangle.center",
@@ -184,14 +184,14 @@ def build_commands(v: dict[str, float], port_count: int) -> list[dict]:
     # 2. Central blind chip pocket (2 * bond_height deep from bottom Z = 0)
     add_rounded_rect_sketch(cmds, "ChipPocket", 0.0, 0.0, 2.0 * cp_x, 2.0 * cp_y, cp_r, 0.0, 2.0 * bond_h, operation="cut")
 
-    # 3. Four corner M2 countersunk screw holes (through + 90 deg countersink from top Z = lid_width)
+    # 3. Four corner M2 countersunk screw holes (through + 90 deg countersink from top Y = lid_width)
     sx_pos = pcb_l / 2.0 - screw_inset
-    sy_pos = pcb_s / 2.0 - screw_inset
-    for i, (sx, sy) in enumerate(((sx_pos, sy_pos), (-sx_pos, sy_pos), (sx_pos, -sy_pos), (-sx_pos, -sy_pos)), 1):
+    sz_pos = pcb_s / 2.0 - screw_inset
+    for i, (sx, sz) in enumerate(((sx_pos, sz_pos), (-sx_pos, sz_pos), (sx_pos, -sz_pos), (-sx_pos, -sz_pos)), 1):
         cmds.append({
             "command": "solid.hole",
             "params": {
-                "position": [sx, sy, lid_w],
+                "position": [sx, lid_w, sz],
                 "diameter": screw_d,
                 "type": "countersink",
                 "cs_diameter": cs_d,
@@ -220,7 +220,7 @@ def build_commands(v: dict[str, float], port_count: int) -> list[dict]:
     for wname, cx, cy, wl, ww in smp_windows:
         add_rounded_rect_sketch(cmds, wname, cx, cy, wl, ww, win_r, 0.0, lid_w + 0.1, operation="cut")
 
-    # 5. Relief channels (cut from Z = 0 upward by route_clearence)
+    # 5. Relief channels (cut from Y = 0 upward by route_clearence on XZ plane)
     xi_x = pcb_l / 2.0 - port_space - v["port_length"] - extra
     xi_y = pcb_s / 2.0 - port_space - v["port_length"] - extra
     if port_count == 6:
@@ -229,14 +229,14 @@ def build_commands(v: dict[str, float], port_count: int) -> list[dict]:
             x_in = sx * cp_x
             x_out = sx * xi_x
             pts = [[x_in, -rw / 2.0], [x_out, -rw / 2.0], [x_out, rw / 2.0], [x_in, rw / 2.0]]
-            cmds.append({"command": "sketch.create", "params": {"plane": "XY", "offset": 0.0, "name": f"ChX_{sx}_sk"}})
+            cmds.append({"command": "sketch.create", "params": {"plane": "XZ", "offset": 0.0, "name": f"ChX_{sx}_sk"}})
             cmds.append({"command": "sketch.line", "params": {"points": pts, "closed": True}})
             cmds.append({"command": "sketch.finish", "params": {}})
             cmds.append({"command": "solid.extrude", "params": {"distance": d_ch, "operation": "cut", "name": f"ChX_{sx}"}})
             # Deeper launch step (1.0 mm inboard of SMP window inner wall, depth 0.4 mm)
             x_s1 = sx * (xi_x - LAUNCH_STEP_LEN)
             spts = [[x_s1, -rw / 2.0], [x_out, -rw / 2.0], [x_out, rw / 2.0], [x_s1, rw / 2.0]]
-            cmds.append({"command": "sketch.create", "params": {"plane": "XY", "offset": 0.0, "name": f"StepX_{sx}_sk"}})
+            cmds.append({"command": "sketch.create", "params": {"plane": "XZ", "offset": 0.0, "name": f"StepX_{sx}_sk"}})
             cmds.append({"command": "sketch.line", "params": {"points": spts, "closed": True}})
             cmds.append({"command": "sketch.finish", "params": {}})
             cmds.append({"command": "solid.extrude", "params": {"distance": LAUNCH_STEP_DEPTH, "operation": "cut", "name": f"StepX_{sx}"}})
@@ -246,7 +246,7 @@ def build_commands(v: dict[str, float], port_count: int) -> list[dict]:
         for sx in (1, -1):
             for sy in (1, -1):
                 pts = [[sx * n, sy * t] for t, n in quad_x]
-                cmds.append({"command": "sketch.create", "params": {"plane": "XY", "offset": 0.0, "name": f"ChX_{sx}_{sy}_sk"}})
+                cmds.append({"command": "sketch.create", "params": {"plane": "XZ", "offset": 0.0, "name": f"ChX_{sx}_{sy}_sk"}})
                 cmds.append({"command": "sketch.line", "params": {"points": pts, "closed": True}})
                 cmds.append({"command": "sketch.finish", "params": {}})
                 cmds.append({"command": "solid.extrude", "params": {"distance": d_ch, "operation": "cut", "name": f"ChX_{sx}_{sy}"}})
@@ -254,7 +254,7 @@ def build_commands(v: dict[str, float], port_count: int) -> list[dict]:
                 x_out = sx * xi_x
                 yc = sy * (pitch / 2.0)
                 spts = [[x_s1, yc - rw / 2.0], [x_out, yc - rw / 2.0], [x_out, yc + rw / 2.0], [x_s1, yc + rw / 2.0]]
-                cmds.append({"command": "sketch.create", "params": {"plane": "XY", "offset": 0.0, "name": f"StepX_{sx}_{sy}_sk"}})
+                cmds.append({"command": "sketch.create", "params": {"plane": "XZ", "offset": 0.0, "name": f"StepX_{sx}_{sy}_sk"}})
                 cmds.append({"command": "sketch.line", "params": {"points": spts, "closed": True}})
                 cmds.append({"command": "sketch.finish", "params": {}})
                 cmds.append({"command": "solid.extrude", "params": {"distance": LAUNCH_STEP_DEPTH, "operation": "cut", "name": f"StepX_{sx}_{sy}"}})
@@ -264,7 +264,7 @@ def build_commands(v: dict[str, float], port_count: int) -> list[dict]:
     for sx in (1, -1):
         for sy in (1, -1):
             pts = [[sx * t, sy * n] for t, n in quad_y]
-            cmds.append({"command": "sketch.create", "params": {"plane": "XY", "offset": 0.0, "name": f"ChY_{sx}_{sy}_sk"}})
+            cmds.append({"command": "sketch.create", "params": {"plane": "XZ", "offset": 0.0, "name": f"ChY_{sx}_{sy}_sk"}})
             cmds.append({"command": "sketch.line", "params": {"points": pts, "closed": True}})
             cmds.append({"command": "sketch.finish", "params": {}})
             cmds.append({"command": "solid.extrude", "params": {"distance": d_ch, "operation": "cut", "name": f"ChY_{sx}_{sy}"}})
@@ -272,7 +272,7 @@ def build_commands(v: dict[str, float], port_count: int) -> list[dict]:
             y_out = sy * xi_y
             xc = sx * (pitch / 2.0)
             spts = [[xc - rw / 2.0, y_s1], [xc + rw / 2.0, y_s1], [xc + rw / 2.0, y_out], [xc - rw / 2.0, y_out]]
-            cmds.append({"command": "sketch.create", "params": {"plane": "XY", "offset": 0.0, "name": f"StepY_{sx}_{sy}_sk"}})
+            cmds.append({"command": "sketch.create", "params": {"plane": "XZ", "offset": 0.0, "name": f"StepY_{sx}_{sy}_sk"}})
             cmds.append({"command": "sketch.line", "params": {"points": spts, "closed": True}})
             cmds.append({"command": "sketch.finish", "params": {}})
             cmds.append({"command": "solid.extrude", "params": {"distance": LAUNCH_STEP_DEPTH, "operation": "cut", "name": f"StepY_{sx}_{sy}"}})
@@ -328,6 +328,7 @@ def run_build(cli_exe: str, out_dir: Path, port_count: int, export_drawing: bool
         "bodies": len(bodies),
         "step_bytes": step_path.stat().st_size if step_path.exists() else 0,
         "bbox": bodies[0].get("bbox") if bodies else None,
+        "com": bodies[0].get("center_of_mass") if bodies else None,
         "faces": bodies[0].get("faces") if bodies else None,
     }
 
@@ -335,11 +336,13 @@ def run_build(cli_exe: str, out_dir: Path, port_count: int, export_drawing: bool
         pdf_path = out_dir / f"lid_{port_count}port_drawing.pdf"
         svg_path = out_dir / f"lid_{port_count}port_drawing.svg"
         d_script = out_dir / f"lid_{port_count}port_drawing.json"
+        # In Y-up world coordinates, "front" looks along -Z (at X-Y edge),
+        # while "top" looks down along -Y? Let's test front/back/iso clearly!
         d_cmds = [
             {"command": "drawing.create", "params": {"reply": "short", "first_sheet_name": "Sheet1"}},
-            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "top", "scale": "3:1", "position_mm": [110, 175]}},
-            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "bottom", "scale": "3:1", "position_mm": [275, 175]}},
-            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "iso", "scale": "2:1", "position_mm": [275, 65]}},
+            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "front", "scale": "3:1", "position_mm": [110, 190]}},
+            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "back", "scale": "3:1", "position_mm": [275, 190]}},
+            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "iso", "scale": "2:1", "position_mm": [110, 75]}},
             {"command": "drawing.export", "params": {"path": str(pdf_path), "format": "pdf"}},
             {"command": "drawing.export", "params": {"sheet": "Sheet1", "path": str(svg_path), "format": "svg"}},
         ]
