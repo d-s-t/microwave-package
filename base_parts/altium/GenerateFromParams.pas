@@ -168,6 +168,13 @@ Var
       screws, so the corner test below always has the outline to test. }
     PcbR : Double;
 
+    { Minimum clearance from a via copper pad edge to the routed PCB edge
+      and rounded corners (via_edge_clearance). Falls back to
+      via_min_spacing for older parameter files. Held here so TryVia and
+      TryViaMultiPort enforce it on ClearOfEdge and the outer corner arc
+      without altering internal obstacle checks (which use MinGap). }
+    ViaEdgeClear : Double;
+
     { The die's taper (chip_taper_*), set only while the die is drawn. The
       stations arrive as chip_taper_x<i> / _w<i> / _g<i> (|x|, trace width,
       gap), from the pad end inward, each gap solved in Python for 50 ohm at
@@ -1317,13 +1324,13 @@ Var
     Reach : Double;
 Begin
     Result := False;
-    If (Not ClearOfEdge(X, Dia, MinGap, HalfL)) Or
-       (Not ClearOfEdge(Y, Dia, MinGap, HalfS)) Then Exit;
+    If (Not ClearOfEdge(X, Dia, ViaEdgeClear, HalfL)) Or
+       (Not ClearOfEdge(Y, Dia, ViaEdgeClear, HalfS)) Then Exit;
     If (PcbR > 0.0) And (Abs(X) > PkgHalfL - PcbR) And (Abs(Y) > PkgHalfS - PcbR) Then
     Begin
         Reach := Sqrt((Abs(X) - (PkgHalfL - PcbR)) * (Abs(X) - (PkgHalfL - PcbR))
                       + (Abs(Y) - (PkgHalfS - PcbR)) * (Abs(Y) - (PkgHalfS - PcbR)));
-        If Reach + Dia / 2.0 + MinGap - GapTolerance > PcbR Then Exit;
+        If Reach + Dia / 2.0 + ViaEdgeClear - GapTolerance > PcbR Then Exit;
     End;
     If ((CavHalfL > 0.0) Or (CavHalfS > 0.0))
        And (Abs(X) < CavHalfL + Dia / 2.0 + MinGap - GapTolerance)
@@ -1372,13 +1379,13 @@ Var
     Reach : Double;
 Begin
     Result := False;
-    If (Not ClearOfEdge(X, Dia, MinGap, HalfL)) Or
-       (Not ClearOfEdge(Y, Dia, MinGap, HalfS)) Then Exit;
+    If (Not ClearOfEdge(X, Dia, ViaEdgeClear, HalfL)) Or
+       (Not ClearOfEdge(Y, Dia, ViaEdgeClear, HalfS)) Then Exit;
     If (PcbR > 0.0) And (Abs(X) > PkgHalfL - PcbR) And (Abs(Y) > PkgHalfS - PcbR) Then
     Begin
         Reach := Sqrt((Abs(X) - (PkgHalfL - PcbR)) * (Abs(X) - (PkgHalfL - PcbR))
                       + (Abs(Y) - (PkgHalfS - PcbR)) * (Abs(Y) - (PkgHalfS - PcbR)));
-        If Reach + Dia / 2.0 + MinGap - GapTolerance > PcbR Then Exit;
+        If Reach + Dia / 2.0 + ViaEdgeClear - GapTolerance > PcbR Then Exit;
     End;
     If ((CavHalfL > 0.0) Or (CavHalfS > 0.0))
        And (Abs(X) < CavHalfL + Dia / 2.0 + MinGap - GapTolerance)
@@ -1915,7 +1922,7 @@ End;
   most sites are placed; a run where skips dominate placements is worth
   a human noticing in the report, which is what it is there for. }
 Procedure AddViaLattice(Board : IPCB_Board;
-                        FenceY, TraceHalfL, ViaDia, MaxSpacing, MinGap,
+                        FenceY, TraceHalfL, ViaDia, MaxSpacing, StitchSpacing, MinGap,
                         HalfL, HalfS, CavHalfL, CavHalfS,
                         Corridor, LaunchX, VoidR : Double;
                         Var Shielding, ShieldingSkipped,
@@ -1942,77 +1949,169 @@ Begin
     { A step of nothing would never leave its row. }
     If MaxSpacing <= 0.0 Then Exit;
 
-    Stagger := False;
-    K := 0;
-    RowY := FenceY;
-
-    { Both loops stop where TryVia would start refusing for the board's
-      edge, so what is counted as skipped is a site that something was
-      in the way of, never one that was off the board. }
-    While ClearOfEdge(RowY, ViaDia, MinGap, HalfS) Do
+    If Abs(StitchSpacing - MaxSpacing) < 1E-9 Then
     Begin
-        If Stagger Then
-            RowShift := MaxSpacing / 2.0
-        Else
-            RowShift := 0.0;
+        Stagger := False;
+        K := 0;
+        RowY := FenceY;
 
-        ColX := RowShift;
-        While ClearOfEdge(ColX, ViaDia, MinGap, HalfL) Do
+        { Both loops stop where TryVia would start refusing for the board's
+          edge, so what is counted as skipped is a site that something was
+          in the way of, never one that was off the board. }
+        While ClearOfEdge(RowY, ViaDia, ViaEdgeClear, HalfS) Do
         Begin
-            OnFence := (K = 0) And (ColX <= TraceHalfL);
+            If Stagger Then
+                RowShift := MaxSpacing / 2.0
+            Else
+                RowShift := 0.0;
 
-            { SX and SY pick the quadrant. A site on the centre line has
-              no mirror image to place, or it would be placed twice. }
-            For SX := 0 To 1 Do
+            ColX := RowShift;
+            While ClearOfEdge(ColX, ViaDia, ViaEdgeClear, HalfL) Do
             Begin
-                For SY := 0 To 1 Do
+                OnFence := (K = 0) And (ColX <= TraceHalfL);
+
+                { SX and SY pick the quadrant. A site on the centre line has
+                  no mirror image to place, or it would be placed twice. }
+                For SX := 0 To 1 Do
                 Begin
-                    If (SX = 0) Or (ColX > 0.0) Then
+                    For SY := 0 To 1 Do
+                    Begin
+                        If (SX = 0) Or (ColX > 0.0) Then
+                        Begin
+                            X := ColX;
+                            If SX = 1 Then X := -ColX;
+                            Y := RowY;
+                            If SY = 1 Then Y := -RowY;
+
+                            Ok := TryVia(Board, X, Y, ViaDia, MinGap, HalfL, HalfS,
+                                         CavHalfL, CavHalfS, Corridor, TraceHalfL,
+                                         LaunchX, VoidR);
+                            If OnFence Then
+                                Tally(Ok, Shielding, ShieldingSkipped)
+                            Else
+                                Tally(Ok, Stitching, StitchingSkipped);
+                        End;
+                    End;
+                End;
+
+                ColX := ColX + MaxSpacing;
+            End;
+
+            K := K + 1;
+            RowY := FenceY + K * MaxSpacing;
+            Stagger := Not Stagger;
+        End;
+
+        { The centre line, behind the launches only -- past the connector's
+          anti-pad void. TryVia would refuse every site before that anyway,
+          but as a skipped one, and each of those would be counted. Half a
+          step over from the fence's own row. }
+        ColX := MaxSpacing / 2.0;
+        While ClearOfEdge(ColX, ViaDia, ViaEdgeClear, HalfL) Do
+        Begin
+            If ColX >= LaunchX + VoidR Then
+            Begin
+                For SX := 0 To 1 Do
+                Begin
+                    X := ColX;
+                    If SX = 1 Then X := -ColX;
+                    Ok := TryVia(Board, X, 0.0, ViaDia, MinGap, HalfL, HalfS,
+                                 CavHalfL, CavHalfS, Corridor, TraceHalfL,
+                                 LaunchX, VoidR);
+                    Tally(Ok, Stitching, StitchingSkipped);
+                End;
+            End;
+            ColX := ColX + MaxSpacing;
+        End;
+    End
+    Else
+    Begin
+        { Pass 1: flanking shield fence along the CPW traces at MaxSpacing. }
+        If ClearOfEdge(FenceY, ViaDia, ViaEdgeClear, HalfS) Then
+        Begin
+            ColX := 0.0;
+            While ClearOfEdge(ColX, ViaDia, ViaEdgeClear, HalfL) And (ColX <= TraceHalfL) Do
+            Begin
+                For SX := 0 To 1 Do
+                Begin
+                    For SY := 0 To 1 Do
+                    Begin
+                        If (SX = 0) Or (ColX > 0.0) Then
+                        Begin
+                            X := ColX;
+                            If SX = 1 Then X := -ColX;
+                            Y := FenceY;
+                            If SY = 1 Then Y := -FenceY;
+                            Ok := TryVia(Board, X, Y, ViaDia, MinGap, HalfL, HalfS,
+                                         CavHalfL, CavHalfS, Corridor, TraceHalfL,
+                                         LaunchX, VoidR);
+                            Tally(Ok, Shielding, ShieldingSkipped);
+                        End;
+                    End;
+                End;
+                ColX := ColX + MaxSpacing;
+            End;
+        End;
+
+        { Pass 2: bulk ground-plane stitching rows and behind-launch strip at StitchSpacing. }
+        If StitchSpacing > 0.0 Then
+        Begin
+            Stagger := False;
+            K := 0;
+            RowY := FenceY;
+            While ClearOfEdge(RowY, ViaDia, ViaEdgeClear, HalfS) Do
+            Begin
+                If Stagger Then
+                    RowShift := StitchSpacing / 2.0
+                Else
+                    RowShift := 0.0;
+
+                ColX := RowShift;
+                While ClearOfEdge(ColX, ViaDia, ViaEdgeClear, HalfL) Do
+                Begin
+                    For SX := 0 To 1 Do
+                    Begin
+                        For SY := 0 To 1 Do
+                        Begin
+                            If (SX = 0) Or (ColX > 0.0) Then
+                            Begin
+                                X := ColX;
+                                If SX = 1 Then X := -ColX;
+                                Y := RowY;
+                                If SY = 1 Then Y := -RowY;
+                                Ok := TryVia(Board, X, Y, ViaDia, MinGap, HalfL, HalfS,
+                                             CavHalfL, CavHalfS, Corridor, TraceHalfL,
+                                             LaunchX, VoidR);
+                                Tally(Ok, Stitching, StitchingSkipped);
+                            End;
+                        End;
+                    End;
+                    ColX := ColX + StitchSpacing;
+                End;
+
+                K := K + 1;
+                RowY := FenceY + K * StitchSpacing;
+                Stagger := Not Stagger;
+            End;
+
+            ColX := StitchSpacing / 2.0;
+            While ClearOfEdge(ColX, ViaDia, ViaEdgeClear, HalfL) Do
+            Begin
+                If ColX >= LaunchX + VoidR Then
+                Begin
+                    For SX := 0 To 1 Do
                     Begin
                         X := ColX;
                         If SX = 1 Then X := -ColX;
-                        Y := RowY;
-                        If SY = 1 Then Y := -RowY;
-
-                        Ok := TryVia(Board, X, Y, ViaDia, MinGap, HalfL, HalfS,
+                        Ok := TryVia(Board, X, 0.0, ViaDia, MinGap, HalfL, HalfS,
                                      CavHalfL, CavHalfS, Corridor, TraceHalfL,
                                      LaunchX, VoidR);
-                        If OnFence Then
-                            Tally(Ok, Shielding, ShieldingSkipped)
-                        Else
-                            Tally(Ok, Stitching, StitchingSkipped);
+                        Tally(Ok, Stitching, StitchingSkipped);
                     End;
                 End;
-            End;
-
-            ColX := ColX + MaxSpacing;
-        End;
-
-        K := K + 1;
-        RowY := FenceY + K * MaxSpacing;
-        Stagger := Not Stagger;
-    End;
-
-    { The centre line, behind the launches only -- past the connector's
-      anti-pad void. TryVia would refuse every site before that anyway,
-      but as a skipped one, and each of those would be counted. Half a
-      step over from the fence's own row. }
-    ColX := MaxSpacing / 2.0;
-    While ClearOfEdge(ColX, ViaDia, MinGap, HalfL) Do
-    Begin
-        If ColX >= LaunchX + VoidR Then
-        Begin
-            For SX := 0 To 1 Do
-            Begin
-                X := ColX;
-                If SX = 1 Then X := -ColX;
-                Ok := TryVia(Board, X, 0.0, ViaDia, MinGap, HalfL, HalfS,
-                             CavHalfL, CavHalfS, Corridor, TraceHalfL,
-                             LaunchX, VoidR);
-                Tally(Ok, Stitching, StitchingSkipped);
+                ColX := ColX + StitchSpacing;
             End;
         End;
-        ColX := ColX + MaxSpacing;
     End;
 End;
 
@@ -2170,7 +2269,7 @@ Var
     Line         : String;
     HalfL, HalfS, Trace, Gap : Double;
     ChipHalfL, ChipHalfS, ChipGap, ChipTrace, ChipPadTrace, ChipSignalW : Double;
-    ViaDia, ViaMaxSpacing, ViaClear, ViaMinSpacing, Corridor, FenceY, TraceHalfL : Double;
+    ViaDia, ViaMaxSpacing, ViaStitchSpacing, ViaClear, ViaMinSpacing, Corridor, FenceY, TraceHalfL : Double;
     VoidR, LaunchClear : Double;
     PadW, PadH : Double;
     PortCount, PortSpace, PortPitch : Double;
@@ -2224,8 +2323,10 @@ Begin
     End;
     ViaDia    := ParamOf(P, 'via_diameter', 0.3);
     ViaMaxSpacing := ParamOf(P, 'via_max_spacing', 0.8);
+    ViaStitchSpacing := ParamOf(P, 'via_stitch_spacing', ViaMaxSpacing);
     ViaClear  := ParamOf(P, 'via_gnd_clearance', 0.15);
     ViaMinSpacing := ParamOf(P, 'via_min_spacing', 0.2);
+    ViaEdgeClear := ParamOf(P, 'via_edge_clearance', ViaMinSpacing);
     PadW      := ParamOf(P, 'bond_pad_length', 0.3);
     PadH      := ParamOf(P, 'bond_pad_width', 0.15);
     PortCount := ParamOf(P, 'port_count', 2);
@@ -2578,7 +2679,7 @@ Begin
             Say('vias_off=1')
         Else
             AddViaLattice(Board, FenceY, TraceHalfL,
-                          ViaDia, ViaMaxSpacing, ViaMinSpacing,
+                          ViaDia, ViaMaxSpacing, ViaStitchSpacing, ViaMinSpacing,
                           HalfL, HalfS, CavHalfL, CavHalfS,
                           Corridor, SmpOrigin, VoidR,
                           nShield, nShieldSkip, nStitch, nStitchSkip);
