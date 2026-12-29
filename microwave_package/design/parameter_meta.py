@@ -62,9 +62,11 @@ LABELS: Dict[str, str] = {
     "chip_pad_section": "Chip pad-width section length",
     "vias_off": "Vias off (no vias at all)",
     "via_diameter": "Via diameter",
-    "via_max_spacing": "Maximum via spacing",
+    "via_max_spacing": "Shield fence via spacing",
+    "via_stitch_spacing": "Ground stitching via spacing (0 = fence only)",
     "via_gnd_clearance": "Via fence setback from gap",
     "via_min_spacing": "Minimum via spacing",
+    "via_edge_clearance": "Via clearance to board edge",
     "launch_clearance": "Ground clearance round the SMP pad",
     "launch_pad_width": "Launch signal pad width (0 = vendor's)",
     "launch_pad_length": "Launch signal pad length (0 = vendor's)",
@@ -98,7 +100,7 @@ LABELS: Dict[str, str] = {
 MICRON_PARAMETERS = {
     "pcb_width", "chip_width", "route_clearence", "chip_leg",
     "copper_thickness", "chip_metal_thickness",
-    "via_gnd_clearance", "via_min_spacing", "bond_wire_diameter", "cavity_clearance",
+    "via_gnd_clearance", "via_min_spacing", "via_edge_clearance", "bond_wire_diameter", "cavity_clearance",
     "launch_clearance",
 }
 
@@ -227,7 +229,8 @@ GROUPS: List[dict] = [
         "names": [
             "cpw_trace_width", "chip_trace_width",
             "chip_taper_length", "chip_pad_trace_width", "chip_pad_section",
-            "via_diameter", "via_max_spacing", "via_gnd_clearance", "via_min_spacing",
+            "via_diameter", "via_max_spacing", "via_stitch_spacing", "via_gnd_clearance",
+            "via_min_spacing", "via_edge_clearance",
             "launch_clearance",
             "bond_pad_length", "bond_pad_width", "bond_pad_pitch",
             "bond_height", "bond_wire_diameter",

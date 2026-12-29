@@ -43,11 +43,11 @@ class TestCheckLayout(unittest.TestCase):
         fence_edge = (v["cpw_trace_width"] / 2 + ag.build_params(v)["pcb_cpw_gap"]
                       + v["via_gnd_clearance"] + v["via_diameter"])
         # Wide enough for the fence itself, and half the margin short of it.
-        values = dict(v, pcb_side=2 * (fence_edge + v["via_min_spacing"] / 2))
+        values = dict(v, pcb_side=2 * (fence_edge + v["via_edge_clearance"] / 2))
         reason = constraints.check_layout(values)
         self.assertIsNotNone(reason)
         self.assertIn("via fence", reason)
-        self.assertIn("via_min_spacing", reason)
+        self.assertIn("via_edge_clearance", reason)
 
     def test_via_min_spacing_wider_than_the_grid_step_is_caught(self):
         values = dict(defaults(), via_min_spacing=1.0)
@@ -170,7 +170,7 @@ class TestTheDiesOpening(unittest.TestCase):
 
 def via_grid(diameter, max_spacing, min_spacing):
     return dict(defaults(), via_diameter=diameter, via_max_spacing=max_spacing,
-                via_min_spacing=min_spacing)
+                via_stitch_spacing=max_spacing, via_min_spacing=min_spacing)
 
 
 class TestViaGrid(unittest.TestCase):

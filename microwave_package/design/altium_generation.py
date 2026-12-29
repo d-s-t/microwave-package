@@ -1229,8 +1229,10 @@ def _build_multiport_vias(
 
     via_dia = float(params.get("via_diameter", 0.3))
     via_step = float(params.get("via_max_spacing", 0.8))
+    stitch_step = float(params.get("via_stitch_spacing", via_step))
     via_clear = float(params.get("via_gnd_clearance", 0.15))
     via_min_gap = float(params.get("via_min_spacing", 0.2))
+    via_edge_clear = float(params.get("via_edge_clearance", via_min_gap))
     if via_step <= 0.0:
         return [], []
 
@@ -1262,10 +1264,11 @@ def _build_multiport_vias(
     pull_edge = sig_half_w + launch_clr if sig_half_w > 0.0 else 0.0
     pull_reach = sig_v + sig_half_l + launch_clr if sig_half_w > 0.0 else 0.0
 
-    edge_pad = via_dia / 2.0 + via_min_gap - _GAP_TOLERANCE
+    board_edge_pad = via_dia / 2.0 + via_edge_clear - _GAP_TOLERANCE
+    obs_pad = via_dia / 2.0 + via_min_gap - _GAP_TOLERANCE
     trace_reach = corridor + via_dia / 2.0 - _GAP_TOLERANCE
-    void_reach = void_r + edge_pad
-    screw_reach = screw_keep_r + edge_pad
+    void_reach = void_r + obs_pad
+    screw_reach = screw_keep_r + obs_pad
     via_box = via_dia + via_min_gap - _GAP_TOLERANCE
     cell_size = max(via_box, 1e-3)
     buckets: Dict[Tuple[int, int], List[Tuple[float, float]]] = {}
@@ -1275,17 +1278,17 @@ def _build_multiport_vias(
         buckets.setdefault(key, []).append((x, y))
 
     def clear_of_edge(pos: float, half: float) -> bool:
-        return abs(pos) + edge_pad <= half
+        return abs(pos) + board_edge_pad <= half
 
     def site_ok(x: float, y: float) -> bool:
         if not (clear_of_edge(x, half_l) and clear_of_edge(y, half_s)):
             return False
         if pcb_r > 0.0 and abs(x) > half_l - pcb_r and abs(y) > half_s - pcb_r:
             reach = math.hypot(abs(x) - (half_l - pcb_r), abs(y) - (half_s - pcb_r))
-            if reach + edge_pad > pcb_r:
+            if reach + board_edge_pad > pcb_r:
                 return False
         if (cav_half_l > 0.0 or cav_half_s > 0.0):
-            if abs(x) < cav_half_l + edge_pad and abs(y) < cav_half_s + edge_pad:
+            if abs(x) < cav_half_l + obs_pad and abs(y) < cav_half_s + obs_pad:
                 return False
         if screw_keep_r > 0.0:
             if math.hypot(abs(x) - screw_u, abs(y) - screw_v) < screw_reach:
@@ -1301,9 +1304,9 @@ def _build_multiport_vias(
             n_loc = dx * ix + dy * iy
             t_loc = abs(-dx * iy + dy * ix)
             if n_loc >= 0.0:
-                if n_loc < land_half + edge_pad and t_loc < slot_half + edge_pad:
+                if n_loc < land_half + obs_pad and t_loc < slot_half + obs_pad:
                     return False
-                if pull_edge > 0.0 and n_loc < pull_reach + edge_pad and t_loc < pull_edge + edge_pad:
+                if pull_edge > 0.0 and n_loc < pull_reach + obs_pad and t_loc < pull_edge + obs_pad:
                     return False
         cx = int(math.floor(x / cell_size))
         cy = int(math.floor(y / cell_size))
@@ -1339,23 +1342,24 @@ def _build_multiport_vias(
 
     # Pass 2: symmetric 2D staggered ground-plane stitching lattice.
     stitch_vias: List[Tuple[float, float]] = []
-    k = 0
-    while True:
-        row_y = k * via_step
-        if not clear_of_edge(row_y, half_s):
-            break
-        row_shift = (via_step / 2.0) if (k % 2 == 1) else 0.0
-        col_x = row_shift
-        while clear_of_edge(col_x, half_l):
-            xs = (col_x,) if col_x == 0.0 else (col_x, -col_x)
-            ys = (row_y,) if row_y == 0.0 else (row_y, -row_y)
-            for vx in xs:
-                for vy in ys:
-                    if site_ok(vx, vy):
-                        record_via(vx, vy)
-                        stitch_vias.append((vx, vy))
-            col_x += via_step
-        k += 1
+    if stitch_step > 0.0:
+        k = 0
+        while True:
+            row_y = k * stitch_step
+            if not clear_of_edge(row_y, half_s):
+                break
+            row_shift = (stitch_step / 2.0) if (k % 2 == 1) else 0.0
+            col_x = row_shift
+            while clear_of_edge(col_x, half_l):
+                xs = (col_x,) if col_x == 0.0 else (col_x, -col_x)
+                ys = (row_y,) if row_y == 0.0 else (row_y, -row_y)
+                for vx in xs:
+                    for vy in ys:
+                        if site_ok(vx, vy):
+                            record_via(vx, vy)
+                            stitch_vias.append((vx, vy))
+                col_x += stitch_step
+            k += 1
 
     return shield_vias, stitch_vias
 

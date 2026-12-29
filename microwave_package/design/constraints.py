@@ -256,7 +256,13 @@ def check_via_grid(values: Dict[str, float]) -> Optional[str]:
     dia = values.get("via_diameter", 0.0)
     step = values.get("via_max_spacing", 0.0)
     min_gap = values.get("via_min_spacing", 0.0)
+    edge_clr = values.get("via_edge_clearance", min_gap)
+    stitch_step = values.get("via_stitch_spacing", step)
     needed = dia + min_gap
+    if edge_clr < 0:
+        return f"via_edge_clearance is {_fmt(edge_clr)} mm -- clearance to the board edge must be non-negative"
+    if stitch_step < 0:
+        return f"via_stitch_spacing is {_fmt(stitch_step)} mm -- it must be 0 (fence only) or positive"
     if step <= 0:
         # Not a sparse grid but no grid: the generator lays its rows out
         # a step apart, and a step of nothing leaves no via on the board.
@@ -270,6 +276,15 @@ def check_via_grid(values: Dict[str, float]) -> Optional[str]:
             f"across the ground fill and shield fence, at least doubling the real spacing. "
             f"Raise via_max_spacing to at least {_fmt(needed)} mm, or reduce via_diameter "
             f"or via_min_spacing"
+        )
+    if stitch_step > 0 and stitch_step - dia < min_gap - VIA_GAP_TOLERANCE:
+        return (
+            f"a {_fmt(dia)} mm via (via_diameter) plus the {_fmt(min_gap)} mm between vias "
+            f"(via_min_spacing) needs grid points {_fmt(needed)} mm apart, but "
+            f"via_stitch_spacing is {_fmt(stitch_step)} mm -- the generator would skip every "
+            f"other stitching via, at least doubling the real spacing. "
+            f"Set via_stitch_spacing to 0 (fence only) or at least {_fmt(needed)} mm, or "
+            f"reduce via_diameter or via_min_spacing"
         )
     return None
 
@@ -1184,17 +1199,18 @@ def check_layout(values: Dict[str, float], mat_pcb: Optional[str] = None,
         return reason
 
     # The fence sits outside the gap, and needs its own diameter of room
-    # before the board edge -- plus via_min_spacing, because the generator
-    # keeps a via that far from the edge as it does from everything else
-    # (TryVia in GenerateFromParams.pas). The fence is the first row of the
-    # lattice every other via is laid out from, so a board it does not fit
-    # on gets no vias at all, not a short fence.
-    fence_edge = trace / 2.0 + gap + get("via_gnd_clearance") + via_dia + get("via_min_spacing")
+    # before the board edge -- plus via_edge_clearance (falling back to
+    # via_min_spacing for older runs), because the generator keeps a via
+    # that far from the routed board edge. The fence is the first row of
+    # the lattice every other via is laid out from, so a board it does
+    # not fit on gets no vias at all, not a short fence.
+    edge_clr = values.get("via_edge_clearance", get("via_min_spacing"))
+    fence_edge = trace / 2.0 + gap + get("via_gnd_clearance") + via_dia + edge_clr
     if not parameter_meta.vias_are_off(values) and fence_edge - VIA_GAP_TOLERANCE > half_side:
         return (
             f"the via fence needs {_fmt(fence_edge)} mm either side of the centre line "
-            f"(including via_min_spacing to the board edge) but only {_fmt(half_side)} mm "
-            f"is available -- reduce via_diameter, via_gnd_clearance, via_min_spacing or "
+            f"(including via_edge_clearance to the board edge) but only {_fmt(half_side)} mm "
+            f"is available -- reduce via_diameter, via_gnd_clearance, via_edge_clearance or "
             f"cpw_trace_width, or widen pcb_side"
         )
 

@@ -302,11 +302,14 @@ def _place_via_lattice(
         return []
     via_dia = float(params.get("via_diameter", 0.3))
     via_step = float(params.get("via_max_spacing", 0.8))
+    stitch_step = float(params.get("via_stitch_spacing", via_step))
     via_min_gap = float(params.get("via_min_spacing", 0.2))
+    via_edge_clear = float(params.get("via_edge_clearance", via_min_gap))
     if via_step <= 0.0:
         return []
 
     fence_y = corridor + via_dia / 2.0
+    board_edge_pad = via_dia / 2.0 + via_edge_clear - GAP_TOLERANCE
     half_obs = via_dia / 2.0 + via_min_gap - GAP_TOLERANCE
     corridor_lim = corridor + via_dia / 2.0 - GAP_TOLERANCE
     void_reach = void_r + half_obs
@@ -325,14 +328,14 @@ def _place_via_lattice(
     vias: List[cg.Via] = []
 
     def clear_of_edge(pos: float, half: float) -> bool:
-        return abs(pos) + half_obs <= half
+        return abs(pos) + board_edge_pad <= half
 
     def try_via(x: float, y: float) -> None:
         if not (clear_of_edge(x, half_l) and clear_of_edge(y, half_s)):
             return
         if pcb_r > 0.0 and abs(x) > half_l - pcb_r and abs(y) > half_s - pcb_r:
             reach = math.hypot(abs(x) - (half_l - pcb_r), abs(y) - (half_s - pcb_r))
-            if reach + half_obs > pcb_r:
+            if reach + board_edge_pad > pcb_r:
                 return
         if (cav_half_l > 0.0 or cav_half_s > 0.0):
             if abs(x) < cav_half_l + half_obs and abs(y) < cav_half_s + half_obs:
@@ -373,28 +376,64 @@ def _place_via_lattice(
         buckets.setdefault((cx_b, cy_b), []).append((x, y))
         vias.append(cg.Via(x, y, via_dia, via_dia / 2.0))
 
-    stagger = False
-    k = 0
-    row_y = fence_y
-    while clear_of_edge(row_y, half_s):
-        row_shift = via_step / 2.0 if stagger else 0.0
-        col_x = row_shift
-        while clear_of_edge(col_x, half_l):
-            for sx in (0, 1):
-                for sy in (0, 1):
-                    if sx == 0 or col_x > 0.0:
-                        try_via(col_x if sx == 0 else -col_x, row_y if sy == 0 else -row_y)
-            col_x += via_step
-        k += 1
-        row_y = fence_y + k * via_step
-        stagger = not stagger
+    if stitch_step == via_step:
+        stagger = False
+        k = 0
+        row_y = fence_y
+        while clear_of_edge(row_y, half_s):
+            row_shift = via_step / 2.0 if stagger else 0.0
+            col_x = row_shift
+            while clear_of_edge(col_x, half_l):
+                for sx in (0, 1):
+                    for sy in (0, 1):
+                        if sx == 0 or col_x > 0.0:
+                            try_via(col_x if sx == 0 else -col_x, row_y if sy == 0 else -row_y)
+                col_x += via_step
+            k += 1
+            row_y = fence_y + k * via_step
+            stagger = not stagger
 
-    col_x = via_step / 2.0
-    while clear_of_edge(col_x, half_l):
-        if col_x >= smp_origin + void_r:
-            for sx in (0, 1):
-                try_via(col_x if sx == 0 else -col_x, 0.0)
-        col_x += via_step
+        col_x = via_step / 2.0
+        while clear_of_edge(col_x, half_l):
+            if col_x >= smp_origin + void_r:
+                for sx in (0, 1):
+                    try_via(col_x if sx == 0 else -col_x, 0.0)
+            col_x += via_step
+    else:
+        # Pass 1: flanking shield fence along the CPW traces at via_step.
+        if clear_of_edge(fence_y, half_s):
+            col_x = 0.0
+            while clear_of_edge(col_x, half_l) and col_x <= trace_half_l:
+                for sx in (0, 1):
+                    for sy in (0, 1):
+                        if sx == 0 or col_x > 0.0:
+                            try_via(col_x if sx == 0 else -col_x, fence_y if sy == 0 else -fence_y)
+                col_x += via_step
+
+        # Pass 2: bulk ground-plane stitching rows and behind-launch strip at stitch_step.
+        if stitch_step > 0.0:
+            stagger = False
+            k = 0
+            row_y = fence_y
+            while clear_of_edge(row_y, half_s):
+                row_shift = stitch_step / 2.0 if stagger else 0.0
+                col_x = row_shift
+                while clear_of_edge(col_x, half_l):
+                    for sx in (0, 1):
+                        for sy in (0, 1):
+                            if sx == 0 or col_x > 0.0:
+                                try_via(col_x if sx == 0 else -col_x, row_y if sy == 0 else -row_y)
+                    col_x += stitch_step
+                k += 1
+                row_y = fence_y + k * stitch_step
+                stagger = not stagger
+
+            col_x = stitch_step / 2.0
+            while clear_of_edge(col_x, half_l):
+                if col_x >= smp_origin + void_r:
+                    for sx in (0, 1):
+                        try_via(col_x if sx == 0 else -col_x, 0.0)
+                col_x += stitch_step
 
     return vias
 
