@@ -20,7 +20,7 @@ temp copies so `base_parts/` was never modified) vs. headless `solidcraft-cli 0.
 | **6-port lid** total (incl. STEP export) | `26.47 s` (`0.81 s` export) | **`6.52 s`** (incl. process start + `.sc` save) | **4.1×** |
 | **8-port lid** rebuild / compute | `25.27 s` | **`2.43 s`** | **10.4×** |
 | **8-port lid** total (incl. STEP export) | `25.96 s` (`0.69 s` export) | **`3.67 s`** (incl. process start + `.sc` save) | **7.1×** |
-| **2D drawing** (top + bottom + iso PDF & SVG) | Requires SolidWorks UI/COM | **`0.60 s`** (headless) | — |
+| **2D drawing** (top + bottom + iso + `SECTION A-A` + `DETAIL B` + dims + notes, PDF & SVG) | Requires SolidWorks UI/COM | **`1.37 s`** (headless) | — |
 
 *(For reference, SolidWorks `box.SLDPRT` open + rebuild + STEP export was `1.79 s + 1.82 s`.)*
 

@@ -336,13 +336,72 @@ def run_build(cli_exe: str, out_dir: Path, port_count: int, export_drawing: bool
         pdf_path = out_dir / f"lid_{port_count}port_drawing.pdf"
         svg_path = out_dir / f"lid_{port_count}port_drawing.svg"
         d_script = out_dir / f"lid_{port_count}port_drawing.json"
-        # In Y-up world coordinates, "front" looks along -Z (at X-Y edge),
-        # while "top" looks down along -Y? Let's test front/back/iso clearly!
+        # Full A3 engineering drawing with SECTION A-A, DETAIL B, model-linked
+        # dimensions (including channel depth, launch step depth/length, chip
+        # pocket depth, lid thickness), and a summary note block.
+        # In Y-up world coordinates, "front" looks at the bottom (channels/pocket)
+        # and "back" looks at the top (M2 countersinks).
+        note_text = (
+            f"ALL DIMENSIONS IN mm\n"
+            f"LID THICKNESS: {v['lid_width']:.2f}\n"
+            f"RELIEF CHANNELS: {v['route_width']:.2f} WIDE x {v['route_clearence']:.2f} DEEP (ALL {port_count} PORTS)\n"
+            f"LAUNCH STEPS: {v['route_width']:.2f} WIDE x {LAUNCH_STEP_LEN:.2f} LONG x {LAUNCH_STEP_DEPTH:.2f} DEEP\n"
+            f"CHIP POCKET: {2.0 * (v['chip_length'] / 2.0 + v['bonding_clearence']):.2f} x "
+            f"{2.0 * (v['chip_side'] / 2.0 + v['bonding_clearence']):.2f} x {2.0 * v['bond_height']:.2f} DEEP, "
+            f"R{v['chip_pocket_radius']:.2f} CORNERS\n"
+            f"MOUNTING HOLES: 4x M2 CSK (DIA {v['screw_clearance_diameter']:.2f} THRU, "
+            f"DIA {COUNTERSINK_DIAMETER:.2f} x 90 DEG)"
+        )
+        cp_x = v["chip_length"] / 2.0 + v["bonding_clearence"]
+        xi_x = v["pcb_length"] / 2.0 - v["port_space"] - v["port_length"] - v["smp_window_extra"]
+        ch_mid_x = 0.5 * (cp_x + (xi_x - LAUNCH_STEP_LEN))
+        step_x1 = xi_x - LAUNCH_STEP_LEN
+        step_mid_x = xi_x - 0.5 * LAUNCH_STEP_LEN
+        half_rw = v["route_width"] / 2.0
+        lid_w = v["lid_width"]
+        d_ch = v["route_clearence"]
+        d_cp = 2.0 * v["bond_height"]
+        border_x = 0.5 * (xi_x + v["port_length"] + 2.0 * v["smp_window_extra"] + v["pcb_length"] / 2.0)
+
         d_cmds = [
             {"command": "drawing.create", "params": {"reply": "short", "first_sheet_name": "Sheet1"}},
-            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "front", "scale": "3:1", "position_mm": [110, 190]}},
-            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "back", "scale": "3:1", "position_mm": [275, 190]}},
-            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "iso", "scale": "2:1", "position_mm": [110, 75]}},
+            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "front", "scale": "2.5:1", "position_mm": [100, 200]}},
+            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "back", "scale": "2.5:1", "position_mm": [235, 200]}},
+            {"command": "drawing.view.base", "params": {"sheet": "Sheet1", "view": "iso", "scale": "2:1", "position_mm": [355, 205]}},
+            # Horizontal centerline section through ±X channels, launch steps, and chip pocket
+            # Note: SolidCraft A-A frame has y = [0, -1, 0], so model Y ∈ [0, lid_w] maps to y ∈ [-lid_w, 0].
+            {
+                "command": "drawing.view.section",
+                "params": {
+                    "parent": "Front",
+                    "line": {"kind": "full", "points": [[-v["pcb_length"] / 2.0 - 2.0, 0.0], [v["pcb_length"] / 2.0 + 2.0, 0.0]], "arrows": "left"},
+                    "place": {"at": [100, 96]},
+                },
+            },
+            # Magnified detail view of the +X chip-pocket / channel / launch-step / SMP-window transition
+            {
+                "command": "drawing.view.detail",
+                "params": {
+                    "parent": "A-A",
+                    "boundary": {"rectangle": {"min": [cp_x - 0.9, -lid_w - 0.25], "max": [xi_x + 0.9, 0.25]}},
+                    "scale": "12:1",
+                    "place": {"at": [275, 102]},
+                },
+            },
+            # Overall and feature widths on bottom view (clear of section line A-A labels)
+            {"command": "drawing.dimension.add", "params": {"view": "Front", "kind": {"overall": {"body": "Body1", "direction": "horizontal"}}, "offset_mm": -12}},
+            {"command": "drawing.dimension.add", "params": {"view": "Front", "kind": {"overall": {"body": "Body1", "direction": "vertical"}}, "line_through_mm": [168, 200]}},
+            {"command": "drawing.dimension.add", "params": {"view": "Front", "kind": {"faces": {"a": [ch_mid_x, d_ch / 2.0, half_rw], "b": [ch_mid_x, d_ch / 2.0, -half_rw], "direction": "vertical"}}, "line_through_mm": [126, 200]}},
+            {"command": "drawing.dimension.add", "params": {"view": "Front", "kind": {"faces": {"a": [cp_x, d_cp / 2.0, 0.0], "b": [-cp_x, d_cp / 2.0, 0.0], "direction": "horizontal"}}, "offset_mm": 58}},
+            # Lid thickness and chip pocket depth on SECTION A-A
+            {"command": "drawing.dimension.add", "params": {"view": "A-A", "kind": {"faces": {"a": [border_x, 0.0, 0.0], "b": [border_x, lid_w, 0.0], "direction": "vertical"}}, "line_through_mm": [162, 96]}},
+            {"command": "drawing.dimension.add", "params": {"view": "A-A", "kind": {"faces": {"a": [border_x, 0.0, 0.0], "b": [0.0, d_cp, 0.0], "direction": "vertical"}}, "line_through_mm": [38, 96]}},
+            # Channel depth (0.30), launch step depth (0.40), and launch step length (1.00) on DETAIL B
+            {"command": "drawing.dimension.add", "params": {"view": "DETAIL B", "kind": {"linear": {"a": [cp_x, d_ch, half_rw], "b": [cp_x, 0.0, half_rw], "direction": "vertical"}}, "line_through_mm": [228, 108]}},
+            {"command": "drawing.dimension.add", "params": {"view": "DETAIL B", "kind": {"linear": {"a": [xi_x, LAUNCH_STEP_DEPTH, half_rw], "b": [xi_x, 0.0, half_rw], "direction": "vertical"}}, "line_through_mm": [336, 106]}},
+            {"command": "drawing.dimension.add", "params": {"view": "DETAIL B", "kind": {"linear": {"a": [step_x1, LAUNCH_STEP_DEPTH, half_rw], "b": [xi_x, LAUNCH_STEP_DEPTH, half_rw], "direction": "horizontal"}}, "line_through_mm": [298, 126]}},
+            # Note block in lower-left corner (clear of views and title block)
+            {"command": "drawing.note.add", "params": {"anchor": {"sheet": "Sheet1"}, "at": [20, 48], "content": note_text, "cap_mm": 3.0}},
             {"command": "drawing.export", "params": {"path": str(pdf_path), "format": "pdf"}},
             {"command": "drawing.export", "params": {"sheet": "Sheet1", "path": str(svg_path), "format": "svg"}},
         ]
